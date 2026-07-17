@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Code Decoder — code, retold in plain English</title>
+<meta name="description" content="Code Decoder reads a program's source code and retells it in plain English, one numbered step at a time. Seven languages, no jargon, no AI, no setup.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📖</text></svg>">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Literata:ital,opsz,wght@0,7..72,400..800;1,7..72,400..700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+
+<header class="masthead">
+  <span class="eyebrow">Code&nbsp;Decoder</span>
+  <a class="repo-link" href="https://github.com/mikersays/code-decoder">Source on GitHub</a>
+</header>
+
+<main>
+
+<section class="hero">
+  <h1>Code, retold in&nbsp;plain&nbsp;English.</h1>
+  <p class="lede">If you can read English, you can read a program. Code Decoder walks
+  through source code and retells it as numbered steps — what it keeps track of,
+  what it decides, and what it shows on the screen.</p>
+
+  <div class="decoder" id="hero-decoder">
+    <div class="pane pane-code" aria-label="The original code">
+      <div class="pane-title">What the computer reads</div>
+      <ol class="code-lines" id="hero-code"></ol>
+    </div>
+    <div class="pane pane-english" aria-label="The plain-English translation">
+      <div class="pane-title">What it means</div>
+      <p class="english-intro">This is a Python program. In plain English, here is what it does:</p>
+      <ol class="english-lines" id="hero-english"></ol>
+    </div>
+  </div>
+  <p class="hint" id="hero-hint">Point at any line — code or English — to see its counterpart.</p>
+</section>
+
+<section class="gallery" id="languages">
+  <h2>Seven languages, one voice</h2>
+  <p class="section-lede">Real programs from this project's <code>examples/</code> folder,
+  translated by the tool itself. Pick a language:</p>
+  <div class="tabs" role="tablist" aria-label="Language" id="tabs"></div>
+  <div class="decoder decoder-tall">
+    <div class="pane pane-code">
+      <div class="pane-title" id="gallery-file"></div>
+      <pre class="scroll" id="gallery-code"></pre>
+    </div>
+    <div class="pane pane-english">
+      <div class="pane-title">In plain English</div>
+      <pre class="scroll english-pre" id="gallery-english"></pre>
+    </div>
+  </div>
+</section>
+
+<section class="playground" id="playground">
+  <h2>Decode your own code</h2>
+  <p class="section-lede">This runs the actual decoder in your browser, on a small Python
+  runtime. Your code never leaves this page.</p>
+
+  <div class="play-boot" id="play-boot">
+    <button class="button" id="boot-btn">Start the decoder</button>
+    <span class="boot-note">Downloads the Python runtime (about 10&nbsp;MB) from a public
+    server the first time.</span>
+  </div>
+
+  <div class="play-ui" id="play-ui" hidden>
+    <div class="decoder">
+      <div class="pane pane-code">
+        <div class="pane-title">Paste code here</div>
+        <textarea id="play-input" spellcheck="false" aria-label="Code to decode"></textarea>
+      </div>
+      <div class="pane pane-english">
+        <div class="pane-title">In plain English</div>
+        <pre class="scroll english-pre" id="play-output">The translation appears here.</pre>
+      </div>
+    </div>
+    <div class="play-controls">
+      <label for="play-lang">Language</label>
+      <select id="play-lang">
+        <option value="">Detect automatically</option>
+        <option value="c">C</option>
+        <option value="cpp">C++</option>
+        <option value="go">Go</option>
+        <option value="java">Java</option>
+        <option value="javascript">JavaScript</option>
+        <option value="python">Python</option>
+        <option value="ruby">Ruby</option>
+      </select>
+      <button class="button" id="play-btn">Decode</button>
+      <span class="play-status" id="play-status" role="status"></span>
+    </div>
+  </div>
+</section>
+
+<section class="about">
+  <h2>How it reads</h2>
+  <div class="about-grid">
+    <div class="about-item">
+      <h3>No jargon</h3>
+      <p>Loops become “repeat for each”, variables become “a value called&nbsp;…”.
+      Where a line is too tangled to retell safely, it is quoted rather than guessed —
+      being vague is fine, being wrong is not.</p>
+    </div>
+    <div class="about-item">
+      <h3>No AI</h3>
+      <p>Every sentence comes from deterministic, hand-written rules — no network,
+      no model. The same code always produces the same explanation.</p>
+    </div>
+    <div class="about-item">
+      <h3>Never stuck</h3>
+      <p>Odd or half-broken input doesn't stop it. Anything the decoder doesn't
+      recognize still comes back as an honest “run this instruction” step.</p>
+    </div>
+  </div>
+</section>
+
+<section class="quickstart">
+  <h2>Run it on your machine</h2>
+  <p class="section-lede">Nothing to install beyond Python 3.10+.</p>
+  <pre class="shell"><code>git clone https://github.com/mikersays/code-decoder
+cd code-decoder
+
+python3 -m code_decoder examples/inventory.py   <span class="sh-c"># explain a file</span>
+cat mystery.rb | python3 -m code_decoder        <span class="sh-c"># pipe code in — language auto-detected</span>
+python3 -m code_decoder --list                  <span class="sh-c"># the seven languages</span></code></pre>
+</section>
+
+</main>
+
+<footer class="footer">
+  <p>Code Decoder — an open-source tool. <a href="https://github.com/mikersays/code-decoder">Read the code on GitHub</a>
+  <span class="footer-wink">(or just ask it to explain itself)</span>.</p>
+</footer>
+
+<script src="assets/demos.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>
