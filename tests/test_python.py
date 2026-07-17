@@ -1,0 +1,226 @@
+"""Tests for the Python plain-English translator (stdlib unittest only)."""
+
+import textwrap
+import unittest
+
+import code_decoder  # noqa: F401  (importing registers all languages)
+from code_decoder.core import detect_language, translate
+
+
+def decode(code: str) -> str:
+    return translate(textwrap.dedent(code), language="python")
+
+
+class TestPythonTranslator(unittest.TestCase):
+    def test_imports(self):
+        out = decode("import math\nfrom os.path import join")
+        low = out.lower()
+        self.assertIn("toolbox", low)
+        self.assertIn("'math'", out)
+        self.assertIn("'join'", out)
+        self.assertIn("bring in", low)
+
+    def test_assignment_and_augmented_assignment(self):
+        out = decode("total = 10\ntotal += 1\ntotal -= 2")
+        low = out.lower()
+        self.assertIn("create a value called 'total'", low)
+        self.assertIn("set it to 10", low)
+        self.assertIn("increase 'total' by 1", low)
+        self.assertIn("decrease 'total' by 2", low)
+
+    def test_print_and_fstring(self):
+        out = decode('name = "Ada"\nprint(f"Hello, {name}!")')
+        low = out.lower()
+        self.assertIn('display the message "hello, ___!"', low)
+        self.assertIn("filling the blank in with 'name'", low)
+
+    def test_input(self):
+        out = decode('age = input("How old are you? ")')
+        low = out.lower()
+        self.assertIn("ask the person at the keyboard", low)
+        self.assertIn("store their answer in a value called 'age'", low)
+
+    def test_if_elif_else_and_comparisons(self):
+        out = decode(
+            """
+            if age >= 18:
+                print("adult")
+            elif age == 13:
+                print("teen")
+            else:
+                print("child")
+            """
+        )
+        low = out.lower()
+        self.assertIn("if 'age' is at least 18, then:", low)
+        self.assertIn("otherwise, if 'age' is equal to 13, then:", low)
+        self.assertIn("otherwise:", low)
+
+    def test_for_range_loop(self):
+        out = decode('for i in range(5):\n    print("hi")')
+        low = out.lower()
+        self.assertIn("repeat the following 5 times", low)
+        self.assertIn("'i'", out)
+
+    def test_while_loop_and_boolean_words(self):
+        out = decode("while n > 0 and n != 7:\n    n -= 1")
+        low = out.lower()
+        self.assertIn("keep repeating", low)
+        self.assertIn("'n' is greater than 0", low)
+        self.assertIn(" and ", low)
+        self.assertIn("'n' is not 7", low)
+
+    def test_function_definition_defaults_and_return(self):
+        out = decode(
+            """
+            def greet(name, times=2):
+                return name
+            """
+        )
+        low = out.lower()
+        self.assertIn("a set of instructions called 'greet'", low)
+        self.assertIn("'name'", out)
+        self.assertIn("normally 2 if none is given", low)
+        self.assertIn("hand back 'name' as the answer", low)
+
+    def test_class_with_init_and_method(self):
+        out = decode(
+            """
+            class Dog:
+                def __init__(self, name):
+                    self.name = name
+
+                def bark(self):
+                    print("Woof")
+            """
+        )
+        low = out.lower()
+        self.assertIn("a blueprint called 'dog' for making dogs", low)
+        self.assertIn("when a new dog is created", low)
+        self.assertIn("'name'", out)
+        self.assertIn("action called 'bark'", low)
+
+    def test_try_except_finally(self):
+        out = decode(
+            """
+            try:
+                x = 1
+            except ValueError:
+                pass
+            finally:
+                print("done")
+            """
+        )
+        low = out.lower()
+        self.assertIn("attempt the following steps", low)
+        self.assertIn("problem", low)
+        self.assertIn("'valueerror'", low)
+        self.assertIn("finally, whether or not a problem happened", low)
+
+    def test_with_statement(self):
+        out = decode(
+            """
+            with open("notes.txt") as f:
+                data = f.read()
+            """
+        )
+        low = out.lower()
+        self.assertIn('open the file named the text "notes.txt"', low)
+        self.assertIn("call it 'f'", low)
+        self.assertIn("tidy up automatically", low)
+
+    def test_list_and_dict_literals(self):
+        out = decode('nums = [1, 2, 3]\nages = {"Ada": 36}')
+        low = out.lower()
+        self.assertIn("a list containing 1, 2 and 3", low)
+        self.assertIn("lookup table", low)
+        self.assertIn('"ada" paired with 36', low)
+
+    def test_list_comprehension(self):
+        out = decode("evens = [n for n in nums if n % 2 == 0]")
+        low = out.lower()
+        self.assertIn("a list built by", low)
+        self.assertIn("for each 'n' in 'nums'", low)
+        self.assertIn("only when", low)
+        self.assertIn("remainder of dividing", low)
+
+    def test_lambda(self):
+        out = decode("double = lambda x: x * 2")
+        low = out.lower()
+        self.assertIn("unnamed set of instructions", low)
+        self.assertIn("takes 'x'", low)
+        self.assertIn("gives back 'x' times 2", low)
+
+    def test_comments_become_notes(self):
+        out = decode("# add up the bill\ntotal = 0")
+        self.assertIn('Note from the programmer: "add up the bill"', out)
+
+    def test_no_banned_jargon_in_common_output(self):
+        out = decode(
+            """
+            # a small program
+            def add(a, b):
+                return a + b
+
+            items = [1, 2]
+            for i in range(3):
+                items.append(i)
+            print(f"{len(items)} items")
+            """
+        )
+        low = out.lower()
+        for word in (
+            "instantiate", "iterate", "boolean", "integer",
+            "increment", "decrement", "invoke", "parameter",
+            "concatenate", "null",
+        ):
+            self.assertNotIn(word, low, f"banned jargon {word!r} in output")
+
+    def test_garbage_input_does_not_crash(self):
+        for garbage in (
+            "@@@ ~~~ ((( this is not python at all",
+            "def broken(:\n    ????",
+            "\x00\x01 binary junk \xff",
+            "",
+            "   \n\t\n",
+        ):
+            out = translate(garbage, language="python")
+            self.assertIsInstance(out, str)
+            self.assertTrue(out.strip())
+
+    def test_nesting_produces_deeper_indentation(self):
+        out = decode(
+            """
+            if x > 0:
+                print("positive")
+            """
+        )
+        lines = out.splitlines()
+        header = next(l for l in lines if "If 'x'" in l)
+        body = next(l for l in lines if "positive" in l)
+        header_indent = len(header) - len(header.lstrip())
+        body_indent = len(body) - len(body.lstrip())
+        self.assertGreater(body_indent, header_indent)
+
+    def test_autodetection_picks_python(self):
+        snippet = textwrap.dedent(
+            """
+            import math
+
+            def area(radius):
+                if radius <= 0:
+                    return None
+                return math.pi * radius ** 2
+
+            for r in range(1, 4):
+                print(f"circle {r}: {area(r)}")
+            """
+        )
+        self.assertEqual(detect_language(snippet), "python")
+
+    def test_autodetection_by_filename(self):
+        self.assertEqual(detect_language("x = 1", filename="script.py"), "python")
+
+
+if __name__ == "__main__":
+    unittest.main()

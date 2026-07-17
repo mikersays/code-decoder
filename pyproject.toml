@@ -1,0 +1,16 @@
+[project]
+name = "code-decoder"
+version = "0.1.0"
+description = "Translate source code into plain English that anyone can read"
+requires-python = ">=3.10"
+readme = "README.md"
+
+[project.scripts]
+code-decoder = "code_decoder.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["code_decoder*"]

@@ -1,0 +1,1760 @@
+"""Plain-English translator for Java.
+
+Line-based: uses :func:`code_decoder.core.iter_code_lines` for brace nesting
+and a length-preserving string mask so operators and comment marks inside
+string literals never confuse the parsing. Every unrecognized line falls back
+to quoting the code verbatim — :meth:`translate` never raises.
+"""
+
+from __future__ import annotations
+
+import re
+
+from ..core import Translator, register, iter_code_lines, quote
+
+# Same literal shapes core.mask_strings recognizes (Java has no backticks, but
+# masking them is harmless). We substitute a length-preserving filler so that
+# positions found in the masked line can be used to slice the original line.
+_STRING_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"'
+    r"|'(?:\\.|[^'\\])*'"
+)
+
+_NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?[LlFfDd]?")
+_IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*")
+
+_KEYWORDS = {
+    "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char",
+    "class", "const", "continue", "default", "do", "double", "else", "enum",
+    "extends", "final", "finally", "float", "for", "goto", "if", "implements",
+    "import", "instanceof", "int", "interface", "long", "native", "new",
+    "package", "private", "protected", "public", "return", "short", "static",
+    "strictfp", "super", "switch", "synchronized", "this", "throw", "throws",
+    "transient", "try", "void", "volatile", "while", "var", "record",
+}
+
+_MODIFIER_WORDS = (
+    "public", "private", "protected", "static", "final", "abstract",
+    "synchronized", "native", "transient", "volatile", "strictfp", "default",
+)
+
+_WHOLE_TYPES = {"int", "long", "short", "byte", "Integer", "Long", "Short",
+                "Byte", "BigInteger"}
+_DECIMAL_TYPES = {"double", "float", "Double", "Float", "BigDecimal"}
+_TEXT_TYPES = {"String", "CharSequence", "StringBuilder", "StringBuffer"}
+_BOOL_TYPES = {"boolean", "Boolean"}
+_CHAR_TYPES = {"char", "Character"}
+_LIST_TYPES = {"ArrayList", "List", "LinkedList", "Collection", "Iterable"}
+_MAP_TYPES = {"HashMap", "Map", "TreeMap", "LinkedHashMap", "Hashtable"}
+
+_SCANNER_READS = {
+    "nextInt": "a whole number",
+    "nextLong": "a whole number",
+    "nextDouble": "a number (decimals are allowed)",
+    "nextFloat": "a number (decimals are allowed)",
+    "nextBoolean": "either true or false",
+    "nextLine": "a line of text",
+    "next": "a single word",
+}
+
+
+def _mask(line: str) -> str:
+    """Blank out string contents but keep the line's length unchanged."""
+    return _STRING_RE.sub(
+        lambda m: m.group(0)[0] + "\x00" * (len(m.group(0)) - 2) + m.group(0)[-1],
+        line,
+    )
+
+
+def _flatten_block_comments(code: str) -> str:
+    """Turn /* ... */ comments into // lines so they become programmer notes."""
+
+    def repl(m: re.Match) -> str:
+        text = m.group(1)
+        lines = [ln.strip().strip("*").strip() for ln in text.splitlines()]
+        lines = [ln for ln in lines if ln]
+        return "\n".join("// " + ln for ln in lines)
+
+    try:
+        return re.sub(r"/\*+(.*?)\*+/", repl, code, flags=re.S)
+    except re.error:  # pragma: no cover - defensive
+        return code
+
+
+def _split_top(expr: str, sep: str) -> list[str]:
+    """Split on a single character at nesting depth 0, ignoring strings."""
+    masked = _mask(expr)
+    parts, depth, start = [], 0, 0
+    for i, ch in enumerate(masked):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == sep and depth == 0:
+            parts.append(expr[start:i])
+            start = i + 1
+    parts.append(expr[start:])
+    return parts
+
+
+def _split_args(expr: str) -> list[str]:
+    """Split on commas at depth 0, treating <...> as nesting too (generics)."""
+    masked = _mask(expr)
+    parts, depth, start = [], 0, 0
+    for i, ch in enumerate(masked):
+        if ch in "([{<":
+            depth += 1
+        elif ch in ")]}>":
+            depth = max(depth - 1, 0)
+        elif ch == "," and depth == 0:
+            parts.append(expr[start:i])
+            start = i + 1
+    parts.append(expr[start:])
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _find_top(masked: str, token: str) -> int:
+    """Index of a token at nesting depth 0 (outside strings), or -1."""
+    depth = 0
+    i = 0
+    while i < len(masked):
+        ch = masked[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and masked.startswith(token, i):
+            return i
+        i += 1
+    return -1
+
+
+def _join_words(items: list[str]) -> str:
+    items = [i for i in items if i]
+    if not items:
+        return ""
+    if len(items) == 1:
+        return items[0]
+    return ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def _plural(name: str) -> str:
+    """Naive plural of a class name, for 'a blueprint for making dogs'."""
+    word = name.strip()
+    lowered = word[0].lower() + word[1:] if word else word
+    if re.search(r"[^aeiou]y$", lowered):
+        return lowered[:-1] + "ies"
+    if lowered.endswith(("s", "x", "z", "ch", "sh")):
+        return lowered + "es"
+    return lowered + "s"
+
+
+def _noun(name: str) -> str:
+    """'Library' -> 'library', for prose like 'a new library'."""
+    word = name.strip()
+    return (word[0].lower() + word[1:]) if word else word
+
+
+def _parse_type(t: str):
+    """Return (base_name, generic_args, array_dims) for a Java type."""
+    t = t.strip()
+    dims = 0
+    while t.endswith("[]"):
+        t = t[:-2].strip()
+        dims += 1
+    if t.endswith("..."):
+        t = t[:-3].strip()
+        dims += 1
+    base, args = t, []
+    lt = t.find("<")
+    if lt != -1 and t.endswith(">"):
+        base = t[:lt].strip()
+        inner = t[lt + 1:-1].strip()
+        if inner:
+            args = _split_args(inner)
+    return base, args, dims
+
+
+def _type_plural(t: str) -> str:
+    base, args, dims = _parse_type(t)
+    if dims:
+        return "lists"
+    if base in _WHOLE_TYPES:
+        return "whole numbers"
+    if base in _DECIMAL_TYPES:
+        return "numbers with decimals"
+    if base in _TEXT_TYPES:
+        return "pieces of text"
+    if base in _BOOL_TYPES:
+        return "true/false values"
+    if base in _CHAR_TYPES:
+        return "single characters"
+    if base in _LIST_TYPES:
+        return "lists"
+    if base in _MAP_TYPES:
+        return "lookup tables"
+    if base in ("Object", "var", "T", "E", "K", "V"):
+        return "values"
+    if base and base[0].isupper():
+        return _plural(base)
+    return "values"
+
+
+def _type_singular(t: str) -> str:
+    """Describe a Java type in plain words: 'int' -> 'a whole number'."""
+    base, args, dims = _parse_type(t)
+    if dims >= 2:
+        plural = _type_plural(base + ("<" + ", ".join(args) + ">" if args else ""))
+        return f"a grid (rows and columns) of {plural}"
+    if dims:
+        return "a list of " + _type_plural(base + ("<" + ", ".join(args) + ">" if args else ""))
+    if base in _WHOLE_TYPES:
+        return "a whole number"
+    if base in _DECIMAL_TYPES:
+        return "a number with decimals"
+    if base in _TEXT_TYPES:
+        return "some text"
+    if base in _BOOL_TYPES:
+        return "a true/false value"
+    if base in _CHAR_TYPES:
+        return "a single character"
+    if base in _LIST_TYPES:
+        extra = f" of {_type_plural(args[0])}" if args else ""
+        return "a list" + extra
+    if base in _MAP_TYPES:
+        if len(args) == 2:
+            return (
+                f"a lookup table where {_type_plural(args[0])} point to "
+                f"{_type_plural(args[1])}"
+            )
+        return "a lookup table"
+    if base in ("Object", "var"):
+        return "a value (of any kind)"
+    if base and base[0].isupper():
+        return f"a {quote(base)} object"
+    return "a value"
+
+
+# Regexes for structure ------------------------------------------------------
+
+_CLASS_RE = re.compile(
+    r"^(?:(?:public|private|protected|final|abstract|static)\s+)*class\s+"
+    r"([A-Za-z_$][\w$]*)(?:\s*<[^{}]*>)?"
+    r"(?:\s+extends\s+([\w$.]+(?:\s*<[^{}]*>)?))?"
+    r"(?:\s+implements\s+([\w$.,\s<>]+?))?$"
+)
+_INTERFACE_RE = re.compile(
+    r"^(?:(?:public|private|protected|abstract|static)\s+)*interface\s+"
+    r"([A-Za-z_$][\w$]*)(?:\s*<[^{}]*>)?(?:\s+extends\s+([\w$.,\s<>]+?))?$"
+)
+_ENUM_RE = re.compile(
+    r"^(?:(?:public|private|protected|static)\s+)*enum\s+([A-Za-z_$][\w$]*)$"
+)
+_METHOD_RE = re.compile(
+    r"^(?P<mods>(?:(?:public|private|protected|static|final|abstract|"
+    r"synchronized|native|default|strictfp)\s+)*)"
+    r"(?P<ret>[\w$.]+(?:\s*<[^{}()]*>)?(?:\s*\[\s*\])*)\s+"
+    r"(?P<name>[\w$]+)\s*\((?P<params>.*)\)\s*(?:throws\s+[\w$.,\s]+)?$"
+)
+_CTOR_RE = re.compile(
+    r"^(?P<mods>(?:(?:public|private|protected)\s+)*)"
+    r"(?P<name>[A-Z][\w$]*)\s*\((?P<params>.*)\)\s*(?:throws\s+[\w$.,\s]+)?$"
+)
+_DECL_RE = re.compile(
+    r"^(?P<mods>(?:(?:public|private|protected|static|final|transient|volatile)\s+)*)"
+    r"(?P<type>[A-Za-z_$][\w$]*(?:\s*<[^<>=;]*(?:<[^<>]*>[^<>=;]*)*>)?(?:\s*\[\s*\])*)"
+    r"\s+(?P<name>[A-Za-z_$][\w$]*)\s*(?:=\s*(?P<value>.+))?$"
+)
+
+
+@register
+class JavaTranslator(Translator):
+    name = "java"
+    display_name = "Java"
+    aliases = ("jdk", "jvm")
+    extensions = (".java",)
+    signature_patterns = (
+        r"\bSystem\.out\.print(?:ln|f)?\s*\(",
+        r"\bSystem\.exit\s*\(",
+        r"\bpublic\s+(?:final\s+|abstract\s+)?class\s+\w+",
+        r"\bpublic\s+static\s+void\s+main\b",
+        r"\bimport\s+java[a-z]*\.[\w.*]+\s*;",
+        r"\bpackage\s+[a-z][\w.]*\s*;",
+        r"\bprivate\s+(?:static\s+|final\s+)*\w+(?:<[^>]*>)?\s+\w+\s*[;=(]",
+        r"\bpublic\s+\w+(?:<[^>]*>)?\s+\w+\s*\(",
+        r"\bnew\s+\w+\s*<",
+        r"@Override\b",
+        r"\bString\s+\w+\s*[;=)]",
+        r"\bboolean\s+\w+\b",
+        r"\bnew\s+Scanner\s*\(",
+        r"\bArrayList<",
+    )
+
+    # ------------------------------------------------------------------
+    # entry point
+    # ------------------------------------------------------------------
+
+    def translate(self, code: str):
+        exp = self.new_explanation()
+        try:
+            source = _flatten_block_comments(str(code))
+        except Exception:  # pragma: no cover - defensive
+            source = str(code)
+        contexts: list[tuple[str, str, int]] = []  # (kind, name, depth)
+        braceless_at: int | None = None  # depth of a brace-less loop header
+        for depth, line in iter_code_lines(source):
+            try:
+                while contexts and depth <= contexts[-1][2]:
+                    contexts.pop()
+
+                masked = _mask(line)
+
+                # Comments ------------------------------------------------
+                note = None
+                ci = masked.find("//")
+                if ci == 0:
+                    exp.add(depth, self._note(line[2:]))
+                    continue
+                if ci > 0:
+                    note = line[ci + 2:].strip()
+                    line = line[:ci].rstrip()
+                    masked = masked[:ci].rstrip()
+                if not line:
+                    if note:
+                        exp.add(depth, self._note(note))
+                    continue
+
+                # The one statement after a brace-less `for (...)` header is
+                # its body: show it indented under the loop sentence.
+                disp = depth
+                if braceless_at is not None:
+                    if depth == braceless_at:
+                        disp = depth + 1
+                    braceless_at = None
+
+                sentence, ctx = self._line_sentence(line, masked, depth, contexts)
+                if ctx:
+                    contexts.append(ctx)
+                stripped_line = line.strip().rstrip(";").strip()
+                if re.match(r"^for\s*\(", _mask(stripped_line)) and _mask(
+                    stripped_line
+                ).rstrip().endswith(")"):
+                    braceless_at = depth
+                if sentence:
+                    exp.add(disp, sentence)
+                if note:
+                    exp.add(disp, self._note(note))
+            except Exception:
+                try:
+                    exp.add(depth, f"Run this instruction: `{line}`.")
+                except Exception:  # pragma: no cover - defensive
+                    pass
+        return exp
+
+    # ------------------------------------------------------------------
+    # one line -> one sentence
+    # ------------------------------------------------------------------
+
+    def _line_sentence(self, line, masked, depth, contexts):
+        """Return (sentence_or_None, new_context_or_None)."""
+        stripped = line.strip().rstrip(";").strip()
+        smasked = _mask(stripped)
+
+        m = re.match(r"^\}?\s*else\s+if\s*\(", smasked)
+        if m and smasked.rstrip().endswith(("{", ")")):
+            cond = self._inner(stripped, "(", ")")
+            return (f"Otherwise, if {self._condition(cond)}, then:", None)
+        if re.fullmatch(r"\}?\s*else\s*\{?", stripped):
+            return ("Otherwise:", None)
+        m = re.match(
+            r"^\}?\s*catch\s*\(\s*([\w$.|\s]+?)\s+([\w$]+)\s*\)\s*\{?$", stripped
+        )
+        if m:
+            return (
+                "If anything went wrong above, do the following instead "
+                f"(the problem is called {quote(m.group(2))}):",
+                None,
+            )
+        if re.fullmatch(r"\}?\s*catch\s*\([^)]*\)\s*\{?", smasked):
+            return ("If anything went wrong above, do the following instead:", None)
+        if re.fullmatch(r"\}?\s*finally\s*\{?", stripped):
+            return (
+                "Afterwards, whether or not something went wrong, do the following:",
+                None,
+            )
+        m = re.match(r"^\}\s*while\s*\((.*)\)$", smasked)
+        if m:
+            cond = self._inner(stripped, "(", ")")
+            return (
+                f"Repeat all of the steps above as long as {self._condition(cond)}.",
+                None,
+            )
+
+        # Pure structural punctuation carries no meaning of its own.
+        if re.fullmatch(r"[{}\[\]();,]+", stripped or line.strip()):
+            return (None, None)
+
+        # Annotations ------------------------------------------------------
+        if stripped.startswith("@"):
+            if stripped == "@Override":
+                return (
+                    "The next ability is this blueprint's own version, replacing "
+                    "the one it inherited.",
+                    None,
+                )
+            return (f"Mark the next item with the special label `{stripped}`.", None)
+
+        # Header lines (end with an opening brace).
+        if masked.rstrip().rstrip(";").endswith("{"):
+            head = line.strip().rstrip(";").strip()
+            head = head[:-1].strip() if head.endswith("{") else head
+            return self._header(head, depth, contexts)
+
+        return (self._statement(stripped, depth, contexts), None)
+
+    # ------------------------------------------------------------------
+    # block headers
+    # ------------------------------------------------------------------
+
+    def _header(self, head, depth, contexts):
+        """Sentence for a line that opens a `{ ... }` block."""
+        masked = _mask(head)
+
+        m = re.match(r"^if\s*\(", masked)
+        if m:
+            cond = self._inner(head, "(", ")")
+            return (f"If {self._condition(cond)}, then:", None)
+
+        m = re.match(r"^for\s*\(", masked)
+        if m:
+            return (self._for_header(self._inner(head, "(", ")")), None)
+
+        m = re.match(r"^while\s*\(", masked)
+        if m:
+            cond = self._inner(head, "(", ")")
+            return (
+                f"As long as {self._condition(cond)}, keep repeating the following:",
+                None,
+            )
+
+        if re.fullmatch(r"do", head):
+            return (
+                "Do the following at least once (a check at the end decides "
+                "whether to repeat):",
+                None,
+            )
+
+        m = re.match(r"^switch\s*\(", masked)
+        if m:
+            subject = self._inner(head, "(", ")")
+            return (
+                f"Look at {self._operand(subject)} and jump to whichever case "
+                "below matches:",
+                None,
+            )
+
+        if re.fullmatch(r"try(\s*\([^)]*\))?", masked):
+            return (
+                "Try the following steps, keeping watch in case something goes wrong:",
+                None,
+            )
+
+        m = _CLASS_RE.match(head)
+        if m:
+            name, base, impl = m.group(1), m.group(2), m.group(3)
+            sentence = (
+                f"Define a blueprint called {quote(name)} for making {_plural(name)}"
+            )
+            if base:
+                sentence += f", building on the {quote(base.split('<')[0].strip())} blueprint"
+            sentence += "."
+            if impl:
+                promises = _join_words(
+                    [quote(p.split("<")[0].strip()) for p in impl.split(",") if p.strip()]
+                )
+                sentence += (
+                    f" It promises to provide every ability listed in the "
+                    f"{promises} contract."
+                )
+            return (sentence + " It works like this:", ("class", name, depth))
+
+        m = _INTERFACE_RE.match(head)
+        if m:
+            name = m.group(1)
+            return (
+                f"Define a contract called {quote(name)}: a list of abilities "
+                "that any blueprint following it promises to provide. "
+                "The abilities are:",
+                ("interface", name, depth),
+            )
+
+        m = _ENUM_RE.match(head)
+        if m:
+            name = m.group(1)
+            return (
+                f"Define a fixed set of allowed choices called {quote(name)}. "
+                "The choices are:",
+                ("enum", name, depth),
+            )
+
+        # The main method: where the program starts.
+        if re.search(r"\bvoid\s+main\s*\(", masked) and "static" in masked:
+            return (
+                "This is where the program starts running. When it runs, it "
+                "does the following:",
+                None,
+            )
+
+        inside_class = bool(contexts) and contexts[-1][0] == "class"
+        class_name = contexts[-1][1] if contexts else ""
+
+        # Constructor: same name as the class, no return type.
+        m = _CTOR_RE.match(masked)
+        if m and inside_class and m.group("name") == class_name:
+            params = self._param_list(self._inner(head, "(", ")"))
+            given = (
+                f"it is given {_join_words([f'{quote(n)} ({t})' for n, t in params])}, and "
+                if params
+                else ""
+            )
+            return (
+                f"Whenever a new {_noun(class_name)} is created, {given}"
+                "it does the following to set itself up:",
+                None,
+            )
+
+        # Ordinary method definitions.
+        m = _METHOD_RE.match(masked)
+        if m and m.group("name") not in _KEYWORDS and m.group("ret") not in ("new", "return"):
+            return (
+                self._method_sentence(
+                    m.group("mods"),
+                    m.group("ret").strip(),
+                    m.group("name"),
+                    self._inner(head, "(", ")"),
+                    inside_class,
+                ),
+                None,
+            )
+
+        # A static { ... } setup block.
+        if re.fullmatch(r"static", head):
+            return (
+                "Before anything else uses this blueprint, do the following "
+                "one-time setup:",
+                None,
+            )
+
+        sentence = self._statement(head, depth, contexts)
+        if sentence.startswith("Run this instruction"):
+            return (f"Under the instruction `{head}`, do the following:", None)
+        return (sentence + " In detail:", None)
+
+    def _method_sentence(self, mods, ret, name, params, inside_class):
+        param_list = self._param_list(params)
+        if inside_class:
+            sentence = f"Give it an ability called {quote(name)}."
+        else:
+            sentence = f"Define a set of instructions called {quote(name)}."
+        if param_list:
+            described = _join_words([f"{quote(n)} ({t})" for n, t in param_list])
+            sentence += f" It needs to be given {described}."
+        else:
+            sentence += " It needs nothing to start."
+        if ret == "void":
+            sentence += " It gives nothing back."
+        else:
+            sentence += f" It hands back {_type_singular(ret)}."
+        if "static" in mods.split():
+            sentence += (
+                " It belongs to the blueprint itself, not to any one object "
+                "made from it."
+            )
+        return sentence + " When used, it does the following:"
+
+    def _param_list(self, params: str) -> list[tuple[str, str]]:
+        """[(name, plain-English type), ...] for a parameter list."""
+        out = []
+        for part in _split_args(params):
+            part = re.sub(r"^final\s+", "", part.strip())
+            part = re.sub(r"@[\w$]+\s+", "", part)
+            m = re.match(r"^(.*?)\s*([A-Za-z_$][\w$]*)$", part)
+            if m and m.group(1).strip():
+                out.append((m.group(2), _type_singular(m.group(1).strip())))
+            elif part:
+                out.append((part, "a value"))
+        return out
+
+    # ------------------------------------------------------------------
+    # for-loop headers
+    # ------------------------------------------------------------------
+
+    def _for_header(self, inner: str) -> str:
+        masked = _mask(inner)
+
+        # Enhanced for: for (String name : names)
+        colon = _find_top(masked, ":")
+        if colon != -1 and _find_top(masked, ";") == -1:
+            left = inner[:colon].strip()
+            coll = inner[colon + 1:].strip()
+            m = re.match(r"^(.*?)\s*([A-Za-z_$][\w$]*)$", left)
+            if m and m.group(1).strip():
+                item, item_type = m.group(2), m.group(1).strip()
+                what = (
+                    f"the list {quote(coll)}"
+                    if _IDENT_RE.fullmatch(coll)
+                    else self._operand(coll)
+                )
+                return (
+                    f"Go through {what} one item at a time, calling each one "
+                    f"{quote(item)} ({_type_singular(item_type)}), and do the "
+                    "following for each:"
+                )
+
+        parts = [p.strip() for p in _split_top(inner, ";")]
+        if len(parts) == 3:
+            init, cond, update = parts
+            m_init = re.match(
+                r"^(?:(?:int|long|short|byte|var)\s+)?([\w$]+)\s*=\s*(.+)$", init
+            )
+            if m_init:
+                var, start = m_init.group(1), m_init.group(2).strip()
+                m_dcond = re.match(rf"^{re.escape(var)}\s*(>=|>)\s*(.+)$", cond)
+                m_down = re.fullmatch(
+                    rf"(?:{re.escape(var)}--|--{re.escape(var)}|{re.escape(var)}-=1)",
+                    update.replace(" ", ""),
+                )
+                if m_dcond and m_down:
+                    limit = m_dcond.group(2).strip()
+                    lower = (
+                        f"down to {self._operand(limit)}"
+                        if m_dcond.group(1) == ">="
+                        else f"down to just above {self._operand(limit)}"
+                    )
+                    return (
+                        f"Counting {quote(var)} backwards from "
+                        f"{self._operand(start)} {lower}, repeat the following:"
+                    )
+                m_cond = re.match(rf"^{re.escape(var)}\s*(<=|<)\s*(.+)$", cond)
+                m_up = re.fullmatch(
+                    rf"(?:{re.escape(var)}\+\+|\+\+{re.escape(var)}|{re.escape(var)}\+=1)",
+                    update.replace(" ", ""),
+                )
+                if m_cond and m_up:
+                    limit = m_cond.group(2).strip()
+                    op = m_cond.group(1)
+                    m_len = re.fullmatch(
+                        r"([\w$][\w$.]*)\.(?:length|size\(\))", limit
+                    )
+                    if start == "0" and m_len and op == "<":
+                        return (
+                            f"Go through the list {quote(m_len.group(1))} one "
+                            f"position at a time (counting positions with "
+                            f"{quote(var)}, starting at 0), and do the following "
+                            "for each:"
+                        )
+                    if start == "0" and _NUMBER_RE.fullmatch(limit) and op == "<":
+                        return (
+                            f"Repeat the following {limit} times, counting "
+                            f"{quote(var)} up from 0:"
+                        )
+                    upper = (
+                        f"up to and including {self._operand(limit)}"
+                        if op == "<="
+                        else f"up to (but not including) {self._operand(limit)}"
+                    )
+                    return (
+                        f"Counting {quote(var)} from {self._operand(start)} "
+                        f"{upper}, repeat the following:"
+                    )
+            pieces = []
+            if init:
+                pieces.append(f"start with `{init}`")
+            if cond:
+                pieces.append(
+                    f"keep repeating the following as long as {self._condition(cond)}"
+                )
+            if update:
+                pieces.append(f"after each round, do `{update}`")
+            if pieces:
+                text = "; ".join(pieces)
+                return (text[0].upper() + text[1:]) + ":"
+        return f"Repeat the following (the loop is set up as `for ({inner})`):"
+
+    # ------------------------------------------------------------------
+    # simple statements
+    # ------------------------------------------------------------------
+
+    def _statement(self, line: str, depth: int = 0, contexts=None) -> str:
+        contexts = contexts or []
+        line = line.strip().rstrip(";").strip()
+        if not line:
+            return ""
+        masked = _mask(line)
+
+        # package / import ---------------------------------------------
+        m = re.match(r"^package\s+([\w$.]+)$", line)
+        if m:
+            return (
+                f"This file belongs to a group of program files (a package) "
+                f"called {quote(m.group(1))}."
+            )
+        m = re.match(r"^import\s+(static\s+)?([\w$.]+)\.\*$", line)
+        if m:
+            return (
+                f"Bring in all the ready-made tools from the {quote(m.group(2))} "
+                "toolbox so this file can use them."
+            )
+        m = re.match(r"^import\s+(static\s+)?([\w$.]+)\.([\w$]+)$", line)
+        if m:
+            where = m.group(2)
+            source = (
+                "Java's built-in toolbox"
+                if where.startswith(("java", "javax"))
+                else f"the {quote(where)} package"
+            )
+            return (
+                f"Bring in a ready-made tool called {quote(m.group(3))} from "
+                f"{source} so this file can use it."
+            )
+
+        # flow control ----------------------------------------------------
+        if line == "break":
+            return "Stop here and leave this loop (or choice) right away."
+        if line == "continue":
+            return "Skip the rest of this round and start the next one."
+        if line == "return":
+            return "Stop here and hand control back to whoever used these instructions."
+        m = re.match(r"^return\s+(.+)$", masked)
+        if m:
+            value = line[m.start(1):].strip()
+            return f"Hand back {self._value(value)} as the answer."
+        m = re.match(r"^throw\s+(.+)$", masked)
+        if m:
+            value = line[m.start(1):].strip()
+            m_err = re.match(r"^new\s+[\w$.]*(?:Exception|Error)\s*\((.*)\)$", _mask(value))
+            if m_err:
+                msg = self._inner(value, "(", ")")
+                if msg.strip():
+                    return (
+                        "Stop everything here and report a problem, saying: "
+                        f"{self._value(msg)}."
+                    )
+                return "Stop everything here and report a problem."
+            return f"Stop everything here and report a problem: {self._value(value)}."
+        m = re.match(r"^System\.exit\s*\(", masked)
+        if m:
+            return "Stop the entire program right here."
+
+        # printing ----------------------------------------------------------
+        m = re.match(r"^System\.(?:out|err)\.(println|print|printf)\s*\(", masked)
+        if m:
+            kind = m.group(1)
+            args = self._inner(line, "(", ")")
+            if kind == "printf":
+                parts = _split_args(args)
+                fmt = self._value(parts[0]) if parts else "nothing"
+                rest = _join_words([self._value(a) for a in parts[1:]])
+                if rest:
+                    return (
+                        f"Display {fmt} on the screen, filling its % slots "
+                        f"with {rest}."
+                    )
+                return f"Display {fmt} on the screen."
+            if not args.strip():
+                return "Display a blank line on the screen."
+            arg_list = _split_args(args)
+            tail = (
+                " (without moving to the next line afterwards)"
+                if kind == "print"
+                else ""
+            )
+            if len(arg_list) == 1:
+                only = arg_list[0]
+                plus_parts = [p.strip() for p in _split_top(only, "+") if p.strip()]
+                if len(plus_parts) > 1 and any(p[:1] == '"' for p in plus_parts):
+                    described = _join_words([self._value(p) for p in plus_parts])
+                    return (
+                        f"Join together {described} into one message, and "
+                        f"display it on the screen{tail}."
+                    )
+            described = _join_words([self._value(a) for a in arg_list])
+            return f"Display {described} on the screen{tail}."
+
+        # switch labels ------------------------------------------------
+        m2 = re.match(r"^case\s+(.+?):?$", masked)
+        if m2:
+            value = line[m2.start(1):].rstrip(":").strip()
+            return f"If it is {self._value(value)}:"
+        if line.rstrip(":") == "default" and masked.startswith("default"):
+            return "If none of the cases above matched:"
+
+        # enum options -------------------------------------------------
+        if contexts and contexts[-1][0] == "enum" and depth == contexts[-1][2] + 1:
+            if re.fullmatch(r"[A-Z_][\w$]*(?:\s*,\s*[A-Z_][\w$]*)*,?", line):
+                names = [quote(n.strip()) for n in line.rstrip(",").split(",")]
+                return f"One of the choices: {_join_words(names)}." if len(names) == 1 else (
+                    f"The choices include {_join_words(names)}."
+                )
+
+        # a promised ability inside an interface ------------------------
+        if contexts and contexts[-1][0] == "interface" and depth == contexts[-1][2] + 1:
+            m = _METHOD_RE.match(masked)
+            if m and m.group("name") not in _KEYWORDS:
+                params = self._param_list(self._inner(line, "(", ")"))
+                given = (
+                    f", given {_join_words([f'{quote(n)} ({t})' for n, t in params])}"
+                    if params
+                    else ""
+                )
+                gives = (
+                    "gives nothing back"
+                    if m.group("ret").strip() == "void"
+                    else f"hands back {_type_singular(m.group('ret').strip())}"
+                )
+                return (
+                    f"An ability called {quote(m.group('name'))}{given}, "
+                    f"which {gives}."
+                )
+
+        # typed declarations (locals and fields) ------------------------
+        m = _DECL_RE.match(masked)
+        if m and self._looks_like_type(m.group("type")):
+            name = m.group("name")
+            if name not in _KEYWORDS:
+                mods = m.group("mods").split()
+                value = (
+                    line[m.start("value"):].strip()
+                    if m.group("value") is not None
+                    else None
+                )
+                type_text = m.group("type").strip()
+                is_field = bool(
+                    contexts
+                    and contexts[-1][0] in ("class", "interface")
+                    and depth == contexts[-1][2] + 1
+                )
+                if is_field:
+                    return self._field_sentence(mods, type_text, name, value)
+                return self._declaration_sentence(type_text, name, value)
+
+        # ++ / -- ------------------------------------------------------
+        m = re.fullmatch(r"([\w$][\w$.]*)\s*\+\+|\+\+\s*([\w$][\w$.]*)", line)
+        if m:
+            return f"Increase {self._target(m.group(1) or m.group(2))} by 1."
+        m = re.fullmatch(r"([\w$][\w$.]*)\s*--|--\s*([\w$][\w$.]*)", line)
+        if m:
+            return f"Decrease {self._target(m.group(1) or m.group(2))} by 1."
+
+        # compound assignment -------------------------------------------
+        m = re.match(r"^([\w$][\w$.\[\]\x00'\"]*)\s*([+\-*/%])=\s*(.+)$", masked)
+        if m and "==" not in masked:
+            target = line[m.start(1):m.end(1)]
+            value = line[m.start(3):].strip()
+            verb = {
+                "+": "Increase {t} by {v}.",
+                "-": "Decrease {t} by {v}.",
+                "*": "Multiply {t} by {v}.",
+                "/": "Divide {t} by {v}.",
+                "%": "Replace {t} with the remainder of dividing it by {v}.",
+            }[m.group(2)]
+            return verb.format(t=self._target(target), v=self._value(value))
+
+        # plain assignment ----------------------------------------------
+        eq = self._find_assignment(masked)
+        if eq != -1:
+            target = line[:eq].strip()
+            value = line[eq + 1:].strip()
+            if re.fullmatch(r"[\w$][\w$.\[\]\x00'\"]*", _mask(target)):
+                read = self._scanner_read(value)
+                if read:
+                    return (
+                        f"Ask the person at the keyboard to type {read}, and "
+                        f"store it in {self._target(target)}."
+                    )
+                m_grow = re.match(
+                    rf"^{re.escape(target)}\s*([+\-])\s*(.+)$", _mask(value)
+                )
+                if m_grow:
+                    extra = value[m_grow.start(2):].strip()
+                    verb = "Increase" if m_grow.group(1) == "+" else "Decrease"
+                    return f"{verb} {self._target(target)} by {self._value(extra)}."
+                m_this = re.match(r"^this\.([\w$]+)$", target)
+                if m_this:
+                    return (
+                        f"Store {self._value(value)} inside this object, calling "
+                        f"it its {quote(m_this.group(1))}."
+                    )
+                m_prop = re.match(r"^([\w$][\w$.]*)\.([\w$]+)$", target)
+                if m_prop:
+                    return (
+                        f"Change the {quote(m_prop.group(2))} of "
+                        f"{quote(m_prop.group(1))} to {self._value(value)}."
+                    )
+                m_grid = re.match(
+                    r"^([\w$]+)((?:\[[^\[\]]+\])+)$", _mask(target)
+                )
+                if m_grid:
+                    indices = re.findall(
+                        r"\[([^\[\]]+)\]", target[m_grid.start(2):m_grid.end(2)]
+                    )
+                    if len(indices) == 2:
+                        return (
+                            f"Replace the item in row {self._operand(indices[0])}, "
+                            f"column {self._operand(indices[1])} of "
+                            f"{quote(m_grid.group(1))} with {self._value(value)} "
+                            "(rows and columns start at 0)."
+                        )
+                m_pos = re.match(r"^([\w$]+)\[(.+)\]$", _mask(target))
+                if m_pos:
+                    pos = target[m_pos.start(2):m_pos.end(2)]
+                    return (
+                        f"Replace the item at position {self._operand(pos)} in "
+                        f"{quote(m_pos.group(1))} with {self._value(value)} "
+                        "(positions start at 0)."
+                    )
+                return f"Change {quote(target)} to {self._value(value)}."
+
+        # well-known list / lookup-table actions --------------------------
+        m = re.match(r"^([\w$][\w$.]*)\.add\s*\(", masked)
+        if m and masked.endswith(")"):
+            args = self._inner(line, "(", ")")
+            described = _join_words([self._value(a) for a in _split_args(args)])
+            return f"Add {described} to the end of the list {quote(m.group(1))}."
+        m = re.match(r"^([\w$][\w$.]*)\.put\s*\(", masked)
+        if m and masked.endswith(")"):
+            args = _split_args(self._inner(line, "(", ")"))
+            if len(args) == 2:
+                return (
+                    f"In the lookup table {quote(m.group(1))}, make "
+                    f"{self._value(args[0])} point to {self._value(args[1])}."
+                )
+        m = re.match(r"^([\w$][\w$.]*)\.remove\s*\(", masked)
+        if m and masked.endswith(")"):
+            args = self._inner(line, "(", ")")
+            return f"Remove {self._value(args)} from {quote(m.group(1))}."
+        m = re.fullmatch(r"([\w$][\w$.]*)\.clear\s*\(\s*\)", masked)
+        if m:
+            return f"Empty out {quote(m.group(1))} so it holds nothing."
+        m = re.fullmatch(r"([\w$][\w$.]*)\.close\s*\(\s*\)", masked)
+        if m:
+            return f"Close {quote(m.group(1))} now that it is no longer needed."
+
+        # a one-line enum: enum Mood { HAPPY, SAD, UNKNOWN } ----------------
+        m = re.match(
+            r"^(?:(?:public|private|protected|static|final)\s+)*enum\s+"
+            r"([\w$]+)\s*\{([^{}]*)\}$",
+            masked,
+        )
+        if m:
+            choices = [quote(c.strip()) for c in m.group(2).split(",") if c.strip()]
+            if len(choices) > 1:
+                listed = ", ".join(choices[:-1]) + " or " + choices[-1]
+            else:
+                listed = choices[0] if choices else "nothing"
+            return (
+                f"Define a fixed set of allowed choices called "
+                f"{quote(m.group(1))} — each one must be {listed}."
+            )
+
+        # a brace-less or one-line for loop ----------------------------------
+        m = re.match(r"^for\s*\(", masked)
+        if m:
+            close = self._matching_paren(line)
+            inner_text = self._inner(line, "(", ")")
+            rest = line[close + 1:].strip() if close != -1 else ""
+            header = self._for_header(inner_text)
+            if not rest:
+                return header
+            body = self._inline_actions(rest, depth, contexts)
+            return f"{header} {body}"
+
+        # single-line if (with or without braces), possibly with an else ----
+        m = re.match(r"^if\s*\(", masked)
+        if m:
+            cond = self._inner(line, "(", ")")
+            close = self._matching_paren(line)
+            rest = line[close + 1:].strip() if close != -1 else ""
+            if rest:
+                then_part, else_part = self._split_else(rest)
+                sentence = (
+                    f"If {self._condition(cond)}, then "
+                    f"{self._inline_actions(then_part, depth, contexts)}"
+                )
+                if else_part is not None:
+                    sentence = sentence.rstrip(".") + (
+                        ". Otherwise, "
+                        f"{self._inline_actions(else_part, depth, contexts)}"
+                    )
+                return sentence
+            return f"If {self._condition(cond)}, then:"
+        m = re.match(r"^else\s+(.+)$", masked)
+        if m:
+            rest = line[m.start(1):].strip()
+            inner = self._statement(rest, depth, contexts)
+            inner = inner[0].lower() + inner[1:] if inner else f"do `{rest}`"
+            return f"Otherwise, {inner}"
+
+        # bare calls ---------------------------------------------------------
+        m = re.fullmatch(r"([\w$]+)\s*\((.*)\)", masked)
+        if m and m.group(1) not in _KEYWORDS:
+            args = self._inner(line, "(", ")")
+            return (
+                f"Run the set of instructions called {quote(m.group(1))}"
+                f"{self._giving(args)}."
+            )
+        m = re.fullmatch(r"(this|super)\s*\((.*)\)", masked)
+        if m:
+            args = self._inner(line, "(", ")")
+            return f"First run this blueprint's own setup steps{self._giving(args)}."
+        m = re.fullmatch(r"([\w$][\w$.]*)\.([\w$]+)\s*\((.*)\)", masked)
+        if m:
+            obj, method = m.group(1), m.group(2)
+            args = self._inner(line, "(", ")")
+            return (
+                f"Use the {quote(method)} ability of {self._target(obj)[0].lower() + self._target(obj)[1:]}"
+                f"{self._giving(args)}."
+            )
+
+        return f"Run this instruction: `{line}`."
+
+    # ------------------------------------------------------------------
+    # inline bodies: `{ a; b; }` on one line
+    # ------------------------------------------------------------------
+
+    def _matching_brace(self, line: str) -> int:
+        masked = _mask(line)
+        start = masked.find("{")
+        if start == -1:
+            return -1
+        depth = 0
+        for i in range(start, len(masked)):
+            if masked[i] == "{":
+                depth += 1
+            elif masked[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    return i
+        return -1
+
+    def _split_else(self, rest: str):
+        """Split `{ a; } else { b; }` into (then_text, else_text_or_None)."""
+        masked = _mask(rest)
+        if masked.startswith("{"):
+            close = self._matching_brace(rest)
+            if close != -1:
+                then_part = rest[1:close].strip()
+                tail = rest[close + 1:].strip()
+                m = re.match(r"^else\b\s*(.*)$", _mask(tail))
+                if m:
+                    else_part = tail[m.start(1):].strip()
+                    if _mask(else_part).startswith("{"):
+                        eclose = self._matching_brace(else_part)
+                        if eclose != -1:
+                            else_part = else_part[1:eclose].strip()
+                    return then_part, else_part
+                return then_part, None
+        return rest, None
+
+    def _inline_actions(self, block: str, depth: int, contexts) -> str:
+        """Describe one or more `;`-separated statements as running prose."""
+        block = block.strip()
+        if _mask(block).startswith("{") and self._matching_brace(block) == len(block) - 1:
+            block = block[1:-1].strip()
+        pieces = []
+        for part in _split_top(block, ";"):
+            part = part.strip()
+            if not part:
+                continue
+            s = self._statement(part, depth, contexts)
+            if s:
+                pieces.append(s.rstrip(".").strip())
+        if not pieces:
+            return f"do `{block}`"
+        text = "; after that, ".join(
+            p[0].lower() + p[1:] if p else p for p in pieces
+        )
+        return text + "."
+
+    # ------------------------------------------------------------------
+    # declarations and fields
+    # ------------------------------------------------------------------
+
+    def _looks_like_type(self, type_text: str) -> bool:
+        base, _args, _dims = _parse_type(type_text)
+        if base in _KEYWORDS and base not in (
+            "int", "long", "short", "byte", "double", "float", "boolean",
+            "char", "var",
+        ):
+            return False
+        return (
+            base in _WHOLE_TYPES
+            or base in _DECIMAL_TYPES
+            or base in _TEXT_TYPES
+            or base in _BOOL_TYPES
+            or base in _CHAR_TYPES
+            or base == "var"
+            or (bool(base) and base[0].isupper())
+        )
+
+    def _declaration_sentence(self, type_text, name, value):
+        type_s = _type_singular(type_text)
+        if value is None:
+            return (
+                f"Set aside {type_s} called {quote(name)}; it has nothing in "
+                "it yet."
+            )
+        vmask = _mask(value)
+
+        # new Scanner(System.in): get ready to read the keyboard
+        if re.fullmatch(r"new\s+Scanner\s*\(\s*System\.in\s*\)", vmask):
+            return (
+                "Get ready to read what the person types at the keyboard, "
+                f"calling this reader {quote(name)}."
+            )
+
+        # keyboard input
+        read = self._scanner_read(value)
+        if read:
+            return (
+                f"Ask the person at the keyboard to type {read}, and store it "
+                f"in a value called {quote(name)}."
+            )
+
+        # new ArrayList<>() / new HashMap<>()
+        m = re.match(r"^new\s+([\w$]+)\s*(?:<[^(]*>)?\s*\((.*)\)$", vmask)
+        if m:
+            cls = m.group(1)
+            args = self._inner(value, "(", ")")
+            if cls in _LIST_TYPES and not args.strip():
+                base, gen, _dims = _parse_type(type_text)
+                holds = f" It will hold {_type_plural(gen[0])}." if gen else ""
+                return f"Create an empty list called {quote(name)}.{holds}"
+            if cls in _MAP_TYPES and not args.strip():
+                base, gen, _dims = _parse_type(type_text)
+                holds = (
+                    f" In it, each of the {_type_plural(gen[0])} will point to "
+                    f"one of the {_type_plural(gen[1])}."
+                    if len(gen) == 2
+                    else ""
+                )
+                return (
+                    f"Create an empty lookup table called {quote(name)}.{holds}"
+                )
+            return (
+                f"Using the {quote(cls)} blueprint, create a brand-new "
+                f"{_noun(cls)}{self._giving(args)}, and call it {quote(name)}."
+            )
+
+        return (
+            f"Create {type_s} called {quote(name)} and set it to "
+            f"{self._value(value)}."
+        )
+
+    def _field_sentence(self, mods, type_text, name, value):
+        type_s = _type_singular(type_text)
+        static = "static" in mods
+        final = "final" in mods
+        if static:
+            sentence = (
+                f"The blueprint itself keeps {type_s} called {quote(name)} "
+                "(one shared copy for everything made from it)"
+            )
+        else:
+            sentence = f"Each one keeps {type_s} called {quote(name)}"
+        if value is not None:
+            sentence += f", starting as {self._value(value)}"
+        sentence += "."
+        if final:
+            sentence += " Once set, it never changes."
+        if "private" in mods:
+            sentence += " Only this blueprint can see it."
+        elif "public" in mods:
+            sentence += " Anything in the program can see it."
+        elif "protected" in mods:
+            sentence += " Only this blueprint, and blueprints built on it, can see it."
+        return sentence
+
+    def _scanner_read(self, value: str):
+        """If value reads from a Scanner, say what kind of thing is typed."""
+        m = re.fullmatch(r"([\w$][\w$.]*)\.(\w+)\s*\(\s*\)", _mask(value))
+        if m and m.group(2) in _SCANNER_READS:
+            return _SCANNER_READS[m.group(2)]
+        return None
+
+    # ------------------------------------------------------------------
+    # expressions -> phrases
+    # ------------------------------------------------------------------
+
+    def _value(self, expr: str) -> str:
+        """Describe an expression that produces a value."""
+        expr = expr.strip().rstrip(";").strip()
+        if not expr:
+            return "nothing"
+        masked = _mask(expr)
+
+        if expr == "null":
+            return "nothing"
+        if expr in ("true", "false"):
+            return expr
+        if _NUMBER_RE.fullmatch(expr):
+            return expr.rstrip("LlFfDd")
+        if (
+            len(expr) >= 2
+            and expr[0] == '"'
+            and expr[-1] == '"'
+            and _STRING_RE.fullmatch(expr)
+        ):
+            content = expr[1:-1]
+            return f'the text "{content}"' if content else "an empty piece of text"
+        if (
+            len(expr) >= 3
+            and expr[0] == "'"
+            and expr[-1] == "'"
+            and _STRING_RE.fullmatch(expr)
+        ):
+            return f'the single character "{expr[1:-1]}"'
+
+        # (int) x style casts — only when the cast covers one simple value,
+        # so we never mis-describe what the cast applies to.
+        m = re.match(r"^\((int|long|short|byte|double|float|char|boolean)\)\s*(.+)$", masked)
+        if m:
+            rest = expr[m.start(2):].strip()
+            if re.fullmatch(r"[\w$.]+", _mask(rest)):
+                return (
+                    f"{self._value(rest)} (converted into "
+                    f"{_type_singular(m.group(1))})"
+                )
+
+        # lambda expressions: name -> body   /   (a, b) -> body
+        arrow = _find_top(masked, "->")
+        if arrow != -1:
+            params = expr[:arrow].strip()
+            body = expr[arrow + 2:].strip()
+            if params.startswith("(") and params.endswith(")"):
+                params = params[1:-1]
+            names = []
+            for p in _split_args(params):
+                bits = p.split()
+                names.append(bits[-1] if bits else p)
+            given = (
+                f"given {_join_words([quote(n) for n in names])}, "
+                if names
+                else "when used, "
+            )
+            if body.startswith("{"):
+                return (
+                    f"a small set of instructions kept for later: {given}it "
+                    f"runs the steps `{body}`"
+                )
+            return (
+                f"a small set of instructions kept for later: {given}it "
+                f"hands back {self._value(body)}"
+            )
+
+        # new Something(...)
+        m = re.match(r"^new\s+([\w$.]+)\s*(?:<[^(]*>)?\s*\((.*)\)$", masked)
+        if m:
+            cls = m.group(1)
+            args = self._inner(expr, "(", ")")
+            if cls in _LIST_TYPES and not args.strip():
+                return "an empty list"
+            if cls in _MAP_TYPES and not args.strip():
+                return "an empty lookup table"
+            return (
+                f"a brand-new {_noun(cls)} made from the {quote(cls)} blueprint"
+                f"{self._giving(args, parenthetical=True)}"
+            )
+        m = re.match(r"^new\s+([\w$.]+)\s*((?:\[[^\]]*\])+)$", masked)
+        if m:
+            dims = re.findall(r"\[([^\]]*)\]", expr[m.start(2):m.end(2)])
+            if len(dims) == 2 and all(d.strip() for d in dims):
+                return (
+                    f"a new {dims[0].strip()}-by-{dims[1].strip()} grid "
+                    f"(rows and columns) of {_type_plural(m.group(1))}"
+                )
+            size = dims[0].strip() if dims else ""
+            return (
+                f"a new list with room for {self._operand(size)} "
+                f"{_type_plural(m.group(1))}"
+            )
+
+        # ternary
+        q = self._find_ternary(masked)
+        if q:
+            cond = expr[: q[0]].strip()
+            then_v = expr[q[0] + 1: q[1]].strip()
+            else_v = expr[q[1] + 1:].strip()
+            return (
+                f"{self._value(then_v)} if {self._condition(cond)}, otherwise "
+                f"{self._value(else_v)}"
+            )
+
+        # sizes and lengths
+        m = re.fullmatch(r"([\w$][\w$.]*)\.size\(\)", masked)
+        if m:
+            return f"the number of items in {quote(m.group(1))}"
+        m = re.fullmatch(r"([\w$][\w$.]*)\.length\(\)", masked)
+        if m:
+            return f"the number of characters in the text {quote(m.group(1))}"
+        m = re.fullmatch(r"([\w$][\w$.]*)\.length", expr)
+        if m:
+            return f"the number of items in the list {quote(m.group(1))}"
+
+        # turning text into numbers and back
+        m = re.fullmatch(r"Integer\.parseInt\((.+)\)", masked)
+        if m:
+            arg = expr[m.start(1):expr.rfind(")")]
+            return f"{self._value(arg)}, read as a whole number"
+        m = re.fullmatch(r"Double\.parseDouble\((.+)\)", masked)
+        if m:
+            arg = expr[m.start(1):expr.rfind(")")]
+            return f"{self._value(arg)}, read as a number with decimals"
+        m = re.fullmatch(r"String\.valueOf\((.+)\)", masked)
+        if m:
+            arg = expr[m.start(1):expr.rfind(")")]
+            return f"{self._value(arg)}, turned into text"
+
+        # a few friendly Math helpers
+        m = re.fullmatch(r"Math\.(\w+)\((.+)\)", masked)
+        if m:
+            inner = expr[m.start(2):expr.rfind(")")]
+            args = _split_args(inner)
+            word = {
+                "sqrt": "the square root of {0}",
+                "abs": "{0}, made positive if it was negative",
+                "max": "the larger of {0} and {1}",
+                "min": "the smaller of {0} and {1}",
+                "round": "{0}, rounded to the nearest whole number",
+                "pow": "{0} raised to the power of {1}",
+            }.get(m.group(1))
+            if word:
+                try:
+                    return word.format(*[self._value(a) for a in args])
+                except (IndexError, KeyError):
+                    pass
+
+        # keyboard input used directly as a value
+        read = self._scanner_read(expr)
+        if read:
+            return f"whatever the person at the keyboard types next ({read})"
+
+        # joining text with +
+        plus_parts = _split_top(expr, "+") if "+" in masked else [expr]
+        plus_parts = [p for p in plus_parts if p.strip()]
+        if len(plus_parts) > 1 and any(p.strip()[:1] == '"' for p in plus_parts):
+            return (
+                _join_words([self._value(p.strip()) for p in plus_parts])
+                + ", all joined together into one piece of text"
+            )
+
+        # simple arithmetic with one kind of operator
+        for op, word in (
+            ("+", "plus"),
+            ("-", "minus"),
+            ("*", "times"),
+            ("/", "divided by"),
+            ("%", "remainder"),
+        ):
+            parts = self._binary_parts(expr, masked, op)
+            if parts:
+                if op == "%" and len(parts) == 2:
+                    return (
+                        f"the remainder of dividing {self._operand(parts[0])} "
+                        f"by {self._operand(parts[1])}"
+                    )
+                if op != "%":
+                    return f" {word} ".join(self._operand(p) for p in parts)
+
+        # mixed arithmetic like `subtotal + subtotal*TAX`
+        mixed = self._mixed_arith(expr, masked)
+        if mixed:
+            return mixed
+
+        # list.get(3) / map.get(key)
+        m = re.fullmatch(r"([\w$][\w$.]*)\.get\((.+)\)", masked)
+        if m:
+            arg = expr[m.start(2):expr.rfind(")")].strip()
+            if _NUMBER_RE.fullmatch(arg):
+                return (
+                    f"the item at position {arg} in the list {quote(m.group(1))} "
+                    "(positions start at 0)"
+                )
+            return f"the entry for {self._value(arg)} in {quote(m.group(1))}"
+
+        m = re.fullmatch(r"([\w$][\w$.]*)\.([\w$]+)\((.*)\)", masked)
+        if m:
+            obj, method = m.group(1), m.group(2)
+            args = self._inner(expr, "(", ")")
+            return (
+                f"the result of using the {quote(method)} ability of "
+                f"{quote(obj)}{self._giving(args, parenthetical=True)}"
+            )
+        m = re.fullmatch(r"([\w$]+)\((.*)\)", masked)
+        if m and m.group(1) not in _KEYWORDS:
+            args = self._inner(expr, "(", ")")
+            return (
+                f"the answer from running the instructions called "
+                f"{quote(m.group(1))}{self._giving(args, parenthetical=True)}"
+            )
+
+        m = re.fullmatch(r"this\.([\w$]+)", expr)
+        if m:
+            return f"this object's {quote(m.group(1))}"
+        m = re.fullmatch(r"([\w$]+)\.([\w$]+)", expr)
+        if m:
+            return f"the {quote(m.group(2))} of {quote(m.group(1))}"
+        m = re.fullmatch(r"([\w$]+)((?:\[[^\[\]]+\])+)", masked)
+        if m:
+            indices = re.findall(r"\[([^\[\]]+)\]", expr[m.start(2):m.end(2)])
+            if len(indices) == 2:
+                return (
+                    f"the item in row {self._operand(indices[0])}, column "
+                    f"{self._operand(indices[1])} of {quote(m.group(1))} "
+                    "(rows and columns start at 0)"
+                )
+            if len(indices) == 1:
+                return (
+                    f"the item at position {self._operand(indices[0])} in "
+                    f"{quote(m.group(1))} (positions start at 0)"
+                )
+        m = re.fullmatch(r"([\w$]+)\[(.+)\]", masked)
+        if m:
+            pos = expr[m.start(2):m.end(2)]
+            return (
+                f"the item at position {self._operand(pos)} in "
+                f"{quote(m.group(1))} (positions start at 0)"
+            )
+        if _IDENT_RE.fullmatch(expr) and expr not in _KEYWORDS:
+            return f"the value of {quote(expr)}"
+
+        return f"`{expr}`"
+
+    def _operand(self, expr: str) -> str:
+        """Compact description used inside conditions and arithmetic."""
+        expr = expr.strip()
+        if not expr:
+            return "nothing"
+        if _NUMBER_RE.fullmatch(expr):
+            return expr.rstrip("LlFfDd")
+        if expr in ("true", "false"):
+            return expr
+        if expr == "null":
+            return "nothing"
+        if _IDENT_RE.fullmatch(expr) and expr not in _KEYWORDS:
+            return quote(expr)
+        m = re.fullmatch(r"([\w$][\w$.]*)\.size\(\)", _mask(expr))
+        if m:
+            return f"the number of items in {quote(m.group(1))}"
+        m = re.fullmatch(r"([\w$][\w$.]*)\.length\(\)", _mask(expr))
+        if m:
+            return f"the number of characters in the text {quote(m.group(1))}"
+        m = re.fullmatch(r"([\w$][\w$.]*)\.length", expr)
+        if m:
+            return f"the number of items in the list {quote(m.group(1))}"
+        m = re.fullmatch(r"this\.([\w$]+)", expr)
+        if m:
+            return f"this object's {quote(m.group(1))}"
+        m = re.fullmatch(r"([\w$]+)\.([\w$]+)", expr)
+        if m:
+            return f"the {quote(m.group(2))} of {quote(m.group(1))}"
+        if expr[:1] in "\"'":
+            return self._value(expr)
+        parts = self._binary_parts(expr, _mask(expr), "%")
+        if parts and len(parts) == 2:
+            return (
+                f"the remainder of dividing {self._operand(parts[0])} by "
+                f"{self._operand(parts[1])}"
+            )
+        return self._value(expr)
+
+    def _condition(self, cond: str) -> str:
+        """Turn a true/false test into words. Vague is OK; wrong is not."""
+        cond = cond.strip()
+        if not cond:
+            return "`(nothing)`"
+        while (
+            cond.startswith("(")
+            and cond.endswith(")")
+            and self._matching_paren(cond) == len(cond) - 1
+        ):
+            cond = cond[1:-1].strip()
+        masked = _mask(cond)
+
+        or_parts = self._split_token(cond, masked, "||")
+        if len(or_parts) > 1:
+            return " or ".join(self._condition(p) for p in or_parts)
+        and_parts = self._split_token(cond, masked, "&&")
+        if len(and_parts) > 1:
+            return " and ".join(self._condition(p) for p in and_parts)
+
+        if cond.startswith("!") and not cond.startswith("!="):
+            inner = cond[1:].strip()
+            if _IDENT_RE.fullmatch(inner):
+                return f"{quote(inner)} is not true"
+            m = re.fullmatch(r"([\w$][\w$.]*)\.isEmpty\(\s*\)", _mask(inner))
+            if m:
+                return f"{quote(m.group(1))} is not empty"
+            m = re.fullmatch(r"([\w$][\w$.]*)\.contains\((.+)\)", _mask(inner))
+            if m:
+                arg = inner[m.start(2):inner.rfind(")")]
+                return f"{quote(m.group(1))} does not contain {self._value(arg)}"
+            m = re.fullmatch(r"([\w$][\w$.]*)\.equals\((.+)\)", _mask(inner))
+            if m:
+                arg = inner[m.start(2):inner.rfind(")")]
+                return (
+                    f"{self._operand(m.group(1))} is not the same as "
+                    f"{self._value(arg)}"
+                )
+            return f"it is NOT the case that {self._condition(inner)}"
+
+        m = re.fullmatch(r"([\w$][\w$.]*)\.equals\((.+)\)", masked)
+        if m:
+            arg = cond[m.start(2):cond.rfind(")")]
+            return (
+                f"{self._operand(m.group(1))} is exactly the same as "
+                f"{self._value(arg)}"
+            )
+        m = re.fullmatch(r"([\w$][\w$.]*)\.equalsIgnoreCase\((.+)\)", masked)
+        if m:
+            arg = cond[m.start(2):cond.rfind(")")]
+            return (
+                f"{self._operand(m.group(1))} matches {self._value(arg)} "
+                "(ignoring capital letters)"
+            )
+        m = re.fullmatch(r"([\w$][\w$.]*)\.isEmpty\(\s*\)", masked)
+        if m:
+            return f"{quote(m.group(1))} is empty"
+        m = re.fullmatch(r"([\w$][\w$.]*)\.contains\((.+)\)", masked)
+        if m:
+            arg = cond[m.start(2):cond.rfind(")")]
+            return f"{quote(m.group(1))} contains {self._value(arg)}"
+        m = re.fullmatch(r"([\w$][\w$.]*)\.containsKey\((.+)\)", masked)
+        if m:
+            arg = cond[m.start(2):cond.rfind(")")]
+            return (
+                f"the lookup table {quote(m.group(1))} has an entry for "
+                f"{self._value(arg)}"
+            )
+        m = re.fullmatch(r"([\w$][\w$.]*)\.startsWith\((.+)\)", masked)
+        if m:
+            arg = cond[m.start(2):cond.rfind(")")]
+            return f"{self._operand(m.group(1))} begins with {self._value(arg)}"
+        m = re.fullmatch(r"([\w$][\w$.]*)\.endsWith\((.+)\)", masked)
+        if m:
+            arg = cond[m.start(2):cond.rfind(")")]
+            return f"{self._operand(m.group(1))} ends with {self._value(arg)}"
+
+        for op, phrase in (
+            ("==", "is equal to"),
+            ("!=", "is not"),
+            (">=", "is at least"),
+            ("<=", "is at most"),
+            (">", "is more than"),
+            ("<", "is less than"),
+        ):
+            idx = self._find_comparison(masked, op)
+            if idx != -1:
+                left = cond[:idx].strip()
+                right = cond[idx + len(op):].strip()
+                r_desc = self._operand(right)
+                if right == "null":
+                    if op == "==":
+                        return f"{self._operand(left)} is nothing"
+                    if op == "!=":
+                        return f"{self._operand(left)} is not nothing"
+                return f"{self._operand(left)} {phrase} {r_desc}"
+
+        if _IDENT_RE.fullmatch(cond) and cond not in _KEYWORDS:
+            return f"{quote(cond)} is true"
+        m = re.fullmatch(r"([\w$][\w$.]*)\.hasNext\w*\(\s*\)", masked)
+        if m:
+            return "there is still more input to read"
+        return f"`{cond}` is true"
+
+    # ------------------------------------------------------------------
+    # small utilities
+    # ------------------------------------------------------------------
+
+    def _note(self, text: str) -> str:
+        return f'Note from the programmer: "{text.strip()}"'
+
+    def _target(self, target: str) -> str:
+        m = re.fullmatch(r"this\.([\w$]+)", target)
+        if m:
+            return f"this object's {quote(m.group(1))}"
+        m = re.fullmatch(r"([\w$]+)\.([\w$]+)", target)
+        if m:
+            return f"the {quote(m.group(2))} of {quote(m.group(1))}"
+        if _IDENT_RE.fullmatch(target):
+            return quote(target)
+        return f"`{target}`"
+
+    def _giving(self, args: str, parenthetical: bool = False) -> str:
+        parts = _split_args(args)
+        if not parts:
+            return ""
+        text = f"giving it {_join_words([self._value(a) for a in parts])}"
+        return f" ({text})" if parenthetical else f", {text}"
+
+    def _inner(self, line: str, open_ch: str, close_ch: str) -> str:
+        """Text between the first top-level open_ch and its matching close_ch."""
+        masked = _mask(line)
+        start = masked.find(open_ch)
+        if start == -1:
+            return ""
+        depth = 0
+        for i in range(start, len(masked)):
+            if masked[i] == open_ch:
+                depth += 1
+            elif masked[i] == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return line[start + 1:i]
+        return line[start + 1:]
+
+    def _matching_paren(self, line: str) -> int:
+        masked = _mask(line)
+        start = masked.find("(")
+        if start == -1:
+            return -1
+        depth = 0
+        for i in range(start, len(masked)):
+            if masked[i] == "(":
+                depth += 1
+            elif masked[i] == ")":
+                depth -= 1
+                if depth == 0:
+                    return i
+        return -1
+
+    def _split_token(self, expr: str, masked: str, token: str) -> list[str]:
+        parts, depth, start, i = [], 0, 0, 0
+        while i < len(masked):
+            ch = masked[i]
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            elif depth == 0 and masked.startswith(token, i):
+                parts.append(expr[start:i].strip())
+                start = i + len(token)
+                i += len(token)
+                continue
+            i += 1
+        parts.append(expr[start:].strip())
+        return [p for p in parts if p]
+
+    def _find_comparison(self, masked: str, op: str) -> int:
+        """Position of a top-level comparison operator, or -1."""
+        depth = 0
+        i = 0
+        while i < len(masked):
+            ch = masked[i]
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            elif depth == 0 and masked.startswith(op, i):
+                before = masked[i - 1] if i > 0 else ""
+                after = masked[i + len(op)] if i + len(op) < len(masked) else ""
+                if op in (">", "<") and (before in "=<>!-" or after in "=<>"):
+                    i += 1
+                    continue
+                if op in ("==", "!=") and (after == "=" or before in "=<>!"):
+                    i += 1
+                    continue
+                return i
+            i += 1
+        return -1
+
+    def _find_ternary(self, masked: str):
+        """Top-level `? :` positions as a (q_index, c_index) pair, or None."""
+        depth = 0
+        q = -1
+        for i, ch in enumerate(masked):
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            elif depth == 0 and ch == "?" and q == -1:
+                q = i
+            elif depth == 0 and ch == ":" and q != -1:
+                return (q, i)
+        return None
+
+    def _find_assignment(self, masked: str) -> int:
+        """Index of a plain top-level '=' (not ==, <=, >=, !=, +=...)."""
+        depth = 0
+        for i, ch in enumerate(masked):
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            elif depth == 0 and ch == "=":
+                before = masked[i - 1] if i > 0 else ""
+                after = masked[i + 1] if i + 1 < len(masked) else ""
+                if before in "=!<>+-*/%&|^" or after == "=":
+                    continue
+                return i
+        return -1
+
+    def _binary_parts(self, expr: str, masked: str, op: str):
+        """Split a value expression on one arithmetic operator, if that is the
+        ONLY kind of operator present at the top level; else None."""
+        others = {"+", "-", "*", "/", "%"} - {op}
+        depth = 0
+        positions = []
+        for i, ch in enumerate(masked):
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            elif depth == 0 and ch in "+-*/%":
+                before = masked[i - 1] if i > 0 else ""
+                after = masked[i + 1] if i + 1 < len(masked) else ""
+                if before in "+-*/%=<>!&|(" or before == "" or after in "+-=>":
+                    return None  # unary sign, ++, +=, -> and friends: too gnarly
+                if ch in others:
+                    return None  # mixed operators: quote verbatim instead
+                positions.append(i)
+        if not positions:
+            return None
+        parts, start = [], 0
+        for p in positions:
+            parts.append(expr[start:p].strip())
+            start = p + 1
+        parts.append(expr[start:].strip())
+        return parts if all(parts) else None
+
+    def _mixed_arith(self, expr: str, masked: str):
+        """`a + b*c` -> "'a' plus 'b' times 'c'": split on the loosest-binding
+        top-level + and - and describe each piece on its own."""
+        depth = 0
+        positions = []
+        for i, ch in enumerate(masked):
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            elif depth == 0 and ch in "+-":
+                before = masked[:i].rstrip()
+                prev = before[-1:] if before else ""
+                after = masked[i + 1] if i + 1 < len(masked) else ""
+                if not prev or prev in "+-*/%=<>!&|(,?:" or after in "+-=>":
+                    continue  # unary sign, ++, +=, -> and friends
+                positions.append((i, ch))
+        if not positions:
+            return None
+        parts, ops, start = [], [], 0
+        for i, ch in positions:
+            parts.append(expr[start:i].strip())
+            ops.append(ch)
+            start = i + 1
+        parts.append(expr[start:].strip())
+        if not all(parts):
+            return None
+        out = self._value(parts[0])
+        for ch, part in zip(ops, parts[1:]):
+            out += (" plus " if ch == "+" else " minus ") + self._value(part)
+        return out
