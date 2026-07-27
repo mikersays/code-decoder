@@ -176,6 +176,122 @@ class TestPythonTranslator(unittest.TestCase):
         ):
             self.assertNotIn(word, low, f"banned jargon {word!r} in output")
 
+    def test_slices(self):
+        out = decode(
+            """
+            s = items[1:3]
+            t = items[:5]
+            u = items[2:]
+            v = items[::-1]
+            last = items[-3:]
+            butlast = items[:-1]
+            """
+        )
+        low = out.lower()
+        self.assertIn(
+            "the part of 'items' from position 1 up to (but not including) position 3",
+            low,
+        )
+        self.assertIn("the first 5 items of 'items'", low)
+        self.assertIn("the part of 'items' from position 2 to the end", low)
+        self.assertIn("'items' in reverse order", low)
+        self.assertIn("the last 3 items of 'items'", low)
+        self.assertIn("all of 'items' except the last item", low)
+
+    def test_starred_unpacking(self):
+        out = decode("first, *rest = nums")
+        low = out.lower()
+        self.assertIn("'first'", out)
+        self.assertIn("'rest'", out)
+        self.assertIn("gathers up everything left over", low)
+
+    def test_decorator_is_mentioned(self):
+        out = decode('@app.route("/")\ndef home():\n    return "hi"')
+        low = out.lower()
+        self.assertIn("wrapped by the helper called 'app.route'", low)
+
+    def test_await_and_async_for(self):
+        out = decode(
+            """
+            async def go():
+                data = await get(url)
+                async for chunk in reader:
+                    await handle(chunk)
+            """
+        )
+        low = out.lower()
+        self.assertIn("waiting for it to finish first", low)
+        self.assertIn("go through the items in 'reader' one at a time", low)
+        self.assertIn("wait here for", low)
+        self.assertNotIn("run this instruction", low)
+
+    def test_yield_and_yield_from(self):
+        out = decode("def gen():\n    yield 1\n    yield from other()")
+        low = out.lower()
+        self.assertIn("hand out 1 as the next result", low)
+        self.assertIn("pause here until the next one is asked for", low)
+        self.assertIn("hand out, one at a time, everything produced by", low)
+
+    def test_exception_tuple_and_raise_from(self):
+        out = decode(
+            """
+            try:
+                pass
+            except (ValueError, KeyError) as e:
+                raise RuntimeError("bad") from e
+            """
+        )
+        low = out.lower()
+        self.assertIn(
+            "a problem of one of the kinds called 'valueerror' or 'keyerror'", low
+        )
+        self.assertIn("noting that 'e' was the underlying cause", low)
+
+    def test_enumerate_with_start(self):
+        out = decode("for i, x in enumerate(items, 1):\n    pass")
+        low = out.lower()
+        self.assertIn("starting at 1", low)
+        self.assertNotIn("starting at 0", low)
+
+    def test_isinstance_reads_naturally(self):
+        out = decode(
+            "if isinstance(x, int):\n    pass\nif isinstance(y, (str, float)):\n    pass"
+        )
+        low = out.lower()
+        self.assertIn("if 'x' is a whole number, then:", low)
+        self.assertIn("'y' is some text or a number", low)
+        self.assertNotIn("isinstance", low)
+
+    def test_any_and_all(self):
+        out = decode("ok = any(flags)\nevery = all(flags)")
+        low = out.lower()
+        self.assertIn("true if at least one of 'flags' is true", low)
+        self.assertIn("true if every one of 'flags' is true", low)
+
+    def test_import_star(self):
+        out = decode("from os import *")
+        low = out.lower()
+        self.assertIn("bring in every tool it has", low)
+        self.assertNotIn("'*'", out)
+
+    def test_property_in_class(self):
+        out = decode(
+            """
+            class Temp:
+                @property
+                def celsius(self):
+                    return self.c
+            """
+        )
+        low = out.lower()
+        self.assertIn(
+            "every temp has a value called 'celsius', worked out on the spot", low
+        )
+
+    def test_range_values_use_real_numbers(self):
+        out = decode("squares = {n: n * n for n in range(5)}")
+        self.assertIn("every whole number from 0 to 4", out.lower())
+
     def test_garbage_input_does_not_crash(self):
         for garbage in (
             "@@@ ~~~ ((( this is not python at all",

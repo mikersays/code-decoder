@@ -212,6 +212,201 @@ class TestJavaScriptTranslator(unittest.TestCase):
         self.assertEqual(detect_language("anything", filename="app.mjs"), "javascript")
         self.assertEqual(detect_language("anything", filename="widget.jsx"), "javascript")
 
+    def test_promise_chain_single_line_is_not_dropped(self):
+        out = js(
+            "fetchUser().then(u => console.log(u)).catch(e => console.error(e));"
+        ).lower()
+        self.assertIn("'fetchuser'", out)
+        self.assertIn("when that finishes", out)
+        self.assertIn("take what came back (calling it 'u')", out)
+        self.assertIn("if anything goes wrong along the way", out)
+
+    def test_promise_chain_multi_line_blocks(self):
+        code = (
+            "getUser()\n"
+            "  .then(user => {\n"
+            "    console.log(user.name);\n"
+            "  })\n"
+            "  .catch(err => {\n"
+            "    console.error(err);\n"
+            "  })\n"
+            "  .finally(() => {\n"
+            "    done();\n"
+            "  });"
+        )
+        out = js(code).lower()
+        self.assertIn("when the step above finishes", out)
+        self.assertIn("(calling it 'user')", out)
+        self.assertIn("if any of the steps above failed", out)
+        self.assertIn("calling the problem 'err'", out)
+        self.assertIn("whether the steps above worked or failed", out)
+
+    def test_then_continuation_line(self):
+        out = js("fetchUser()\n  .then(res => res.json());").lower()
+        self.assertIn("when that finishes", out)
+        self.assertIn("'json'", out)
+
+    def test_method_chain_keeps_every_step(self):
+        out = js(
+            'document.getElementById("btn").addEventListener("click", handler);'
+        ).lower()
+        self.assertIn("'getelementbyid'", out)
+        self.assertIn("'addeventlistener'", out)
+
+    def test_arrow_callback_argument_is_not_chopped(self):
+        out = js("items.sort((a, b) => a - b);").lower()
+        self.assertIn("a small set of instructions", out)
+        self.assertIn("'a' minus 'b'", out)
+        self.assertNotIn("`(a, b) => a`", out)
+
+    def test_reduce_with_starting_value(self):
+        out = js("const total = prices.reduce((sum, p) => sum + p, 0);").lower()
+        self.assertIn("combine all the items of 'prices'", out)
+        self.assertIn("running total", out)
+        self.assertIn("'sum' plus 'p'", out)
+
+    def test_arrow_with_block_body_and_empty_body(self):
+        out = js(
+            "const noop = () => {};\nconst show = (x) => { console.log(x); };"
+        ).lower()
+        self.assertIn("does nothing", out)
+        self.assertNotIn("empty collection of named details", out)
+        self.assertIn("display the value of 'x' on the screen", out)
+
+    def test_object_spread_and_shorthand(self):
+        out = js(
+            'const merged = { ...defaults, mode: "fast" };\nconst point = { x, y };'
+        ).lower()
+        self.assertIn("everything copied in from 'defaults'", out)
+        self.assertIn("its 'x' is the current value of 'x'", out)
+
+    def test_optional_chaining_and_nullish(self):
+        out = js(
+            "const city = user?.address?.city;\nconst port = config.port ?? 8080;"
+        ).lower()
+        self.assertIn("the 'city' of the 'address' of 'user'", out)
+        self.assertIn("if any part along the way is missing", out)
+        self.assertIn("or 8080 if that is missing", out)
+
+    def test_class_fields_getters_setters_and_static(self):
+        code = (
+            "class Counter {\n"
+            "  static zero = 0;\n"
+            "  count = 0;\n"
+            "  get value() {\n"
+            "    return this.count;\n"
+            "  }\n"
+            "  set value(v) {\n"
+            "    this.count = v;\n"
+            "  }\n"
+            "  static make() {\n"
+            "    return new Counter();\n"
+            "  }\n"
+            "}"
+        )
+        out = js(code).lower()
+        self.assertIn("the blueprint itself keeps a value called 'zero'", out)
+        self.assertIn("each new one starts with a value called 'count'", out)
+        self.assertIn("worked out fresh each time someone looks at it", out)
+        self.assertIn("whenever someone changes its 'value'", out)
+        self.assertIn("give the blueprint itself an ability called 'make'", out)
+
+    def test_rest_parameters_are_described(self):
+        out = js("function g(a, ...rest) {\n  return a;\n}").lower()
+        self.assertIn("'rest' (gathering up all the values handed in)", out)
+        self.assertNotIn("'`...rest`'", out)
+
+    def test_typeof_and_instanceof_conditions(self):
+        out = js(
+            'if (typeof x === "string") {\n  ok();\n}\n'
+            "if (e instanceof Error) {\n  d();\n}"
+        ).lower()
+        self.assertIn("'x' is a piece of text", out)
+        self.assertIn("'e' was made from the 'error' blueprint", out)
+
+    def test_delete_statement(self):
+        out = js("delete obj.key;").lower()
+        self.assertIn("remove the entry called 'key' from 'obj'", out)
+
+    def test_settimeout_and_setinterval(self):
+        out = js(
+            'setTimeout(() => console.log("done"), 1000);\n'
+            "setInterval(tick, 250);"
+        ).lower()
+        self.assertIn("after waiting 1 second", out)
+        self.assertIn('display the text "done" on the screen', out)
+        self.assertIn("every 250 thousandths of a second", out)
+        self.assertIn("'tick'", out)
+
+    def test_one_line_while_and_function_blocks(self):
+        out = js(
+            "while (count > 0) { count--; }\n"
+            "function id(x) { return x; }"
+        ).lower()
+        self.assertIn("as long as 'count' is more than 0", out)
+        self.assertIn("decrease 'count' by 1", out)
+        self.assertIn("instructions called 'id'", out)
+        self.assertIn("hand back the value of 'x'", out)
+
+    def test_while_true_reads_as_forever(self):
+        out = js("while (true) {\n  spin();\n}").lower()
+        self.assertIn("keep repeating the following over and over", out)
+        self.assertNotIn("'true' is true", out)
+
+    def test_new_promise_with_callback_header(self):
+        code = (
+            "const p = new Promise((resolve, reject) => {\n"
+            "  resolve(42);\n"
+            "});"
+        )
+        out = js(code).lower()
+        self.assertIn("from the 'promise' blueprint", out)
+        self.assertIn("'resolve' and 'reject'", out)
+        self.assertIn("smaller set of instructions", out)
+
+    def test_for_of_with_destructuring_and_object_entries(self):
+        out = js(
+            "for (const [k, v] of Object.entries(map)) {\n  console.log(k);\n}"
+        ).lower()
+        self.assertIn("name-and-value pairs in 'map'", out)
+        self.assertIn("'k' and 'v'", out)
+
+
+class TestJavaScriptRegressions(unittest.TestCase):
+    def test_switch_fallthrough_labels_are_merged(self):
+        out = js(
+            'switch (day) {\n'
+            '  case "sat":\n'
+            '  case "sun":\n'
+            '    console.log("weekend");\n'
+            '    break;\n'
+            '  default:\n'
+            '    console.log("weekday");\n'
+            '}'
+        )
+        self.assertIn('If it is the text "sat" or the text "sun":', out)
+        # no lone, apparently-empty case remains
+        self.assertNotIn('If it is the text "sat":', out)
+
+    def test_separate_cases_are_not_merged(self):
+        out = js(
+            'switch (n) {\n'
+            '  case 1:\n'
+            '    console.log("one");\n'
+            '    break;\n'
+            '  case 2:\n'
+            '    console.log("two");\n'
+            '    break;\n'
+            '}'
+        )
+        self.assertIn("If it is 1:", out)
+        self.assertIn("If it is 2:", out)
+
+    def test_break_avoids_loop_jargon(self):
+        out = js("while (true) {\n  break;\n}")
+        self.assertIn("leave this repeating block", out)
+        self.assertNotIn("this loop", out)
+
 
 if __name__ == "__main__":
     unittest.main()

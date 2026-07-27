@@ -36,6 +36,17 @@ def _plural(name: str) -> str:
     return word + "s"
 
 
+def _ordinal(n: int) -> str:
+    """Say a small count as an English ordinal: 2 -> 'second', 7 -> '7th'."""
+    words = {2: "second", 3: "third", 4: "fourth", 5: "fifth"}
+    if n in words:
+        return words[n]
+    if n % 100 in (11, 12, 13):
+        return f"{n}th"
+    suffix = {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
 _COMPARE_WORDS = {
     ast.Eq: "is equal to",
     ast.NotEq: "is not",
@@ -202,6 +213,12 @@ class _Walker:
         if isinstance(node, ast.Call):
             return self._describe_call(node)
 
+        if isinstance(node, ast.Await):
+            return f"{self.describe(node.value)} (waiting for it to finish first)"
+
+        if isinstance(node, ast.Starred):
+            return f"all the items of {self.describe(node.value)}, one by one"
+
         if isinstance(node, ast.List):
             if not node.elts:
                 return "an empty list (a container that can hold several values)"
@@ -281,10 +298,63 @@ class _Walker:
                     return f"the next-to-last item in {container}"
                 return f"the item {n} places from the end of {container}"
             if isinstance(idx, ast.Slice):
-                return None
+                return self._describe_slice(container, idx)
             return f"the item of {container} chosen by {self.describe(idx)}"
 
         return None
+
+    def _describe_slice(self, container: str, s: ast.Slice):
+        """Describe taking a stretch of a list or text, e.g. items[1:3]."""
+
+        def const_int(n):
+            if isinstance(n, ast.Constant) and isinstance(n.value, int):
+                return n.value
+            if (
+                isinstance(n, ast.UnaryOp)
+                and isinstance(n.op, ast.USub)
+                and isinstance(n.operand, ast.Constant)
+                and isinstance(n.operand.value, int)
+            ):
+                return -n.operand.value
+            return None
+
+        lo, hi, step = s.lower, s.upper, s.step
+        if step is not None:
+            step_n = const_int(step)
+            if lo is None and hi is None:
+                if step_n == -1:
+                    return f"{container} in reverse order"
+                if step_n is not None and step_n > 1:
+                    return (
+                        f"every {_ordinal(step_n)} item of {container}, "
+                        "starting from the first"
+                    )
+            return None  # too gnarly — fall back to quoting the code
+        lo_n = const_int(lo) if lo is not None else None
+        hi_n = const_int(hi) if hi is not None else None
+        if lo is None and hi is None:
+            return f"a copy of {container}"
+        if lo is None:
+            if hi_n is not None and hi_n > 0:
+                return f"the first {hi_n} item{'s' if hi_n != 1 else ''} of {container}"
+            if hi_n is not None and hi_n < 0:
+                n = -hi_n
+                if n == 1:
+                    return f"all of {container} except the last item"
+                return f"all of {container} except the last {n} items"
+            return (
+                f"the part of {container} from the start up to (but not "
+                f"including) position {self.describe(hi)}"
+            )
+        if hi is None:
+            if lo_n is not None and lo_n < 0:
+                n = -lo_n
+                return f"the last {n} item{'s' if n != 1 else ''} of {container}"
+            return f"the part of {container} from position {self.describe(lo)} to the end"
+        return (
+            f"the part of {container} from position {self.describe(lo)} "
+            f"up to (but not including) position {self.describe(hi)}"
+        )
 
     def _looks_like_text(self, node) -> bool:
         return isinstance(node, ast.JoinedStr) or (
@@ -368,6 +438,26 @@ class _Walker:
             conds = _join([self._condition(c) for c in gen.ifs])
             text += f", but only when {conds}"
         return text
+
+    _TYPE_WORDS = {
+        "int": "a whole number",
+        "float": "a number",
+        "str": "some text",
+        "bool": "a true/false value",
+        "list": "a list",
+        "dict": "a lookup table",
+        "set": "a collection of unique values",
+        "tuple": "a group of values",
+    }
+
+    def _type_phrase(self, node) -> str:
+        """Say what kind of thing a type check is looking for."""
+        if isinstance(node, ast.Name):
+            word = self._TYPE_WORDS.get(node.id)
+            return word if word else f"a kind of {quote(node.id)}"
+        if isinstance(node, ast.Tuple):
+            return " or ".join(self._type_phrase(e) for e in node.elts)
+        return f"a kind of {self.describe(node)}"
 
     def _keyword_map(self, node: ast.Call) -> dict:
         return {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
@@ -480,10 +570,31 @@ class _Walker:
                 return "a new empty list"
             if name == "dict" and not node.args and not node.keywords:
                 return "a new empty lookup table"
-            if name == "enumerate" and len(args) == 1:
+            if name == "enumerate" and args:
+                start = None
+                if len(node.args) >= 2:
+                    start = node.args[1]
+                elif "start" in kwargs:
+                    start = kwargs["start"]
+                start_txt = "0" if start is None else self.describe(start)
                 return (
                     f"the items of {args[0]}, each paired with a running count "
-                    "(starting at 0)"
+                    f"(starting at {start_txt})"
+                )
+            if name == "isinstance" and len(node.args) == 2 and len(args) == 2:
+                return f"{args[0]} is {self._type_phrase(node.args[1])}"
+            if name == "any" and len(args) == 1:
+                return f"true if at least one of {args[0]} is true"
+            if name == "all" and len(args) == 1:
+                return f"true if every one of {args[0]} is true"
+            if name == "zip" and len(args) >= 2:
+                return (
+                    "the items of " + _join(args) + ", matched up position by position"
+                )
+            if name == "bool" and len(args) == 1:
+                return (
+                    f"{args[0]} turned into a true/false value "
+                    "(true unless it is empty or zero)"
                 )
             if name == "range":
                 return self._describe_range_values(node)
@@ -565,6 +676,12 @@ class _Walker:
 
     def _stmt_importfrom(self, stmt: ast.ImportFrom, depth: int) -> None:
         module = quote(stmt.module) if stmt.module else "the current folder"
+        if any(a.name == "*" for a in stmt.names):
+            self.exp.add(
+                depth,
+                f"From the toolbox called {module}, bring in every tool it has.",
+            )
+            return
         tools = _join(
             [
                 quote(a.name) + (f" (calling it {quote(a.asname)})" if a.asname else "")
@@ -582,6 +699,8 @@ class _Walker:
     def _target_names(self, target) -> list[str]:
         if isinstance(target, ast.Name):
             return [target.id]
+        if isinstance(target, ast.Starred):
+            return self._target_names(target.value)
         if isinstance(target, (ast.Tuple, ast.List)):
             names = []
             for e in target.elts:
@@ -622,14 +741,29 @@ class _Walker:
                     f"Store {value_desc} inside this object, "
                     f"labeled as its {quote(target.attr)}.",
                 )
-            elif isinstance(target, (ast.Tuple, ast.List)):
+            elif isinstance(target, (ast.Tuple, ast.List)) and self._target_names(target):
                 names = self._target_names(target)
                 self.known.update(names)
                 joined = _join([quote(n) for n in names])
-                self.exp.add(
-                    depth,
-                    f"Set {joined} at the same time, matching them up with {value_desc}.",
-                )
+                starred = [
+                    e.value.id
+                    for e in target.elts
+                    if isinstance(e, ast.Starred) and isinstance(e.value, ast.Name)
+                ]
+                tail = ""
+                if starred:
+                    tail = (
+                        f" ({_join([quote(s) for s in starred])} gathers up "
+                        "everything left over)"
+                    )
+                if len(names) == 1:
+                    self.exp.add(depth, f"Set {joined} by taking it from {value_desc}.")
+                else:
+                    self.exp.add(
+                        depth,
+                        f"Set {joined} at the same time, matching them up with "
+                        f"{value_desc}{tail}.",
+                    )
             elif isinstance(target, ast.Subscript):
                 self.exp.add(depth, f"Store {value_desc} as {self.describe(target)}.")
             else:
@@ -683,6 +817,36 @@ class _Walker:
         if isinstance(value, ast.Constant) and isinstance(value.value, str):
             note = " ".join(value.value.split())
             self.exp.add(depth, f'Note from the programmer: "{note}"')
+            return
+
+        if isinstance(value, ast.Await):
+            self.exp.add(
+                depth,
+                f"Wait here for {self.describe(value.value)} before moving on.",
+            )
+            return
+
+        if isinstance(value, ast.Yield):
+            if value.value is None:
+                self.exp.add(
+                    depth,
+                    "Hand out nothing as the next result, and pause here until "
+                    "the next one is asked for.",
+                )
+            else:
+                self.exp.add(
+                    depth,
+                    f"Hand out {self.describe(value.value)} as the next result, "
+                    "and pause here until the next one is asked for.",
+                )
+            return
+
+        if isinstance(value, ast.YieldFrom):
+            self.exp.add(
+                depth,
+                f"Hand out, one at a time, everything produced by "
+                f"{self.describe(value.value)}.",
+            )
             return
 
         if isinstance(value, ast.Call):
@@ -892,11 +1056,18 @@ class _Walker:
             what = self.describe(it.args[0])
             count = self.describe(stmt.target.elts[0])
             item = self.describe(stmt.target.elts[1])
+            start = "0"
+            if len(it.args) >= 2:
+                start = self.describe(it.args[1])
+            else:
+                for kw in it.keywords:
+                    if kw.arg == "start":
+                        start = self.describe(kw.value)
             self.exp.add(
                 depth,
                 f"Go through the items in {what} one at a time, keeping a "
                 f"running count along the way; call the count {count} "
-                f"(starting at 0) and the current item {item}, and do the "
+                f"(starting at {start}) and the current item {item}, and do the "
                 "following:",
             )
         elif (
@@ -927,6 +1098,8 @@ class _Walker:
         if stmt.orelse:
             self.exp.add(depth, "Once the repetition finishes without being stopped early:")
             self.emit_body(stmt.orelse, depth + 1)
+
+    _stmt_asyncfor = _stmt_for
 
     def _range_loop_sentence(self, target, call: ast.Call) -> str:
         t = self.describe(target)
@@ -969,9 +1142,21 @@ class _Walker:
 
     def _describe_range_values(self, call: ast.Call) -> str:
         args = call.args
+
+        def const_int(n):
+            if isinstance(n, ast.Constant) and isinstance(n.value, int):
+                return n.value
+            return None
+
         if len(args) == 1:
+            n = const_int(args[0])
+            if n is not None:
+                return f"every whole number from 0 to {n - 1}"
             return f"every whole number from 0 up to one less than {self.describe(args[0])}"
         if len(args) == 2:
+            a, b = const_int(args[0]), const_int(args[1])
+            if a is not None and b is not None:
+                return f"every whole number from {a} to {b - 1}"
             return (
                 f"every whole number from {self.describe(args[0])} up to one "
                 f"less than {self.describe(args[1])}"
@@ -1088,10 +1273,27 @@ class _Walker:
             )
         return described
 
+    def _decorator_names(self, stmt) -> list[str]:
+        """Quoted names of the helpers listed above a def/class with @."""
+        names = []
+        for d in getattr(stmt, "decorator_list", []):
+            target = d.func if isinstance(d, ast.Call) else d
+            try:
+                names.append(quote(ast.unparse(target)))
+            except Exception:
+                pass
+        return names
+
     def _stmt_functiondef(self, stmt: ast.FunctionDef, depth: int) -> None:
         self.known.add(stmt.name)
         params = self._params(stmt.args)
         text = f"Define a set of instructions called {quote(stmt.name)}"
+        decs = self._decorator_names(stmt)
+        if decs:
+            text += (
+                f" (wrapped by the helper{'s' if len(decs) > 1 else ''} called "
+                f"{_join(decs)}, which can change how it behaves)"
+            )
         if params:
             text += f". To use it, you give it {_join(params)}"
         else:
@@ -1127,6 +1329,11 @@ class _Walker:
         bases = [b.id for b in stmt.bases if isinstance(b, ast.Name)]
         if bases:
             text += f". It is a special kind of {_join([quote(b) for b in bases])}"
+        decs = self._decorator_names(stmt)
+        if decs:
+            text += (
+                f". It is prepared with help from {_join(decs)}"
+            )
         text += ":"
         self.exp.add(depth, text)
 
@@ -1145,6 +1352,17 @@ class _Walker:
                     self.exp.add(depth + 1, sentence)
                     self.emit_body(item.body, depth + 2)
                 elif isinstance(item, ast.FunctionDef):
+                    dec_ids = {
+                        d.id for d in item.decorator_list if isinstance(d, ast.Name)
+                    }
+                    if "property" in dec_ids:
+                        self.exp.add(
+                            depth + 1,
+                            f"Every {each} has a value called {quote(item.name)}, "
+                            "worked out on the spot like this:",
+                        )
+                        self.emit_body(item.body, depth + 2)
+                        continue
                     params = self._params(item.args, skip_self=True)
                     sentence = f"Every {each} can perform an action called {quote(item.name)}"
                     if params:
@@ -1175,6 +1393,9 @@ class _Walker:
             self.flush_comments(getattr(handler, "lineno", 0), depth)
             if handler.type is None:
                 text = "If any problem comes up during those steps"
+            elif isinstance(handler.type, ast.Tuple):
+                kinds = " or ".join(self.describe(e) for e in handler.type.elts)
+                text = f"If a problem of one of the kinds called {kinds} comes up"
             else:
                 kind = self.describe(handler.type)
                 text = f"If a problem of the kind called {kind} comes up"
@@ -1236,6 +1457,15 @@ class _Walker:
         if stmt.exc is None:
             self.exp.add(depth, "Stop and re-report the problem that was caught.")
             return
+        tail = ""
+        if stmt.cause is not None:
+            if isinstance(stmt.cause, ast.Constant) and stmt.cause.value is None:
+                tail = " (hiding the earlier problem that led here)"
+            else:
+                tail = (
+                    f", noting that {self.describe(stmt.cause)} was the "
+                    "underlying cause"
+                )
         exc = stmt.exc
         if isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name):
             text = (
@@ -1244,11 +1474,11 @@ class _Walker:
             )
             if exc.args:
                 text += f", explained as {self.describe(exc.args[0])}"
-            self.exp.add(depth, text + ".")
+            self.exp.add(depth, text + tail + ".")
         else:
             self.exp.add(
                 depth,
-                f"Stop everything here and report a problem: {self.describe(exc)}.",
+                f"Stop everything here and report a problem: {self.describe(exc)}{tail}.",
             )
 
     def _stmt_assert(self, stmt: ast.Assert, depth: int) -> None:

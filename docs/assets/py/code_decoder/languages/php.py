@@ -1,0 +1,2057 @@
+"""Plain-English translator for PHP.
+
+Line-based: heredoc text blocks are collapsed and lines that leave a ``(`` or
+``[`` open are joined first, then :func:`code_decoder.core.iter_code_lines`
+tracks the brace nesting. The ``<?php`` open tag and the optional ``?>``
+close tag are dropped silently. Every unrecognized line falls back to
+quoting the code verbatim — :meth:`translate` never raises.
+"""
+
+from __future__ import annotations
+
+import re
+
+from ..core import Translator, register, iter_code_lines, quote
+
+# ---------------------------------------------------------------------------
+# low-level text helpers
+# ---------------------------------------------------------------------------
+
+# Same literal shapes core.mask_strings recognizes, substituted with a
+# length-preserving filler so character positions found in the masked line
+# can be used to slice the original line.
+_STRING_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"'
+    r"|'(?:\\.|[^'\\])*'"
+)
+
+_IDENT_RE = re.compile(r"^[A-Za-z_]\w*$")
+_VAR_RE = re.compile(r"^\$[A-Za-z_]\w*$")
+_NUMBER_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+_STRING_LIT_RE = re.compile(r'^"(?:\\.|[^"\\])*"$' r"|^'(?:\\.|[^'\\])*'$")
+_FMT_VERB_RE = re.compile(r"%(?:[-+ 0']*\d*(?:\.\d+)?[a-zA-Z]|%)")
+_HEREDOC_MARK = "__HEREDOCTEXT__"
+
+
+def _mask(line: str) -> str:
+    """Blank out string contents but keep the line's length unchanged."""
+    return _STRING_RE.sub(
+        lambda m: m.group(0)[0] + "\x00" * (len(m.group(0)) - 2) + m.group(0)[-1],
+        line,
+    )
+
+
+def _flatten_block_comments(code: str) -> str:
+    """Turn /* ... */ comments into // lines so they become programmer notes."""
+
+    def repl(m: re.Match) -> str:
+        lines = [ln.strip().strip("*").strip() for ln in m.group(1).splitlines()]
+        return "\n".join("// " + ln for ln in lines if ln)
+
+    try:
+        return re.sub(r"/\*+(.*?)\*+/", repl, code, flags=re.S)
+    except re.error:  # pragma: no cover - defensive
+        return code
+
+
+def _split_top(expr: str, sep: str) -> list[str]:
+    """Split on a single character at nesting depth 0, ignoring strings."""
+    masked = _mask(expr)
+    parts, depth, start = [], 0, 0
+    for i, ch in enumerate(masked):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == sep and depth == 0:
+            parts.append(expr[start:i])
+            start = i + 1
+    parts.append(expr[start:])
+    return [p.strip() for p in parts]
+
+
+def _split_top2(expr: str, token: str) -> list[str]:
+    """Split on a multi-character token at nesting depth 0."""
+    masked = _mask(expr)
+    parts, depth, start, i = [], 0, 0, 0
+    while i < len(masked):
+        ch = masked[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and masked.startswith(token, i):
+            parts.append(expr[start:i])
+            start = i + len(token)
+            i += len(token) - 1
+        i += 1
+    parts.append(expr[start:])
+    return [p.strip() for p in parts]
+
+
+def _split_word_top(expr: str, word: str) -> list[str]:
+    """Split on a word operator (``and`` / ``or``) at nesting depth 0."""
+    masked = _mask(expr)
+    parts, depth, start, i = [], 0, 0, 0
+    token = word
+    while i < len(masked):
+        ch = masked[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif (
+            depth == 0
+            and masked.startswith(token, i)
+            and (i == 0 or not (masked[i - 1].isalnum() or masked[i - 1] in "_$"))
+            and (
+                i + len(token) >= len(masked)
+                or not (masked[i + len(token)].isalnum() or masked[i + len(token)] == "_")
+            )
+        ):
+            parts.append(expr[start:i])
+            start = i + len(token)
+            i += len(token) - 1
+        i += 1
+    parts.append(expr[start:])
+    return [p.strip() for p in parts]
+
+
+def _find_top(expr: str, token: str) -> int:
+    """Index of a token at nesting depth 0 (outside strings), or -1."""
+    masked = _mask(expr)
+    depth, i = 0, 0
+    while i < len(masked):
+        ch = masked[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and masked.startswith(token, i):
+            return i
+        i += 1
+    return -1
+
+
+def _find_assign(code: str) -> int:
+    """Index of a plain '=' (not ==, =>, <=, +=, .=, ...), or -1."""
+    masked = _mask(code)
+    depth = 0
+    for i, ch in enumerate(masked):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "=" and depth == 0:
+            before = masked[i - 1] if i else ""
+            after = masked[i + 1] if i + 1 < len(masked) else ""
+            if before not in "=!<>+-*/%.&|^?" and after not in "=>":
+                return i
+    return -1
+
+
+def _extract_paren(s: str, i: int) -> tuple[str, int]:
+    """Given s[i] == '(', return (inner text, index of the matching ')')."""
+    masked = _mask(s)
+    depth = 0
+    for j in range(i, len(masked)):
+        if masked[j] == "(":
+            depth += 1
+        elif masked[j] == ")":
+            depth -= 1
+            if depth == 0:
+                return s[i + 1 : j], j
+    return s[i + 1 :], len(s)
+
+
+def _strip_parens(expr: str) -> str:
+    """Remove one redundant layer of wrapping parentheses, if present."""
+    expr = expr.strip()
+    while expr.startswith("(") and expr.endswith(")"):
+        inner, j = _extract_paren(expr, 0)
+        if j == len(expr) - 1:
+            expr = inner.strip()
+        else:
+            break
+    return expr
+
+
+def _join(items: list[str]) -> str:
+    """Join descriptions like prose: a, b and c."""
+    items = [i for i in items if i]
+    if not items:
+        return ""
+    if len(items) == 1:
+        return items[0]
+    return ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def _join_or(items: list[str]) -> str:
+    items = [i for i in items if i]
+    if not items:
+        return ""
+    if len(items) == 1:
+        return items[0]
+    return ", ".join(items[:-1]) + " or " + items[-1]
+
+
+def _args_of(argstr: str) -> list[str]:
+    return [a for a in _split_top(argstr, ",") if a]
+
+
+def _humanize_class(name: str) -> str:
+    """CamelCase class name -> lowercase noun, e.g. ShoppingCart -> shopping cart."""
+    name = name.rsplit("\\", 1)[-1]
+    words = re.findall(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+", name)
+    return " ".join(w.lower() for w in words) or name.lower()
+
+
+def _pluralize(noun: str) -> str:
+    if re.search(r"(s|x|z|ch|sh)$", noun):
+        return noun + "es"
+    if re.search(r"[^aeiou]y$", noun):
+        return noun[:-1] + "ies"
+    return noun + "s"
+
+
+def _a(noun: str) -> str:
+    """Prefix a noun with 'a' or 'an' as English wants."""
+    return ("an " if noun[:1].lower() in "aeiou" else "a ") + noun
+
+
+# ---------------------------------------------------------------------------
+# vocabulary
+# ---------------------------------------------------------------------------
+
+_TYPE_WORDS = {
+    "int": "a whole number",
+    "integer": "a whole number",
+    "float": "a number (it can have decimals)",
+    "double": "a number (it can have decimals)",
+    "string": "a piece of text",
+    "bool": "a true/false value",
+    "boolean": "a true/false value",
+    "array": "a list (or lookup table)",
+    "void": "nothing",
+    "mixed": "a value of any kind",
+    "callable": "a set of instructions",
+    "object": "an object",
+}
+
+# well-known superglobals, described instead of quoted
+_SUPERGLOBALS = {
+    "$_GET": "the information sent along with the visitor's web request",
+    "$_POST": "the information the visitor submitted in a form",
+    "$_SESSION": "the notes kept about this visitor between pages",
+    "$_SERVER": "details the web server knows about this request",
+    "$_COOKIE": "the small notes saved in the visitor's browser",
+    "$argv": "the words typed after the program's name when it was started",
+}
+
+
+def _type_words(t: str | None) -> str:
+    t = (t or "").strip().lstrip("?").lstrip("\\")
+    if not t:
+        return "a value"
+    if "|" in t:
+        return _join_or([_type_words(p) for p in t.split("|")])
+    if t.lower() in _TYPE_WORDS:
+        return _TYPE_WORDS[t.lower()]
+    if _IDENT_RE.match(t):
+        return f"{_a(_humanize_class(t))}"
+    return f"`{t}`"
+
+
+# ---------------------------------------------------------------------------
+# string literals: "$name" and "{$name}" interpolation
+# ---------------------------------------------------------------------------
+
+def _fill(expr: str) -> str:
+    """How one blank in a message gets filled in."""
+    c = expr.strip()
+    if c in _SUPERGLOBALS:
+        return _SUPERGLOBALS[c]
+    m = re.fullmatch(r"\$this->(\w+)", c)
+    if m:
+        return f"this object's own {quote(m.group(1))}"
+    if _VAR_RE.match(c):
+        return f"the value of {quote(c[1:])}"
+    m = re.fullmatch(r"\$(\w+)->(\w+)", c)
+    if m:
+        return f"the {quote(m.group(2))} of {quote(m.group(1))}"
+    m = re.fullmatch(r"\$(\w+)\[(.*)\]", c)
+    if m:
+        return _index_phrase(quote(m.group(1)), m.group(2), 1)
+    return _value(c, 1)
+
+
+def _string_parts(literal: str) -> tuple[str, list[str]]:
+    """'"Hi $name!"' -> ('Hi ___!', ["the value of 'name'"])."""
+    lit = literal.strip()
+    body = lit[1:-1]
+    if lit.startswith("'"):
+        text = body.replace("\\'", "'").replace("\\\\", "\\")
+        return " ".join(text.split()), []
+    parts: list[str] = []
+    fills: list[str] = []
+    buf, i = "", 0
+    while i < len(body):
+        ch = body[i]
+        if ch == "\\" and i + 1 < len(body):
+            nxt = body[i + 1]
+            buf += " " if nxt in "ntr" else nxt
+            i += 2
+            continue
+        if ch == "{" and body.startswith("{$", i):
+            depth, j = 1, i + 1
+            while j < len(body) and depth:
+                depth += (body[j] == "{") - (body[j] == "}")
+                j += 1
+            parts.append(buf)
+            buf = ""
+            fills.append(_fill(body[i + 1 : j - 1]))
+            parts.append("___")
+            i = j
+            continue
+        if ch == "$" and i + 1 < len(body) and (body[i + 1].isalpha() or body[i + 1] == "_"):
+            m = re.match(r"\$\w+(?:->\w+|\[[^\]\n]*\])?", body[i:])
+            token = m.group(0)
+            parts.append(buf)
+            buf = ""
+            fills.append(_fill(token))
+            parts.append("___")
+            i += len(token)
+            continue
+        buf += ch
+        i += 1
+    parts.append(buf)
+    template = " ".join("".join(parts).split())
+    return template, fills
+
+
+def _string_desc(literal: str) -> str:
+    """Terse description of one string literal, blanks explained."""
+    template, fills = _string_parts(literal)
+    if not fills:
+        return f'"{template}"'
+    if len(fills) == 1:
+        return f'the text "{template}", with the blank filled in by {fills[0]}'
+    return (
+        f'the text "{template}", with the blanks filled in by '
+        + _join(fills)
+        + " (in that order)"
+    )
+
+
+def _is_blank_text(piece: str) -> bool:
+    """True for text pieces that are only line breaks or spaces, like "\\n"."""
+    piece = piece.strip()
+    if not _STRING_LIT_RE.match(piece):
+        return False
+    body = piece[1:-1]
+    for esc in ("\\n", "\\t", "\\r"):
+        body = body.replace(esc, "")
+    return body.strip() == ""
+
+
+# ---------------------------------------------------------------------------
+# expressions in plain words
+# ---------------------------------------------------------------------------
+
+def _split_concat(expr: str) -> list[str] | None:
+    """Split 'a' . $b . 'c' on its top-level dots, or None if there are none."""
+    masked = _mask(expr)
+    parts, depth, start, i = [], 0, 0, 0
+    while i < len(masked):
+        ch = masked[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "." and depth == 0:
+            prev = masked[i - 1] if i else ""
+            nxt = masked[i + 1] if i + 1 < len(masked) else ""
+            if not (prev.isdigit() and nxt.isdigit()) and nxt != "=" and prev != "=":
+                parts.append(expr[start:i])
+                start = i + 1
+                i += 1
+                continue
+        i += 1
+    parts.append(expr[start:])
+    parts = [p.strip() for p in parts]
+    if len(parts) < 2 or not all(parts):
+        return None
+    return parts
+
+
+_SIMPLE_FILL_RE = re.compile(
+    r"^\$\w+$|^\$this->\w+$|^\$\w+->\w+$|^\$\w+\[[^\]]*\]$|^-?\d+(\.\d+)?$"
+)
+
+
+def _template_of(pieces: list[str]) -> tuple[str, list[str]] | None:
+    """Merge concatenated pieces into one message template with blanks."""
+    parts: list[str] = []
+    fills: list[str] = []
+    for piece in pieces:
+        piece = piece.strip()
+        if _STRING_LIT_RE.match(_mask(piece)):
+            template, pf = _string_parts(piece)
+            # keep the literal's edge spaces: "Hello, " . $x . "!" must
+            # read "Hello, ___!" — no invented space before the "!"
+            body = piece[1:-1]
+            if re.match(r"\\[ntr]|\s", body):
+                template = " " + template
+            if re.search(r"(?:\\[ntr]|\s)$", body):
+                template = template + " "
+            parts.append(template)
+            fills.extend(pf)
+        elif _SIMPLE_FILL_RE.match(piece):
+            # keep back-to-back blanks visibly separate: "___ ___"
+            parts.append(" ___" if parts and parts[-1].endswith("_") else "___")
+            fills.append(_fill(piece))
+        else:
+            return None
+    template = " ".join("".join(parts).split())
+    return template, fills
+
+
+def _index_phrase(base_desc: str, idx: str, d: int) -> str:
+    idx = idx.strip()
+    if _STRING_LIT_RE.match(_mask(idx)):
+        return f"the entry labeled {_value(idx, d + 1)} in {base_desc}"
+    ordinal = {"0": "first", "1": "second", "2": "third"}.get(idx)
+    if ordinal:
+        return f"the {ordinal} item in {base_desc}"
+    if _NUMBER_RE.match(idx):
+        return f"the item at position {idx} (counting from 0) in {base_desc}"
+    if _VAR_RE.match(idx):
+        return f"the entry that {quote(idx[1:])} picks out of {base_desc}"
+    return f"the entry labeled {_value(idx, d + 1)} in {base_desc}"
+
+
+def _arith(expr: str, d: int) -> str | None:
+    """Describe an expression joined by one kind of + - * / % ** operator."""
+    masked = _mask(expr)
+    ops: list[tuple[int, str]] = []
+    depth, prev, i = 0, "", 0
+    while i < len(masked):
+        ch = masked[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and ch in "+-*/%":
+            nxt = masked[i + 1] if i + 1 < len(masked) else ""
+            if ch == "*" and nxt == "*":
+                ops.append((i, "**"))
+                i += 2
+                prev = "*"
+                continue
+            if ch == "-" and nxt == ">":
+                i += 2
+                prev = ">"
+                continue  # -> object access, not subtraction
+            if nxt == "=" or nxt == ch:
+                i += 2
+                prev = ch
+                continue  # += or ++ etc., not arithmetic
+            if ch == "-" and (prev == "" or prev in "+-*/%(,[{<>=&|.?:"):
+                pass  # unary minus
+            else:
+                ops.append((i, ch))
+        if not ch.isspace():
+            prev = ch
+        i += 1
+    if not ops:
+        return None
+    kinds = {c for _, c in ops}
+    if len(kinds) != 1:
+        return None
+    op = kinds.pop()
+    pieces, start = [], 0
+    for i, tok in ops:
+        pieces.append(expr[start:i])
+        start = i + len(tok)
+    pieces.append(expr[start:])
+    descs = [_value(p, d + 1) for p in pieces]
+    if op == "%" and len(pieces) == 2:
+        return f"the remainder of dividing {descs[0]} by {descs[1]}"
+    if op == "%":
+        return None
+    if op == "**" and len(pieces) == 2:
+        return f"{descs[0]} raised to the power of {descs[1]}"
+    if op == "**":
+        return None
+    word = {"+": " plus ", "-": " minus ", "*": " times ", "/": " divided by "}[op]
+    return word.join(descs)
+
+
+def _array_value(inner: str, d: int) -> str:
+    """Describe [...] or array(...) contents: a list, or a lookup table."""
+    items = _args_of(inner)
+    if not items:
+        return "an empty list"
+    pairs = []
+    plains = []
+    for item in items:
+        i = _find_top(item, "=>")
+        if i == -1:
+            plains.append(item)
+        else:
+            key, val = item[:i].strip(), item[i + 2 :].strip()
+            pairs.append(f"{_value(key, d + 1)} is paired with {_value(val, d + 1)}")
+    if pairs and not plains:
+        return "a lookup table where " + _join(pairs)
+    if plains and not pairs:
+        return "a list containing " + _join([_value(p, d + 1) for p in plains])
+    return f"a list built from `{inner}`"
+
+
+def _new_value(cls: str, argstr: str | None, d: int) -> str:
+    noun = _humanize_class(cls)
+    args = _args_of(argstr) if argstr else []
+    using = f", built using {_join([_value(a, d + 1) for a in args])}" if args else ""
+    return f"a brand-new {noun}{using}"
+
+
+def _sep_desc(arg: str, d: int) -> str:
+    """Describe a joining/splitting separator, spelling out blank ones —
+    a plain " " must read as 'a space', never as empty quotes."""
+    lit = arg.strip()
+    if _STRING_LIT_RE.match(_mask(lit)):
+        body = lit[1:-1]
+        if body == " ":
+            return "a space"
+        if body in ("\\n", "\\r\\n"):
+            return "a line break"
+        if body == "\\t":
+            return "a tab space"
+        if _is_blank_text(lit):
+            return "blank space"
+    return _value(arg, d + 1)
+
+
+def _call_value(target: str, argstr: str, d: int) -> str:
+    """A call used as a value: 'the answer from running ...'."""
+    args = _args_of(argstr)
+    n = len(args)
+
+    def v(i: int) -> str:
+        return _value(args[i], d + 1)
+
+    if target in ("count", "sizeof") and n == 1:
+        return f"the number of items in {v(0)}"
+    if target == "strlen" and n == 1:
+        return f"how many characters {v(0)} holds"
+    if target == "str_replace" and n == 3:
+        return f"{v(2)} with every {v(0)} swapped for {v(1)}"
+    if target == "str_repeat" and n == 2:
+        return f"{v(0)} repeated {v(1)} times"
+    if target == "implode" and n == 2:
+        return (
+            f"all the items of {v(1)} joined into one piece of text, "
+            f"with {_sep_desc(args[0], d)} between them"
+        )
+    if target == "implode" and n == 1:
+        return f"all the items of {v(0)} joined into one piece of text"
+    if target == "explode" and n >= 2:
+        return (
+            f"{v(1)} chopped into a list of pieces, split apart "
+            f"wherever {_sep_desc(args[0], d)} appears"
+        )
+    if target == "strtoupper" and n == 1:
+        return f"{v(0)} converted to ALL CAPITAL letters"
+    if target == "strtolower" and n == 1:
+        return f"{v(0)} converted to all lowercase letters"
+    if target in ("ucfirst", "ucwords") and n == 1:
+        return f"{v(0)} with its first letter{'s' if target == 'ucwords' else ''} made capital"
+    if target == "trim" and n == 1:
+        return f"{v(0)} with any extra spaces trimmed off its ends"
+    if target == "round" and n == 1:
+        return f"{v(0)} rounded to the nearest whole number"
+    if target == "round" and n == 2:
+        return f"{v(0)} rounded to {v(1)} decimal places"
+    if target == "floor" and n == 1:
+        return f"{v(0)} rounded down"
+    if target == "ceil" and n == 1:
+        return f"{v(0)} rounded up"
+    if target == "abs" and n == 1:
+        return f"{v(0)} with any minus sign dropped"
+    if target == "sqrt" and n == 1:
+        return f"the square root of {v(0)}"
+    if target == "max" and n == 1:
+        return f"the largest value in {v(0)}"
+    if target == "min" and n == 1:
+        return f"the smallest value in {v(0)}"
+    if target == "max" and n > 1:
+        return f"the largest of {_join([_value(a, d + 1) for a in args])}"
+    if target == "min" and n > 1:
+        return f"the smallest of {_join([_value(a, d + 1) for a in args])}"
+    if target == "array_sum" and n == 1:
+        return f"all the numbers in {v(0)} added together"
+    if target == "array_keys" and n == 1:
+        return f"the list of labels used in {v(0)}"
+    if target == "array_values" and n == 1:
+        return f"the list of values stored in {v(0)}"
+    if target == "array_reverse" and n == 1:
+        return f"{v(0)} written in reverse order"
+    if target == "array_merge" and n > 1:
+        return f"{_join([_value(a, d + 1) for a in args])} combined into one list"
+    if target == "in_array" and n >= 2:
+        return f"whether {v(0)} appears somewhere in {v(1)}"
+    if target == "isset" and n >= 1:
+        return f"whether {_join([_value(a, d + 1) for a in args])} has been given a value"
+    if target == "empty" and n == 1:
+        return f"whether {v(0)} is empty or has nothing in it"
+    if target in ("rand", "mt_rand") and n == 2:
+        return f"a random whole number between {v(0)} and {v(1)}"
+    if target in ("rand", "mt_rand"):
+        return "a random whole number"
+    if target == "date" and n >= 1:
+        return f"today's date and time, written in the pattern {v(0)}"
+    if target == "number_format" and n >= 1:
+        return f"{v(0)} written the way people usually write numbers"
+    if target in ("intval",) and n == 1:
+        return f"{v(0)} turned into a whole number"
+    if target in ("floatval",) and n == 1:
+        return f"{v(0)} turned into a number with decimals"
+    if target in ("strval",) and n == 1:
+        return f"{v(0)} turned into text"
+    if target == "sprintf" and args:
+        filled = _fill_format(args[0], args[1:])
+        if filled is not None:
+            return (
+                f'a piece of text that reads "{filled}", where each part in '
+                "[square brackets] is filled in with that value"
+            )
+        return f"a piece of text built from the pattern {_value(args[0], d + 1)}"
+    if target == "readline" or target == "fgets":
+        return "whatever the person at the keyboard types in"
+    if target == "json_encode" and n >= 1:
+        return f"{v(0)} written out as one piece of structured text"
+    if target == "substr" and n >= 2:
+        return f"a piece cut out of {v(0)}"
+    if target == "sort" and n == 1:
+        return f"{v(0)} arranged in order"
+    inputs = f" with {_join([_value(a, d + 1) for a in args])}" if args else ""
+    if _IDENT_RE.match(target):
+        return f"the answer from running {quote(target)}{inputs}"
+    return f"the answer from running `{target}`{inputs}"
+
+
+def _fill_format(fmt_literal: str, args: list[str]) -> str | None:
+    """Turn a printf pattern plus its values into "Day [i]: [temp]" text."""
+    if not _STRING_LIT_RE.match(_mask(fmt_literal.strip())):
+        return None
+    body = fmt_literal.strip()[1:-1].replace("\\n", "\n").replace("\\t", " ")
+    real_verbs = [x for x in _FMT_VERB_RE.findall(body) if x != "%%"]
+    if len(real_verbs) != len(args):
+        return None
+    it = iter(args)
+
+    def repl(m: re.Match) -> str:
+        if m.group(0) == "%%":
+            return "%"
+        a = next(it).strip()
+        if _VAR_RE.match(a):
+            return "[" + a[1:] + "]"
+        if re.match(r"^[\w.\s+\-*/$]+$", a):
+            return "[" + a.replace("$", "") + "]"
+        return "[" + _value(a) + "]"
+
+    filled = _FMT_VERB_RE.sub(repl, body)
+    return " ".join(filled.split())
+
+
+def _value(expr: str, d: int = 0) -> str:
+    """Best-effort plain-English description of an expression (terse form)."""
+    expr = (expr or "").strip()
+    if not expr:
+        return "nothing"
+    if d > 6:
+        return f"`{expr}`"
+    expr = _strip_parens(expr)
+    if not expr:
+        return "nothing"
+    if expr == _HEREDOC_MARK:
+        return "the whole block of text written just below in the code"
+    if _NUMBER_RE.match(expr):
+        return expr
+    if _STRING_LIT_RE.match(_mask(expr)):
+        return _string_desc(expr)
+    if expr.lower() in ("true", "false"):
+        return expr.lower()
+    if expr.lower() == "null":
+        return "nothing"
+    if expr == "$this":
+        return "this very object"
+    if expr in _SUPERGLOBALS:
+        return _SUPERGLOBALS[expr]
+    if _VAR_RE.match(expr):
+        return quote(expr[1:])
+    m = re.fullmatch(r"\$this->(\w+)", expr)
+    if m:
+        return f"this object's own {quote(m.group(1))}"
+    m = re.fullmatch(r"\$(\w+)->(\w+)", expr)
+    if m:
+        return f"the {quote(m.group(2))} of {quote(m.group(1))}"
+    # a type cast: (int) $x
+    m = re.match(r"^\(\s*(int|integer|float|double|string|bool|boolean|array)\s*\)\s*(.+)$", expr)
+    if m:
+        return f"{_value(m.group(2), d + 1)} turned into {_type_words(m.group(1))}"
+    # new Class(...)
+    m = re.match(r"^new\s+([\w\\]+)\s*(?:\((.*)\))?$", expr)
+    if m and (m.group(2) is None or _mask(expr).endswith(")")):
+        return _new_value(m.group(1), m.group(2), d)
+    # array literals: [...] and array(...)
+    if expr.startswith("[") and _mask(expr).endswith("]"):
+        inner, j = expr[1:-1], None
+        if _find_top(expr[1:-1] + " ", "]") == -1:
+            return _array_value(inner, d)
+    m = re.match(r"^array\s*\((.*)\)$", expr, re.S)
+    if m and _mask(expr).endswith(")"):
+        return _array_value(m.group(1), d)
+    # text glued together with dots
+    pieces = _split_concat(expr)
+    if pieces:
+        merged = _template_of(pieces)
+        if merged:
+            template, fills = merged
+            if not fills:
+                return f'"{template}"'
+            if len(fills) == 1:
+                return f'the text "{template}", with the blank filled in by {fills[0]}'
+            return (
+                f'the text "{template}", with the blanks filled in by '
+                + _join(fills)
+                + " (in that order)"
+            )
+        return " joined together with ".join(_value(p, d + 1) for p in pieces)
+    arith = _arith(expr, d)
+    if arith:
+        return arith
+    # $x ?? fallback
+    parts = _split_top2(expr, "??")
+    if len(parts) == 2 and not expr.startswith("?"):
+        return (
+            f"{_value(parts[0], d + 1)} if it has a value, and otherwise "
+            f"{_value(parts[1], d + 1)}"
+        )
+    # ternary: check ? a : b   and the short form  check ?: b
+    q = _find_top(expr, "?")
+    if q > 0 and expr[q : q + 2] != "??":
+        rest = expr[q + 1 :]
+        if rest.startswith(":"):
+            return (
+                f"{_value(expr[:q], d + 1)} if it has a value, and otherwise "
+                f"{_value(rest[1:], d + 1)}"
+            )
+        c = _find_top(rest, ":")
+        if c > 0:
+            return (
+                f"{_value(rest[:c], d + 1)} if {_cond(expr[:q], d + 1)}, "
+                f"and otherwise {_value(rest[c + 1 :], d + 1)}"
+            )
+    # indexing: $arr[...]
+    m = re.match(r"^(\$\w+(?:->\w+)?)\[(.+)\]$", expr, re.S)
+    if m and _mask(expr).endswith("]"):
+        return _index_phrase(_value(m.group(1), d + 1), m.group(2), d)
+    # Class::CONST, Class::$prop, self::..., parent::...
+    m = re.fullmatch(r"([\w\\]+)::(\w+)\s*\((.*)\)", expr)
+    if m:
+        owner = "this blueprint" if m.group(1) in ("self", "static") else quote(m.group(1))
+        args = _args_of(m.group(3))
+        inputs = f", giving it {_join([_value(a, d + 1) for a in args])}" if args else ""
+        return (
+            f"the answer from running the {quote(m.group(2))} instructions "
+            f"kept by {owner}{inputs}"
+        )
+    m = re.fullmatch(r"([\w\\]+)::\$(\w+)", expr)
+    if m:
+        owner = "this blueprint" if m.group(1) in ("self", "static") else quote(m.group(1))
+        return f"the shared value {quote(m.group(2))} kept by {owner}"
+    m = re.fullmatch(r"([\w\\]+)::(\w+)", expr)
+    if m:
+        owner = "this blueprint" if m.group(1) in ("self", "static") else quote(m.group(1))
+        return f"the fixed value {quote(m.group(2))} kept by {owner}"
+    # method calls as values
+    m = re.fullmatch(r"\$this->(\w+)\s*\((.*)\)", expr)
+    if m:
+        args = _args_of(m.group(2))
+        inputs = f", giving it {_join([_value(a, d + 1) for a in args])}" if args else ""
+        return f"the answer from this object's own {quote(m.group(1))} instructions{inputs}"
+    m = re.fullmatch(r"\$(\w+)->(\w+)\s*\((.*)\)", expr)
+    if m:
+        args = _args_of(m.group(3))
+        inputs = f", giving it {_join([_value(a, d + 1) for a in args])}" if args else ""
+        return (
+            f"the answer from asking {quote(m.group(1))} to carry out its "
+            f"{quote(m.group(2))} instructions{inputs}"
+        )
+    # ordinary function calls
+    m = re.match(r"^(\w+)\s*\(", expr)
+    if m:
+        inner, j = _extract_paren(expr, m.end() - 1)
+        if j == len(expr) - 1:
+            return _call_value(m.group(1), inner, d)
+    if _IDENT_RE.match(expr):
+        return quote(expr)
+    return f"`{expr}`"
+
+
+def _value_phrase(expr: str) -> str:
+    """Like _value, but reads well after 'set it to ...'."""
+    expr = (expr or "").strip()
+    if _VAR_RE.match(expr):
+        return f"the value of {quote(expr[1:])}"
+    v = _value(expr)
+    if v.startswith("`"):
+        return f"the result of {v}"
+    return v
+
+
+# ---------------------------------------------------------------------------
+# conditions in plain words
+# ---------------------------------------------------------------------------
+
+_COMPARE_WORDS = {
+    "===": "is exactly equal to",
+    "!==": "is not exactly equal to",
+    "==": "is equal to",
+    "!=": "is not",
+    "<>": "is not",
+    ">=": "is at least",
+    "<=": "is at most",
+    ">": "is more than",
+    "<": "is less than",
+}
+
+
+def _find_comparison(cond: str) -> tuple[int, str] | None:
+    masked = _mask(cond)
+    depth, i = 0, 0
+    while i < len(masked):
+        ch = masked[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0:
+            three = masked[i : i + 3]
+            if three in ("===", "!=="):
+                return i, three
+            two = masked[i : i + 2]
+            if two in ("==", "!=", "<=", ">=", "<>"):
+                return i, two
+            if ch in "<>":
+                prv = masked[i - 1] if i else ""
+                nxt = masked[i + 1] if i + 1 < len(masked) else ""
+                if prv not in "<>-=" and nxt not in "<>=?":
+                    return i, ch
+        i += 1
+    return None
+
+
+def _cond(cond: str, d: int = 0) -> str:
+    cond = _strip_parens(cond)
+    if not cond:
+        return "the check passes"
+    if d > 6:
+        return f"the check `{cond}` passes"
+    ors = _split_top2(cond, "||")
+    if len(ors) == 1:
+        ors = _split_word_top(cond, "or")
+    if len(ors) > 1:
+        return " or ".join(_cond(p, d + 1) for p in ors)
+    ands = _split_top2(cond, "&&")
+    if len(ands) == 1:
+        ands = _split_word_top(cond, "and")
+    if len(ands) > 1:
+        return " and ".join(_cond(p, d + 1) for p in ands)
+    if cond.startswith("!") and not cond.startswith("!="):
+        inner = cond[1:].strip()
+        m = re.match(r"^isset\s*\((.+)\)$", inner)
+        if m and _mask(inner).endswith(")"):
+            names = _join([_value(a, d + 1) for a in _args_of(m.group(1))])
+            return f"{names} has not been given a value"
+        m = re.match(r"^empty\s*\((.+)\)$", inner)
+        if m and _mask(inner).endswith(")"):
+            return f"{_value(m.group(1), d + 1)} actually has something in it"
+        if _VAR_RE.match(inner):
+            return f"{quote(inner[1:])} is not true"
+        return f"it is NOT true that {_cond(inner, d + 1)}"
+    m = re.match(r"^isset\s*\((.+)\)$", cond)
+    if m and _mask(cond).endswith(")"):
+        names = _join([_value(a, d + 1) for a in _args_of(m.group(1))])
+        return f"{names} has been given a value"
+    m = re.match(r"^empty\s*\((.+)\)$", cond)
+    if m and _mask(cond).endswith(")"):
+        return f"{_value(m.group(1), d + 1)} is empty or has nothing in it"
+    m = re.match(r"^in_array\s*\((.+)\)$", cond)
+    if m and _mask(cond).endswith(")"):
+        args = _args_of(m.group(1))
+        if len(args) >= 2:
+            return (
+                f"{_value(args[0], d + 1)} appears somewhere in "
+                f"{_value(args[1], d + 1)}"
+            )
+    m = re.match(r"^array_key_exists\s*\((.+)\)$", cond)
+    if m and _mask(cond).endswith(")"):
+        args = _args_of(m.group(1))
+        if len(args) == 2:
+            return (
+                f"there is an entry labeled {_value(args[0], d + 1)} in "
+                f"{_value(args[1], d + 1)}"
+            )
+    m = re.match(r"^str_contains\s*\((.+)\)$", cond)
+    if m and _mask(cond).endswith(")"):
+        args = _args_of(m.group(1))
+        if len(args) == 2:
+            return f"{_value(args[0], d + 1)} contains {_value(args[1], d + 1)}"
+    m = re.match(r"^is_numeric\s*\((.+)\)$", cond)
+    if m and _mask(cond).endswith(")"):
+        return f"{_value(m.group(1), d + 1)} looks like a number"
+    found = _find_comparison(cond)
+    if found:
+        i, op = found
+        left, right = cond[:i].strip(), cond[i + len(op) :].strip()
+        lm = re.match(r"^count\s*\((.+)\)$", left)
+        if lm and right in ("0", "1"):
+            what = _value(lm.group(1), d + 1)
+            if right == "0" and op in ("==", "==="):
+                return f"{what} is empty"
+            if (right == "0" and op in (">", "!=", "!==")) or (
+                right == "1" and op == ">="
+            ):
+                return f"{what} has at least one item"
+        if right.lower() == "null":
+            if op in ("===", "=="):
+                return f"{_value(left, d + 1)} has no value at all"
+            if op in ("!==", "!="):
+                return f"{_value(left, d + 1)} actually has a value"
+        return f"{_value(left, d + 1)} {_COMPARE_WORDS[op]} {_value(right, d + 1)}"
+    if _VAR_RE.match(cond):
+        return f"{quote(cond[1:])} is true"
+    v = _value(cond, d)
+    if not v.startswith("`"):
+        return f"{v} is true"
+    return f"the check `{cond}` passes"
+
+
+# ---------------------------------------------------------------------------
+# source clean-up before line walking
+# ---------------------------------------------------------------------------
+
+_HEREDOC_OPEN_RE = re.compile(r"<<<\s*['\"]?(\w+)['\"]?\s*$")
+
+
+def _collapse_heredocs(code: str) -> str:
+    """Replace <<<WORD ... WORD text blocks with a single stand-in token."""
+    out, term = [], None
+    for raw in code.splitlines():
+        if term is not None:
+            if re.match(r"^\s*%s\s*;?\s*$" % re.escape(term), raw):
+                term = None
+            continue
+        m = _HEREDOC_OPEN_RE.search(_mask(raw))
+        if m:
+            term = m.group(1)
+            out.append(raw[: m.start()].rstrip() + " " + _HEREDOC_MARK + ";")
+            continue
+        out.append(raw)
+    return "\n".join(out)
+
+
+def _strip_tags(code: str) -> str:
+    """Silently drop <?php and ?>; turn the <?= shorthand into an echo."""
+    out = []
+    for raw in code.splitlines():
+        masked = _mask(raw)
+        line = raw
+        for tag, repl in (("<?php", ""), ("<?=", "echo "), ("?>", "")):
+            while True:
+                i = masked.find(tag)
+                if i == -1:
+                    break
+                line = line[:i] + repl + line[i + len(tag) :]
+                masked = masked[:i] + repl + masked[i + len(tag) :]
+        out.append(line)
+    return "\n".join(out)
+
+
+def _bracket_balance(masked: str) -> int:
+    """Net count of unclosed ( and [ (braces are structural, so excluded)."""
+    balance = 0
+    for ch in masked:
+        if ch in "([":
+            balance += 1
+        elif ch in ")]":
+            balance -= 1
+    return balance
+
+
+def _join_continuations(code: str) -> str:
+    """Join lines while a ( or [ stays open, so literals read as one line."""
+    out: list[str] = []
+    pending = ""
+    joined = 0
+    for raw in code.splitlines():
+        if pending:
+            pending = (pending + " " + raw.strip()).strip()
+            joined += 1
+            if _bracket_balance(_mask(pending)) > 0 and joined < 80:
+                continue
+            out.append(pending)
+            pending, joined = "", 0
+            continue
+        stripped = raw.strip()
+        if (
+            stripped
+            and not stripped.startswith(("//", "#"))
+            and _bracket_balance(_mask(stripped)) > 0
+        ):
+            pending = stripped
+            continue
+        out.append(raw)
+    if pending:
+        out.append(pending)
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------
+# the translator
+# ---------------------------------------------------------------------------
+
+class _State:
+    """Per-translation bookkeeping (block kinds, extra indent, known names)."""
+
+    def __init__(self) -> None:
+        self.kinds: dict[int, str] = {}   # depth of a block's body -> its kind
+        self.bonus: dict[int, int] = {}   # extra display indent (switch bodies)
+        self.known: set[str] = set()      # variable names already introduced
+        self.shapes: dict[str, str] = {}  # name -> "list" / "lookup table"
+
+    def class_noun(self, depth: int) -> str | None:
+        for d in range(depth, -1, -1):
+            kind = self.kinds.get(d, "")
+            if kind.startswith("class:"):
+                return _humanize_class(kind.split(":", 1)[1])
+        return None
+
+    def nearest(self, depth: int, wanted: tuple[str, ...]) -> str:
+        for d in range(depth, 0, -1):
+            kind = self.kinds.get(d, "")
+            if kind in wanted:
+                return kind
+        return ""
+
+
+@register
+class PhpTranslator(Translator):
+    name = "php"
+    display_name = "PHP"
+    aliases = ()
+    extensions = (".php",)
+    signature_patterns = (
+        r"<\?php",
+        r"^\s*\$\w+\s*=[^=>]",           # $total = ... at the start of a line
+        r"foreach\s*\(\s*\$",             # foreach ($items ...
+        r"\becho\s+[^;\n]*;",             # echo ...;  (bash echo has no ';')
+        r"\bfunction\s+\w+\s*\(\s*[$)]",  # function f($x) / function f()
+        r"\$this->\w+",
+        r"->\w+\s*\(",
+        r"=>",
+        r"\$\w+\[",                        # $arr[...]
+    )
+
+    # ------------------------------------------------------------------
+    # entry point
+    # ------------------------------------------------------------------
+
+    def translate(self, code: str):
+        exp = self.new_explanation()
+        try:
+            text = code if isinstance(code, str) else str(code)
+        except Exception:  # pragma: no cover - defensive
+            return exp
+        for clean in (_flatten_block_comments, _collapse_heredocs, _strip_tags,
+                      _join_continuations):
+            try:
+                text = clean(text)
+            except Exception:  # pragma: no cover - defensive
+                pass
+        state = _State()
+        for depth, line in iter_code_lines(text):
+            try:
+                self._handle_line(exp, depth, line, state)
+            except Exception:
+                exp.add(depth, f"Run this instruction: `{line.strip()}`")
+        return exp
+
+    # ------------------------------------------------------------------
+    # one line at a time
+    # ------------------------------------------------------------------
+
+    def _handle_line(self, exp, depth: int, line: str, state: _State) -> None:
+        masked = _mask(line)
+        comment = None
+        ci = masked.find("//")
+        hm = re.search(r"#(?!\[)", masked)
+        hi = hm.start() if hm else -1
+        if ci != -1 and (hi == -1 or ci < hi):
+            comment = line[ci + 2 :].strip()
+            line = line[:ci].rstrip()
+            masked = masked[:ci].rstrip()
+        elif hi != -1:
+            comment = line[hi + 1 :].strip()
+            line = line[:hi].rstrip()
+            masked = masked[:hi].rstrip()
+        code = line.strip()
+
+        # extra indent for lines living inside a switch's case bodies
+        bonus = state.bonus.get(depth, 0)
+        is_case = bool(re.match(r"^(case\b|default\s*:)", code))
+        in_switch = state.kinds.get(depth, "") == "switch"
+        if in_switch and not is_case and not code.startswith("}"):
+            bonus += 1
+        disp = depth + bonus
+
+        if not code:
+            if comment:
+                exp.add(disp, f'Note from the programmer: "{comment}"')
+            return
+
+        # lines that begin by closing a block
+        if code.startswith("}"):
+            m = re.match(r"^\}\s*else\s*if\s*\((.*)\)\s*\{$", code) or re.match(
+                r"^\}\s*elseif\s*\((.*)\)\s*\{$", code
+            )
+            if m:
+                exp.add(disp, f"Otherwise, if {_cond(m.group(1))}, then do the following:")
+            elif re.match(r"^\}\s*else\s*\{?:?$", code):
+                exp.add(disp, "Otherwise, do the following instead:")
+            elif re.match(r"^\}\s*while\s*\((.*)\)\s*;?$", code):
+                m2 = re.match(r"^\}\s*while\s*\((.*)\)\s*;?$", code)
+                exp.add(
+                    disp,
+                    f"Keep repeating those steps as long as {_cond(m2.group(1))} "
+                    "(the check happens after each round).",
+                )
+            elif re.match(r"^\}\s*catch\s*\(", code):
+                m2 = re.match(r"^\}\s*catch\s*\(\s*[\w\\|]*\s*\$(\w+)\s*\)\s*\{$", code)
+                saved = (
+                    f" (calling the problem {quote(m2.group(1))})" if m2 else ""
+                )
+                exp.add(
+                    disp,
+                    f"If anything went wrong in the part above{saved}, "
+                    "do this instead:",
+                )
+            elif re.match(r"^\}\s*finally\s*\{$", code):
+                exp.add(disp, "Finally, no matter what happened above:")
+            elif comment:
+                exp.add(disp, f'Note from the programmer: "{comment}"')
+            return
+
+        # split multiple statements sharing one line, e.g. `echo "hi"; $x = 1;`
+        pieces = [p for p in _split_top(code, ";") if p]
+        if not pieces:
+            if comment:
+                exp.add(disp, f'Note from the programmer: "{comment}"')
+            return
+        kind = "block"
+        for piece in pieces:
+            sentence, kind = self._statement(piece, state, depth)
+            exp.add(disp, sentence)
+        if comment:
+            exp.add(disp, f'Note from the programmer: "{comment}"')
+
+        if masked.count("{") - masked.count("}") > 0:
+            state.kinds[depth + 1] = kind or "block"
+            state.bonus[depth + 1] = bonus
+
+    # ------------------------------------------------------------------
+    # statement dispatch
+    # ------------------------------------------------------------------
+
+    def _statement(self, code: str, state: _State, depth: int) -> tuple[str, str]:
+        """Return (plain-English sentence, kind of block this line opens)."""
+        code = code.strip()
+        enclosing = state.kinds.get(depth, "")
+        noun = state.class_noun(depth)
+
+        # ---- classes, interfaces and traits ---------------------------
+        m = re.match(
+            r"^(?:final\s+|abstract\s+)*class\s+(\w+)"
+            r"(?:\s+extends\s+([\w\\]+))?(?:\s+implements\s+[\w\\,\s]+)?\s*\{?\s*\}?$",
+            code,
+        )
+        if m:
+            name, parent = m.group(1), m.group(2)
+            cnoun = _humanize_class(name)
+            text = (
+                f"Define a blueprint called {quote(name)} for making "
+                f"{_pluralize(cnoun)}"
+            )
+            if parent:
+                text += (
+                    f" (each one is a special kind of {quote(parent)} and can do "
+                    f"everything {_a(_humanize_class(parent))} can)"
+                )
+            return text + ":", f"class:{name}"
+
+        m = re.match(r"^interface\s+(\w+)[\w\\,\s]*\{?$", code)
+        if m:
+            name = m.group(1)
+            return (
+                f"Define a role called {quote(name)}: anything counting as "
+                f"{_a(_humanize_class(name))} must be able to do the following:",
+                f"interface:{name}",
+            )
+
+        m = re.match(r"^trait\s+(\w+)\s*\{?$", code)
+        if m:
+            name = m.group(1)
+            return (
+                f"Define a reusable bundle of abilities called {quote(name)} "
+                "that blueprints can borrow:",
+                f"class:{name}",
+            )
+
+        # ---- things that only appear inside a class body --------------
+        if enclosing.startswith("class:") or enclosing.startswith("interface:"):
+            got = self._class_member(code, state, depth, noun, enclosing)
+            if got:
+                return got
+
+        # ---- functions and methods -------------------------------------
+        got = self._func_header(code, state, noun)
+        if got:
+            return got
+
+        # ---- control flow ----------------------------------------------
+        m = re.match(r"^if\s*\(", code)
+        if m:
+            inner, j = _extract_paren(code, m.end() - 1)
+            tail = code[j + 1 :].strip().rstrip(":").strip()
+            if not tail or tail == "{":
+                return f"If {_cond(inner)}, then do the following:", "block"
+            # a whole one-line body: if (...) { do this; }
+            if tail.startswith("{") and tail.endswith("}"):
+                stmts = [s for s in _split_top(tail[1:-1], ";") if s]
+                if len(stmts) == 1:
+                    body, _ = self._statement(stmts[0], state, depth)
+                    return f"{body.rstrip('.')}, but only if {_cond(inner)}.", "block"
+                return f"If {_cond(inner)}, then run `{tail.strip('{} ')}`.", "block"
+            body, _ = self._statement(tail.rstrip(";"), state, depth)
+            return f"{body.rstrip('.')}, but only if {_cond(inner)}.", "block"
+
+        m = re.match(r"^foreach\s*\(", code)
+        if m:
+            inner, _ = _extract_paren(code, m.end() - 1)
+            return self._foreach_header(inner, state)
+
+        m = re.match(r"^for\s*\(", code)
+        if m:
+            inner, _ = _extract_paren(code, m.end() - 1)
+            return self._for_header(inner, state)
+
+        m = re.match(r"^while\s*\(", code)
+        if m:
+            inner, _ = _extract_paren(code, m.end() - 1)
+            if inner.strip() == "true":
+                return (
+                    "Keep repeating the following forever (a step inside "
+                    "must stop it):",
+                    "loop",
+                )
+            return (
+                f"Keep repeating the following as long as {_cond(inner)}:",
+                "loop",
+            )
+
+        if re.match(r"^do\s*\{?$", code):
+            return (
+                "Do the following steps — they always run at least once:",
+                "loop",
+            )
+
+        m = re.match(r"^switch\s*\(", code)
+        if m:
+            inner, _ = _extract_paren(code, m.end() - 1)
+            return (
+                f"Look at {_value_phrase(inner)} and pick whichever of the "
+                "following cases matches:",
+                "switch",
+            )
+
+        m = re.match(r"^case\s+(.+?)\s*:$", code)
+        if m:
+            vals = _join_or([_value(v) for v in _split_top(m.group(1), ",")])
+            return f"If it is {vals}, then:", "block"
+        if re.match(r"^default\s*:$", code):
+            return "If none of the cases above matched, then:", "block"
+
+        if code == "break" or re.match(r"^break\s+\d+$", code):
+            near = state.nearest(depth, ("switch", "loop"))
+            if near == "switch":
+                return (
+                    "This case is finished — skip past the rest of the choices.",
+                    "block",
+                )
+            return (
+                "Stop this repetition right here and move on to whatever "
+                "comes after it.",
+                "block",
+            )
+        if code == "continue" or re.match(r"^continue\s+\d+$", code):
+            return (
+                "Skip the rest of this round and start the next round.",
+                "block",
+            )
+
+        if re.match(r"^try\s*\{?$", code):
+            return "Try the following steps, ready to catch any problem:", "block"
+
+        m = re.match(r"^throw\s+new\s+([\w\\]+)\s*\((.*)\)$", code)
+        if m:
+            args = _args_of(m.group(2))
+            saying = f", complaining: {_value(args[0])}" if args else ""
+            return f"Stop everything with an error{saying}.", "block"
+        m = re.match(r"^throw\s+(.+)$", code)
+        if m:
+            return f"Stop everything with an error: {_value_phrase(m.group(1))}.", "block"
+
+        # end-markers of the alternative `if (...):` style — nothing to say
+        if re.match(r"^end(if|foreach|for|while|switch)$", code):
+            return "", "block"
+
+        m = re.match(r"^return$", code)
+        if m:
+            return (
+                "Finish this set of instructions here and hand back nothing.",
+                "block",
+            )
+        m = re.match(r"^return\s+(.+)$", code)
+        if m:
+            desc = _value_phrase(m.group(1))
+            if ", with the blank" in desc or ", and otherwise" in desc:
+                return f"Hand back {desc}.", "block"
+            return f"Hand back {desc} as the answer.", "block"
+
+        # ---- output ----------------------------------------------------
+        m = re.match(r"^echo\b\s*(.*)$", code)
+        if m:
+            return self._echo_sentence(m.group(1)), "block"
+        m = re.match(r"^print\b\s*(.*)$", code)
+        if m and m.group(1).strip():
+            return self._echo_sentence(m.group(1)), "block"
+        m = re.match(r"^printf\s*\((.*)\)$", code)
+        if m and _mask(code).endswith(")"):
+            args = _args_of(m.group(1))
+            if args:
+                filled = _fill_format(args[0], args[1:])
+                if filled is not None and len(args) > 1:
+                    return (
+                        f'Display the message "{filled}" on the screen — each part '
+                        "in [square brackets] is filled in with that value.",
+                        "block",
+                    )
+                if filled is not None:
+                    return f'Display the message "{filled}" on the screen.', "block"
+                return (
+                    f"Display a message built from the pattern "
+                    f"{_value(args[0])} on the screen.",
+                    "block",
+                )
+        m = re.match(r"^(print_r|var_dump)\s*\((.*)\)$", code)
+        if m and _mask(code).endswith(")"):
+            what = _join([_value_phrase(a) for a in _args_of(m.group(2))])
+            return (
+                f"Display {what or 'a value'} on the screen, shown exactly the "
+                "way the computer stores it.",
+                "block",
+            )
+
+        # ---- bringing in other files -----------------------------------
+        m = re.match(
+            r"^(require_once|include_once|require|include)\s*\(?\s*(.+?)\s*\)?$", code
+        )
+        if m:
+            kw, what = m.group(1), m.group(2)
+            target = (
+                f"the file {what}" if _STRING_LIT_RE.match(_mask(what))
+                else f"the file named by {_value_phrase(what)}"
+            )
+            text = f"Bring in {target} and run what is inside it, so this program can use its code"
+            if kw.endswith("_once"):
+                text += " (but only if it has not been brought in already)"
+            if kw.startswith("include"):
+                text += " — if the file is missing, carry on anyway"
+            return text + ".", "block"
+
+        m = re.match(r"^global\s+(.+)$", code)
+        if m:
+            names = _join(
+                [quote(n.lstrip("$")) for n in _split_top(m.group(1), ",")]
+            )
+            return (
+                f"Use the value called {names} that belongs to the whole "
+                "program, not just this set of instructions.",
+                "block",
+            )
+
+        m = re.match(r"^unset\s*\((.*)\)$", code)
+        if m:
+            what = _join([_value(a) for a in _args_of(m.group(1))])
+            return f"Throw away {what or 'that value'} — it no longer exists.", "block"
+
+        m = re.match(r"^define\s*\((.*)\)$", code)
+        if m and _mask(code).endswith(")"):
+            args = _args_of(m.group(1))
+            if len(args) == 2 and _STRING_LIT_RE.match(_mask(args[0])):
+                return (
+                    f"Create a fixed value called {quote(args[0][1:-1])} set to "
+                    f"{_value_phrase(args[1])} — it never changes.",
+                    "block",
+                )
+        m = re.match(r"^const\s+(\w+)\s*=\s*(.+)$", code)
+        if m:
+            return (
+                f"Create a fixed value called {quote(m.group(1))} set to "
+                f"{_value_phrase(m.group(2))} — it never changes.",
+                "block",
+            )
+
+        m = re.match(r"^(exit|die)\s*(?:\(\s*(.*?)\s*\))?$", code)
+        if m:
+            if m.group(2):
+                return (
+                    f"Stop the program right here, showing {_value(m.group(2))}.",
+                    "block",
+                )
+            return "Stop the program right here.", "block"
+
+        # ---- counting up and down --------------------------------------
+        m = re.match(r"^(?:\+\+)(.+)$", code) or re.match(r"^(.+?)\+\+$", code)
+        if m:
+            return f"Increase {self._target(m.group(1), state)} by 1.", "block"
+        m = re.match(r"^(?:--)(.+)$", code) or re.match(r"^(.+?)--$", code)
+        if m:
+            return f"Decrease {self._target(m.group(1), state)} by 1.", "block"
+
+        # ---- compound assignment ---------------------------------------
+        got = self._compound_assign(code, state)
+        if got:
+            return got, "block"
+
+        # ---- plain assignment ------------------------------------------
+        i = _find_assign(code)
+        if i != -1:
+            return self._plain_assign(code[:i].strip(), code[i + 1 :].strip(), state)
+
+        # ---- calls used as their own statement -------------------------
+        call = self._call_stmt(code, state)
+        if call:
+            return call, "block"
+
+        return f"Run this instruction: `{code}`", "block"
+
+    # ------------------------------------------------------------------
+    # class members: properties, constants, methods
+    # ------------------------------------------------------------------
+
+    def _class_member(
+        self, code: str, state: _State, depth: int, noun: str | None, enclosing: str
+    ) -> tuple[str, str] | None:
+        noun = noun or "one of these"
+        m = re.match(r"^(?:public\s+|private\s+|protected\s+)?const\s+(\w+)\s*=\s*(.+)$", code)
+        if m:
+            return (
+                f"Every {noun} knows the fixed value {quote(m.group(1))} — "
+                f"{_value_phrase(m.group(2))} (it never changes).",
+                "block",
+            )
+        m = re.match(
+            r"^(public|private|protected|var)\s+(static\s+)?"
+            r"(?:\??[\w\\|]+\s+)?\$(\w+)(?:\s*=\s*(.+))?$",
+            code,
+        )
+        if m:
+            vis, static, pname, default = m.group(1), m.group(2), m.group(3), m.group(4)
+            start = f", starting as {_value_phrase(default)}" if default else ""
+            if static:
+                return (
+                    f"All {_pluralize(noun)} together share one value called "
+                    f"{quote(pname)}{start}.",
+                    "block",
+                )
+            text = f"Every {noun} keeps track of its own {quote(pname)}{start}"
+            if vis == "private":
+                text += " — only the {0}'s own instructions can touch it".format(noun)
+            return text + ".", "block"
+        m = re.match(r"^use\s+([\w\\]+(?:\s*,\s*[\w\\]+)*)$", code)
+        if m:
+            names = _join([quote(n.strip()) for n in m.group(1).split(",")])
+            return (
+                f"Borrow all the abilities from the bundle called {names}.",
+                "block",
+            )
+        # ability listed inside an interface: public function area(): float;
+        if enclosing.startswith("interface:"):
+            fm = re.match(r"^(?:public\s+)?function\s+(\w+)\s*\(", code)
+            if fm:
+                params_str, j = _extract_paren(code, fm.end() - 1)
+                gives = self._returns_prose(code[j + 1 :])
+                needs = self._params_prose(params_str, state)
+                return f"Be asked to {quote(fm.group(1))}{needs}{gives}.", "block"
+        return None
+
+    # ------------------------------------------------------------------
+    # functions and methods
+    # ------------------------------------------------------------------
+
+    def _func_header(
+        self, code: str, state: _State, noun: str | None
+    ) -> tuple[str, str] | None:
+        m = re.match(
+            r"^((?:(?:public|private|protected|final|abstract|static)\s+)*)"
+            r"function\s+&?(\w+)\s*\(",
+            code,
+        )
+        if not m:
+            return None
+        mods = m.group(1)
+        name = m.group(2)
+        params_str, j = _extract_paren(code, m.end() - 1)
+        needs = self._params_prose(params_str, state)
+        gives = self._returns_prose(code[j + 1 :])
+        private = "private" in mods or "protected" in mods
+        static = "static" in mods
+        if noun and name == "__construct":
+            text = f"Explain how each new {noun} is set up the moment it is created"
+            if needs:
+                text += needs.replace(". To work, it needs", ". Creating one needs", 1)
+            return text + ". The setup steps are:", "block"
+        if noun and name == "__toString":
+            return (
+                f"Explain how {_a(noun)} describes itself whenever it is "
+                "shown as text:",
+                "block",
+            )
+        if noun:
+            text = f"Give every {noun} a set of instructions called {quote(name)}{needs}{gives}"
+            if private:
+                text += f" (only the {noun}'s own code may use it)"
+            if static:
+                text += f" (the blueprint itself carries these out, not any single {noun})"
+            return text + ". Here is what it does:", "block"
+        return (
+            f"Define a set of instructions called {quote(name)}{needs}{gives}. "
+            "Here is what it does:",
+            "block",
+        )
+
+    def _params_prose(self, params_str: str, state: _State) -> str:
+        params = _args_of(params_str)
+        if not params:
+            return ""
+        descs = []
+        for p in params:
+            pm = re.match(
+                r"^(?:\??[\w\\|]+\s+)?(&)?(\.\.\.)?\$(\w+)(?:\s*=\s*(.+))?$",
+                p.strip(),
+            )
+            if not pm:
+                descs.append(f"`{p}`")
+                continue
+            byref, spread, pname, default = pm.groups()
+            state.known.add(pname)
+            desc = quote(pname)
+            if default:
+                desc += f" (if no value is given, it starts as {_value(default)})"
+            elif spread:
+                desc += " (which collects any number of extra inputs)"
+            elif byref:
+                desc += " (handed over directly, so changes to it stick)"
+            descs.append(desc)
+        if len(descs) == 1:
+            return f". To work, it needs one input: {descs[0]}"
+        return f". To work, it needs {len(descs)} inputs: {_join(descs)}"
+
+    @staticmethod
+    def _returns_prose(rest: str) -> str:
+        m = re.match(r"^\s*:\s*(\??[\w\\|]+)", rest)
+        if not m:
+            return ""
+        t = m.group(1)
+        if t.lstrip("?").lower() == "void":
+            return ""
+        return f". When it finishes, it hands back {_type_words(t)}"
+
+    # ------------------------------------------------------------------
+    # loop headers
+    # ------------------------------------------------------------------
+
+    def _foreach_header(self, inner: str, state: _State) -> tuple[str, str]:
+        m = re.match(
+            r"^(?P<subj>.+?)\s+as\s+(?:\$(?P<k>\w+)\s*=>\s*)?&?\s*\$(?P<v>\w+)$",
+            inner.strip(),
+        )
+        if not m:
+            return (
+                f"Go through {_value_phrase(inner)} one item at a time and do "
+                "the following:",
+                "loop",
+            )
+        subj_src = m.group("subj").strip()
+        if _VAR_RE.match(subj_src) and subj_src[1:] in state.shapes:
+            subj = f"the {state.shapes[subj_src[1:]]} {quote(subj_src[1:])}"
+        else:
+            subj = _value_phrase(subj_src)
+        key, val = m.group("k"), m.group("v")
+        state.known.add(val)
+        if key:
+            state.known.add(key)
+            return (
+                f"Go through {subj} one entry at a time; for each one, call "
+                f"the label {quote(key)} and its paired value {quote(val)}, "
+                "then do the following:",
+                "loop",
+            )
+        return (
+            f"Go through {subj} one item at a time; for each one "
+            f"(call it {quote(val)}), do the following:",
+            "loop",
+        )
+
+    def _for_header(self, inner: str, state: _State) -> tuple[str, str]:
+        parts = _split_top(inner, ";")
+        if len(parts) == 3:
+            init, cond, post = parts
+            m1 = re.match(r"^\$(\w+)\s*=\s*(-?\d+)$", init)
+            m2 = re.match(r"^\$(\w+)\s*(<|<=)\s*(-?\d+)$", cond)
+            plain_post = post.replace(" ", "")
+            simple_post = m1 is not None and plain_post in (
+                f"${m1.group(1)}++",
+                f"++${m1.group(1)}",
+                f"${m1.group(1)}+=1",
+            )
+            if m1 and m2 and m1.group(1) == m2.group(1) and simple_post:
+                start, op, end = int(m1.group(2)), m2.group(2), int(m2.group(3))
+                count = end - start + (1 if op == "<=" else 0)
+                v = quote(m1.group(1))
+                state.known.add(m1.group(1))
+                if count > 0:
+                    if start == 0 and op == "<":
+                        return (
+                            f"Repeat the following {count} times, counting {v} "
+                            "up from 0:",
+                            "loop",
+                        )
+                    last = end if op == "<=" else end - 1
+                    return (
+                        f"Repeat the following {count} times, counting {v} "
+                        f"from {start} up to {last}:",
+                        "loop",
+                    )
+            bits = []
+            if init.strip():
+                s, _ = self._statement(init, _State(), 0)
+                bits.append("to start, " + s[0].lower() + s[1:].rstrip("."))
+            if cond.strip():
+                bits.append(f"keep going as long as {_cond(cond)}")
+            if post.strip():
+                s, _ = self._statement(post, _State(), 0)
+                bits.append("after each round, " + s[0].lower() + s[1:].rstrip("."))
+            return "Repeat the following (" + "; ".join(bits) + "):", "loop"
+        return f"Keep repeating the following as long as {_cond(inner)}:", "loop"
+
+    # ------------------------------------------------------------------
+    # output
+    # ------------------------------------------------------------------
+
+    def _echo_sentence(self, argstr: str) -> str:
+        argstr = _strip_parens(argstr.strip())
+        if not argstr:
+            return "Display a blank line on the screen."
+        parts = [p for p in _split_top(argstr, ",") if p and not _is_blank_text(p)]
+        if not parts:
+            return "Display a blank line on the screen."
+        if len(parts) > 1:
+            return (
+                f"Display {_join([_value_phrase(p) for p in parts])} on the screen."
+            )
+        expr = parts[0]
+        pieces = _split_concat(expr) or [expr]
+        pieces = [p for p in pieces if not _is_blank_text(p)]
+        if not pieces:
+            return "Display a blank line on the screen."
+        merged = _template_of(pieces)
+        if merged:
+            template, fills = merged
+            template = template.strip()
+            if not fills:
+                return f'Display the message "{template}" on the screen.'
+            if template.replace("_", "").strip() == "" and len(fills) == 1:
+                return f"Display {fills[0]} on the screen."
+            if len(fills) == 1:
+                return (
+                    f'Display the message "{template}" on the screen, '
+                    f"filling the blank in with {fills[0]}."
+                )
+            return (
+                f'Display the message "{template}" on the screen, '
+                f"filling the blanks in with {_join(fills)} (in that order)."
+            )
+        if len(pieces) == 1:
+            single = pieces[0]
+            m = re.match(r"^(\w+)\s*\(", single)
+            if m and _IDENT_RE.match(m.group(1)):
+                inner, j = _extract_paren(single, m.end() - 1)
+                if j == len(single) - 1:
+                    desc = _call_value(m.group(1), inner, 0)
+                    if not desc.startswith("the answer from running"):
+                        return f"Display {desc} on the screen."
+                    args = _args_of(inner)
+                    giving = (
+                        f", giving it {_join([_value_phrase(a) for a in args])},"
+                        if args
+                        else ""
+                    )
+                    return (
+                        f"Run the set of instructions called {quote(m.group(1))}"
+                        f"{giving} and display whatever it hands back on the screen."
+                    )
+            m = re.fullmatch(r"\$(\w+)->(\w+)\s*\((.*)\)", single)
+            if m:
+                args = _args_of(m.group(3))
+                giving = (
+                    f", giving it {_join([_value_phrase(a) for a in args])},"
+                    if args
+                    else ""
+                )
+                return (
+                    f"Ask {quote(m.group(1))} to carry out its {quote(m.group(2))} "
+                    f"instructions{giving} and display whatever it hands back "
+                    "on the screen."
+                )
+            return f"Display {_value_phrase(single)} on the screen."
+        return (
+            f"Display {_join([_value_phrase(p) for p in pieces])}, all joined "
+            "together, on the screen."
+        )
+
+    # ------------------------------------------------------------------
+    # assignments
+    # ------------------------------------------------------------------
+
+    def _target(self, target: str, state: _State) -> str:
+        target = target.strip()
+        m = re.fullmatch(r"\$this->(\w+)", target)
+        if m:
+            return f"this object's own {quote(m.group(1))}"
+        if _VAR_RE.match(target):
+            return quote(target[1:])
+        m = re.fullmatch(r"\$(\w+)\[(.*)\]", target)
+        if m and m.group(2):
+            return _index_phrase(quote(m.group(1)), m.group(2), 0)
+        m = re.fullmatch(r"\$(\w+)->(\w+)", target)
+        if m:
+            return f"the {quote(m.group(2))} of {quote(m.group(1))}"
+        m = re.fullmatch(r"(?:self|static)::\$(\w+)", target)
+        if m:
+            return f"the blueprint's shared value {quote(m.group(1))}"
+        return f"`{target}`"
+
+    def _compound_assign(self, code: str, state: _State) -> str | None:
+        for op in ("**=", "??=", ".=", "+=", "-=", "*=", "/=", "%="):
+            i = _find_top(code, op)
+            if i <= 0:
+                continue
+            target = code[:i].strip()
+            value = code[i + len(op) :].strip()
+            if not target or not value:
+                return None
+            t = self._target(target, state)
+            v = _value_phrase(value)
+            if op == ".=":
+                return f"Add {v} onto the end of the text in {t}."
+            if op == "??=":
+                return f"If {t} has no value yet, set it to {v}."
+            if op == "+=":
+                return f"Increase {t} by {v}."
+            if op == "-=":
+                return f"Decrease {t} by {v}."
+            if op == "*=":
+                return f"Multiply {t} by {v}."
+            if op == "/=":
+                return f"Divide {t} by {v}."
+            if op == "**=":
+                return f"Raise {t} to the power of {v}."
+            return f"Replace {t} with the remainder of dividing it by {v}."
+        return None
+
+    def _plain_assign(
+        self, left: str, right: str, state: _State
+    ) -> tuple[str, str]:
+        # [$a, $b] = ...  /  list($a, $b) = ...
+        m = re.match(r"^(?:list\s*\((.*)\)|\[(.*)\])$", left)
+        if m:
+            names = _args_of(m.group(1) or m.group(2) or "")
+            if names and all(_VAR_RE.match(n) for n in names):
+                for n in names:
+                    state.known.add(n[1:])
+                return (
+                    f"Split {_value_phrase(right)} into pieces called "
+                    + _join([quote(n[1:]) for n in names])
+                    + ".",
+                    "block",
+                )
+
+        # $arr[] = value  — append to a list
+        m = re.fullmatch(r"\$(\w+)(?:->(\w+))?\[\]", left)
+        if m:
+            base = (
+                f"this object's own {quote(m.group(2))}"
+                if m.group(1) == "this" and m.group(2)
+                else quote(m.group(1))
+            )
+            return (
+                f"Add {_value_phrase(right)} to the end of the list {base}.",
+                "block",
+            )
+
+        # $arr[key] = value — store under a label
+        m = re.fullmatch(r"\$(\w+)\[(.+)\]", left)
+        if m:
+            key = m.group(2).strip()
+            if _STRING_LIT_RE.match(_mask(key)) or _VAR_RE.match(key):
+                keyd = _value(key) if not _VAR_RE.match(key) else (
+                    f"the label held in {quote(key[1:])}"
+                )
+                return (
+                    f"In {quote(m.group(1))}, store {_value_phrase(right)} "
+                    f"under {keyd if _VAR_RE.match(key) else 'the label ' + _value(key)}.",
+                    "block",
+                )
+            return (
+                f"Change {_index_phrase(quote(m.group(1)), key, 0)} to "
+                f"{_value_phrase(right)}.",
+                "block",
+            )
+
+        # $this->prop = ...
+        m = re.fullmatch(r"\$this->(\w+)", left)
+        if m:
+            prop = m.group(1)
+            if right.strip() == "$" + prop:
+                return (
+                    f"Store the input {quote(prop)} as this object's own "
+                    f"{quote(prop)}.",
+                    "block",
+                )
+            return (
+                f"Set this object's own {quote(prop)} to {_value_phrase(right)}.",
+                "block",
+            )
+
+        if not _VAR_RE.match(left):
+            t = self._target(left, state)
+            if t.startswith("`"):
+                return f"Run this instruction: `{left} = {right}`", "block"
+            return f"Change {t} to {_value_phrase(right)}.", "block"
+
+        name = left[1:]
+        is_new = name not in state.known
+        state.known.add(name)
+
+        # $x = $x + n  and friends read better as grow/shrink sentences
+        m = re.match(r"^\$(\w+)\s*([+\-*/.])\s*(.+)$", right)
+        if m and m.group(1) == name and not is_new:
+            v = _value_phrase(m.group(3))
+            verb = {
+                "+": f"Increase {quote(name)} by {v}.",
+                "-": f"Decrease {quote(name)} by {v}.",
+                "*": f"Multiply {quote(name)} by {v}.",
+                "/": f"Divide {quote(name)} by {v}.",
+                ".": f"Add {v} onto the end of the text in {quote(name)}.",
+            }[m.group(2)]
+            return verb, "block"
+
+        # friendlier creation sentences for common shapes
+        if right.startswith("[") and _mask(right).endswith("]"):
+            desc = _array_value(right[1:-1], 0)
+            state.shapes[name] = (
+                "lookup table" if desc.startswith("a lookup table") else "list"
+            )
+            return self._array_create(name, desc, is_new), "block"
+        m = re.match(r"^array\s*\((.*)\)$", right, re.S)
+        if m and _mask(right).endswith(")"):
+            desc = _array_value(m.group(1), 0)
+            state.shapes[name] = (
+                "lookup table" if desc.startswith("a lookup table") else "list"
+            )
+            return self._array_create(name, desc, is_new), "block"
+        m = re.match(r"^new\s+([\w\\]+)\s*(?:\((.*)\))?$", right)
+        if m:
+            cnoun = _humanize_class(m.group(1))
+            args = _args_of(m.group(2)) if m.group(2) else []
+            using = (
+                f", using {_join([_value_phrase(a) for a in args])}," if args else ""
+            )
+            return (
+                f"Create a brand-new {cnoun}{using} and call it {quote(name)}.",
+                "block",
+            )
+        m = re.match(r"^(?:function|fn)\s*\(", right)
+        if m:
+            return (
+                f"Create a value called {quote(name)} that holds its own small "
+                "set of instructions, to run later.",
+                "block",
+            )
+        if is_new:
+            return (
+                f"Create a value called {quote(name)} and set it to "
+                f"{_value_phrase(right)}.",
+                "block",
+            )
+        return f"Change {quote(name)} to {_value_phrase(right)}.", "block"
+
+    @staticmethod
+    def _array_create(name: str, desc: str, is_new: bool) -> str:
+        verb = "Create" if is_new else "Now make"
+        if desc == "an empty list":
+            return (
+                f"{verb} an empty list called {quote(name)} "
+                "(items can be added to it later)."
+            )
+        if desc.startswith("a list containing "):
+            return f"{verb} a list called {quote(name)} containing {desc[18:]}."
+        if desc.startswith("a lookup table where "):
+            return f"{verb} a lookup table called {quote(name)}, where {desc[21:]}."
+        return f"{verb} a value called {quote(name)}: {desc}."
+
+    # ------------------------------------------------------------------
+    # calls used as statements
+    # ------------------------------------------------------------------
+
+    def _call_stmt(self, code: str, state: _State) -> str | None:
+        # $obj->method(args) and $this->method(args)
+        m = re.fullmatch(r"\$this->(\w+)\s*\((.*)\)", code)
+        if m:
+            args = _args_of(m.group(2))
+            giving = (
+                f", giving it {_join([_value_phrase(a) for a in args])}"
+                if args
+                else ""
+            )
+            return (
+                f"Have this object carry out its own {quote(m.group(1))} "
+                f"instructions{giving}."
+            )
+        m = re.fullmatch(r"\$(\w+)->(\w+)\s*\((.*)\)", code)
+        if m:
+            args = _args_of(m.group(3))
+            giving = (
+                f", giving it {_join([_value_phrase(a) for a in args])}"
+                if args
+                else ""
+            )
+            return (
+                f"Tell {quote(m.group(1))} to carry out its {quote(m.group(2))} "
+                f"instructions{giving}."
+            )
+        # parent:: / Class:: calls
+        m = re.fullmatch(r"parent::__construct\s*\((.*)\)", code)
+        if m:
+            args = _args_of(m.group(1))
+            giving = (
+                f", giving it {_join([_value_phrase(a) for a in args])}"
+                if args
+                else ""
+            )
+            return (
+                "First do the setup steps from the blueprint this one builds "
+                f"on{giving}."
+            )
+        m = re.fullmatch(r"parent::(\w+)\s*\((.*)\)", code)
+        if m:
+            args = _args_of(m.group(2))
+            giving = (
+                f", giving it {_join([_value_phrase(a) for a in args])}"
+                if args
+                else ""
+            )
+            return (
+                f"Do what the original {quote(m.group(1))} instructions (from "
+                f"the blueprint this one builds on) would do{giving}."
+            )
+        m = re.fullmatch(r"([\w\\]+)::(\w+)\s*\((.*)\)", code)
+        if m:
+            owner = (
+                "this blueprint" if m.group(1) in ("self", "static")
+                else quote(m.group(1))
+            )
+            args = _args_of(m.group(3))
+            giving = (
+                f", giving it {_join([_value_phrase(a) for a in args])}"
+                if args
+                else ""
+            )
+            return (
+                f"Run the {quote(m.group(2))} instructions kept by "
+                f"{owner}{giving}."
+            )
+        # plain function calls, with friendlier wording for common ones
+        m = re.match(r"^(\w+)\s*\(", code)
+        if not m:
+            return None
+        inner, j = _extract_paren(code, m.end() - 1)
+        if j != len(code) - 1:
+            return None
+        target = m.group(1)
+        args = _args_of(inner)
+        n = len(args)
+        if target == "array_push" and n >= 2:
+            vals = _join([_value_phrase(a) for a in args[1:]])
+            return f"Add {vals} to the end of the list {_value(args[0])}."
+        if target == "array_pop" and n == 1:
+            return f"Remove the last item from {_value(args[0])}."
+        if target == "array_shift" and n == 1:
+            return f"Remove the first item from {_value(args[0])}."
+        if target == "array_unshift" and n >= 2:
+            vals = _join([_value_phrase(a) for a in args[1:]])
+            return f"Add {vals} to the front of the list {_value(args[0])}."
+        if target == "sort" and n == 1:
+            return (
+                f"Rearrange the items of {_value(args[0])} into order "
+                "(smallest or A-to-Z first)."
+            )
+        if target == "rsort" and n == 1:
+            return (
+                f"Rearrange the items of {_value(args[0])} into reverse order "
+                "(largest or Z-to-A first)."
+            )
+        if target == "sleep" and n == 1:
+            a = args[0].strip()
+            unit = "second" if a == "1" else "seconds"
+            return f"Pause the program for {_value(args[0])} {unit}."
+        if target == "error_log" and n >= 1:
+            return f"Write {_value_phrase(args[0])} into the error notebook."
+        if target == "session_start":
+            return (
+                "Start remembering notes about this visitor from one page "
+                "to the next."
+            )
+        if target == "header" and n >= 1:
+            return (
+                f"Send the note {_value(args[0])} to the visitor's browser "
+                "before the page itself."
+            )
+        giving = (
+            f", giving it {_join([_value_phrase(a) for a in args])}" if args else ""
+        )
+        return f"Run the set of instructions called {quote(target)}{giving}."

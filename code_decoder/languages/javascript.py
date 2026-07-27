@@ -143,6 +143,7 @@ class JavaScriptTranslator(Translator):
         class_depths: list[int] = []
         switch_depths: list[int] = []
         array_depth: int | None = None  # inside a multi-line [ ... ] literal
+        last_label_idx: int | None = None  # step index of an empty case label
         for depth, line in iter_code_lines(source):
             try:
                 # Leave class context once we are back at (or above) its level.
@@ -215,8 +216,28 @@ class JavaScriptTranslator(Translator):
                     stripped
                 ).rstrip().endswith("{"):
                     switch_depths.append(depth)
+                # A case label right after an empty case label falls through:
+                # both labels share the same steps, so merge them into one
+                # sentence instead of leaving a case that seems to do nothing.
+                if (
+                    sentence
+                    and is_case_label
+                    and last_label_idx is not None
+                    and sentence.startswith("If it is ")
+                    and sentence.endswith(":")
+                ):
+                    d0, t0 = exp._steps[last_label_idx]
+                    if d0 == disp and t0.startswith("If it is ") and t0.endswith(":"):
+                        exp._steps[last_label_idx] = (
+                            d0,
+                            t0[:-1] + " or " + sentence[len("If it is "):],
+                        )
+                        sentence = None
                 if sentence:
                     exp.add(disp, sentence)
+                    last_label_idx = (
+                        len(exp._steps) - 1 if is_case_label else None
+                    )
                 if note:
                     exp.add(disp, self._note(note))
             except Exception:
@@ -292,6 +313,29 @@ class JavaScriptTranslator(Translator):
                 False,
             )
 
+        # Class fields: `count = 0;` / `static zero = 0;` in a class body.
+        inside_class = bool(class_depths) and depth == class_depths[-1] + 1
+        if inside_class:
+            m = re.match(r"^(static\s+)?(#?[\w$]+)\s*=\s*(.+)$", _mask(stripped))
+            if m and m.group(2).lstrip("#") not in _KEYWORDS:
+                name = m.group(2)
+                private = " (kept private)" if name.startswith("#") else ""
+                name = name.lstrip("#")
+                value = stripped[m.start(3):].strip()
+                if m.group(1):
+                    return (
+                        f"The blueprint itself keeps a value called {quote(name)}"
+                        f"{private}, set to {self._value(value)}.",
+                        False,
+                        False,
+                    )
+                return (
+                    f"Each new one starts with a value called {quote(name)}"
+                    f"{private}, set to {self._value(value)}.",
+                    False,
+                    False,
+                )
+
         return (self._statement(stripped), False, False)
 
     # ------------------------------------------------------------------
@@ -320,6 +364,13 @@ class JavaScriptTranslator(Translator):
         m = re.match(r"^while\s*\(", masked)
         if m:
             cond = self._inner(head, "(", ")")
+            if cond.strip() == "true":
+                return (
+                    "Keep repeating the following over and over (only something "
+                    "inside can stop it):" + suffix,
+                    False,
+                    False,
+                )
             return (
                 f"As long as {self._condition(cond)}, keep repeating the following:" + suffix,
                 False,
@@ -386,6 +437,35 @@ class JavaScriptTranslator(Translator):
                 False,
             )
 
+        # const p = new Promise((resolve, reject) => {   /   const x = load(cb => {
+        m = re.match(
+            r"^(?:const|let|var)\s+([\w$]+)\s*=\s*(?:await\s+)?(new\s+)?"
+            r"([\w$][\w$.]*)\s*\(\s*(?:async\s*)?(?:\(([^)]*)\)|([\w$]+))\s*=>\s*$",
+            masked,
+        )
+        if m:
+            name, is_new, fn = m.group(1), m.group(2), m.group(3)
+            params = m.group(4) if m.group(4) is not None else (m.group(5) or "")
+            names = self._param_names(params.strip())
+            given = f" (it will be given {_join_words(names)})" if names else ""
+            if is_new:
+                return (
+                    f"Create a value called {quote(name)}: make a brand-new object "
+                    f"from the {quote(fn)} blueprint, handing it a smaller set of "
+                    f"instructions{given}. That smaller set does the following:"
+                    + suffix,
+                    False,
+                    False,
+                )
+            return (
+                f"Run the set of instructions called {quote(fn)}, handing it a "
+                f"smaller set of instructions{given}, and store the answer in a "
+                f"value called {quote(name)}. That smaller set does the following:"
+                + suffix,
+                False,
+                False,
+            )
+
         # someList.forEach(item => {
         m = re.match(
             r"^([\w$][\w$.]*)\.forEach\(\s*(?:\(([^)]*)\)|([\w$]+))\s*=>$", masked
@@ -399,16 +479,64 @@ class JavaScriptTranslator(Translator):
                 False,
             )
 
-        # Inside a class body: constructor / methods
+        # A promise chain step opening a block: `.then(user => {`,
+        # `}).catch(err => {`, or `getUser().then(user => {`.
+        m = re.match(
+            r"^(.*?)\s*\.(then|catch|finally)\s*\(\s*(?:async\s*)?"
+            r"(?:function\s*\(([^)]*)\)|\(([^)]*)\)|([\w$]+))?\s*(?:=>)?\s*$",
+            masked,
+        )
+        if m:
+            base = head[m.start(1):m.end(1)].strip()
+            if re.fullmatch(r"[\}\)\s]*", base):
+                base = ""  # just closing a previous callback block
+            params = (m.group(3) or m.group(4) or m.group(5) or "").strip()
+            names = self._param_names(params)
+            verb = m.group(2)
+            if verb == "then":
+                taking = (
+                    f", take what it produced (calling it {_join_words(names)}),"
+                    if names
+                    else ""
+                )
+                sentence = f"When the step above finishes{taking} do the following:"
+            elif verb == "catch":
+                problem = (
+                    f" (calling the problem {_join_words(names)})" if names else ""
+                )
+                sentence = (
+                    f"If any of the steps above failed, do the following{problem}:"
+                )
+            else:
+                sentence = (
+                    "Afterwards, whether the steps above worked or failed, "
+                    "do the following:"
+                )
+            if base:
+                lead = self._statement(base).rstrip(".")
+                sentence = f"{lead}. {sentence}"
+            return (sentence + suffix, False, False)
+
+        # Inside a class body: constructor / methods (possibly static/get/set)
         inside_class = bool(class_depths) and depth == class_depths[-1] + 1
-        m = re.match(r"^(?:async\s+)?(?:static\s+)?(?:get\s+|set\s+)?([\w$]+)\s*\((.*)\)$", masked)
-        if m and inside_class and m.group(1) not in _KEYWORDS:
-            name = m.group(1)
+        m = re.match(
+            r"^((?:async\s+|static\s+|get\s+|set\s+)*)(#?[\w$]+)\s*\((.*)\)$", masked
+        )
+        if m and inside_class and m.group(2).lstrip("#") not in _KEYWORDS:
+            flags = set(m.group(1).split())
+            name = m.group(2)
+            private = " (kept private)" if name.startswith("#") else ""
+            name = name.lstrip("#")
             params = self._inner(head, "(", ")")
             names = self._param_names(params)
+            pause = (
+                " It is allowed to pause and wait for slow tasks."
+                if "async" in flags
+                else ""
+            )
             if name == "constructor":
                 given = (
-                    f" it is given {_join_words([quote(n) for n in names])} and"
+                    f" it is given {_join_words(names)} and"
                     if names
                     else ""
                 )
@@ -417,13 +545,40 @@ class JavaScriptTranslator(Translator):
                     False,
                     False,
                 )
+            if "get" in flags:
+                return (
+                    f"Give it a detail called {quote(name)}{private} that is worked "
+                    "out fresh each time someone looks at it, like this:",
+                    False,
+                    False,
+                )
+            if "set" in flags:
+                new_val = (
+                    f" (the new value is called {_join_words(names)})"
+                    if names
+                    else ""
+                )
+                return (
+                    f"Whenever someone changes its {quote(name)}{private}"
+                    f"{new_val}, do the following:",
+                    False,
+                    False,
+                )
             given = (
-                f" It needs to be given {_join_words([quote(n) for n in names])}."
+                f" It needs to be given {_join_words(names)}."
                 if names
                 else ""
             )
+            if "static" in flags:
+                return (
+                    f"Give the blueprint itself an ability called {quote(name)}"
+                    f"{private} (it can be used without creating one first)."
+                    f"{given}{pause} It does the following:",
+                    False,
+                    False,
+                )
             return (
-                f"Give it an ability called {quote(name)}.{given} "
+                f"Give it an ability called {quote(name)}{private}.{given}{pause} "
                 "When someone uses it, it does the following:",
                 False,
                 False,
@@ -461,7 +616,7 @@ class JavaScriptTranslator(Translator):
             fn_name = m.group(1)
             names = self._param_names((m.group(2) or "").strip())
             given = (
-                f" It will be given {_join_words([quote(n) for n in names])}."
+                f" It will be given {_join_words(names)}."
                 if names
                 else ""
             )
@@ -490,7 +645,7 @@ class JavaScriptTranslator(Translator):
         else:
             sentence = "Define a set of instructions (this one has no name)."
         if names:
-            sentence += f" It needs to be given {_join_words([quote(n) for n in names])}."
+            sentence += f" It needs to be given {_join_words(names)}."
         else:
             sentence += " It needs nothing to start."
         if is_async:
@@ -498,14 +653,22 @@ class JavaScriptTranslator(Translator):
         return sentence + " When used, it does the following:"
 
     def _param_names(self, params: str) -> list[str]:
+        """Display-ready (already quoted) names for a parameter list."""
         names = []
         for part in _split_top(params, ","):
             part = part.strip()
             if not part:
                 continue
             part = _split_top(part, "=")[0].strip()  # drop default values
-            m = _IDENT_RE.match(part.lstrip("."))
-            names.append(m.group(0) if m and m.group(0) == part else f"`{part}`")
+            if part.startswith("..."):
+                rest = part[3:].strip()
+                if _IDENT_RE.fullmatch(rest):
+                    names.append(
+                        f"{quote(rest)} (gathering up all the values handed in)"
+                    )
+                    continue
+            m = _IDENT_RE.match(part)
+            names.append(quote(part) if m and m.group(0) == part else f"`{part}`")
         return names
 
     # ------------------------------------------------------------------
@@ -521,6 +684,19 @@ class JavaScriptTranslator(Translator):
             return (
                 f"For each item in {self._operand(coll)} (calling it {quote(item)}), "
                 "do the following:"
+            )
+        # for (const [key, value] of ...): take each item apart as you go
+        m = re.match(r"^(?:const|let|var)\s+\[([^\]]*)\]\s+of\s+(.+)$", masked)
+        if m:
+            names = [
+                quote(n.strip())
+                for n in inner[m.start(1):m.end(1)].split(",")
+                if n.strip()
+            ]
+            coll = inner[m.start(2):].strip()
+            return (
+                f"For each item in {self._operand(coll)} (splitting each one "
+                f"into {_join_words(names)}), do the following:"
             )
         m = re.match(r"^(?:const|let|var)\s+([\w$]+)\s+in\s+(.+)$", masked)
         if m:
@@ -581,7 +757,7 @@ class JavaScriptTranslator(Translator):
             if pieces:
                 text = "; ".join(pieces)
                 return (text[0].upper() + text[1:]) + ":"
-        return f"Repeat the following (the loop is set up as `for ({inner})`):"
+        return f"Repeat the following (the repetition is set up as `for ({inner})`):"
 
     # ------------------------------------------------------------------
     # simple statements
@@ -594,7 +770,10 @@ class JavaScriptTranslator(Translator):
         masked = _mask(line)
 
         if line == "break":
-            return "Stop here and leave this loop (or choice) right away."
+            return (
+                "Stop here and leave this repeating block (or this set of "
+                "cases) right away."
+            )
         if line == "continue":
             return "Skip the rest of this round and start the next one."
         if line == "return":
@@ -801,9 +980,76 @@ class JavaScriptTranslator(Translator):
                 return sentence
             return f"If {self._condition(cond)}, then:"
 
+        # a loop or function squeezed onto one line: `while (x) { ... }`
+        bpos, depth = -1, 0
+        for i, ch in enumerate(masked):
+            if ch in "([":
+                depth += 1
+            elif ch in ")]":
+                depth -= 1
+            elif ch == "{" and depth == 0:
+                bpos = i
+                break
+        if bpos > 0 and masked.endswith("}") and self._matching_brace(line[bpos:]) == len(line) - 1 - bpos:
+            head = line[:bpos].strip()
+            hm = _mask(head)
+            if re.match(r"^(?:async\s+)?function\b", hm) or re.match(
+                r"^(?:while|for)\s*\(", hm
+            ):
+                body = line[bpos + 1:-1].strip()
+                sent, _, _ = self._header(head, 0, [])
+                doing = (
+                    self._inline_actions(body)
+                    if body
+                    else "nothing (the body is empty)."
+                )
+                return f"{sent} {doing}"
+
+        # `delete obj.key` removes one named entry
+        m = re.match(r"^delete\s+(.+)$", masked)
+        if m:
+            rest = line[m.start(1):].strip()
+            m2 = re.fullmatch(r"([\w$][\w$.]*)\.([\w$]+)", rest)
+            if m2:
+                return (
+                    f"Remove the entry called {quote(m2.group(2))} from "
+                    f"{quote(m2.group(1))}."
+                )
+            return f"Remove `{rest}`."
+
+        # setTimeout / setInterval with a delay in milliseconds
+        m = re.fullmatch(r"(setTimeout|setInterval)\s*\((.*)\)", masked)
+        if m and self._matching_paren(line) == len(line) - 1:
+            args = self._inner(line, "(", ")")
+            parts = _split_top(args, ",")
+            if len(parts) == 2 and _NUMBER_RE.fullmatch(parts[1].strip()):
+                delay = self._ms_phrase(parts[1].strip())
+                act = self._callback_action(parts[0].strip(), None)
+                if m.group(1) == "setTimeout":
+                    return f"After waiting {delay}, {act}."
+                return f"Every {delay}, {act}."
+
+        # a continuation line of a promise chain: `.then(res => res.json())`
+        m = re.match(r"^\.(then|catch|finally)\s*\((.*)\)$", masked)
+        if m:
+            cb = line[m.start(2):m.end(2)]
+            if m.group(1) == "then":
+                return f"When that finishes, {self._callback_action(cb, 'result')}."
+            if m.group(1) == "catch":
+                return (
+                    "If anything went wrong along the way, "
+                    f"{self._callback_action(cb, 'problem')}."
+                )
+            return f"Afterwards, no matter what, {self._callback_action(cb, None)}."
+
+        # calls chained one after another: `fetchUser().then(f).catch(g)`
+        chain = self._call_chain(line, masked)
+        if chain:
+            return chain
+
         # bare function / method calls --------------------------------------
         m = re.fullmatch(r"([\w$]+)\s*\((.*)\)", masked)
-        if m:
+        if m and self._matching_paren(line) == len(line) - 1:
             name = m.group(1)
             args = self._inner(line, "(", ")")
             if name not in _KEYWORDS:
@@ -812,7 +1058,7 @@ class JavaScriptTranslator(Translator):
                     f"{self._giving(args)}."
                 )
         m = re.fullmatch(r"([\w$][\w$.]*)\.([\w$]+)\s*\((.*)\)", masked)
-        if m:
+        if m and self._matching_paren(line) == len(line) - 1:
             obj, method = m.group(1), m.group(2)
             args = self._inner(line, "(", ")")
             return (
@@ -877,6 +1123,190 @@ class JavaScriptTranslator(Translator):
                     return i
         return -1
 
+    def _call_chain(self, line: str, masked: str):
+        """`a().then(f).catch(g)` -> one sentence per chained step, or None."""
+        if not masked.rstrip().endswith(")"):
+            return None
+        cuts, depth = [], 0
+        for i, ch in enumerate(masked):
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+                if depth == 0 and i + 1 < len(masked) and masked[i + 1] == ".":
+                    cuts.append(i + 1)
+        parts, start = [], 0
+        for c in cuts:
+            parts.append(line[start:c])
+            start = c
+        parts.append(line[start:])
+        base, segs = parts[0].strip(), []
+        for p in parts[1:]:
+            pm = _mask(p)
+            m = re.match(r"^\.([\w$]+)\s*\(", pm)
+            if not (m and pm.rstrip().endswith(")")):
+                return None
+            segs.append((m.group(1), self._inner(p, "(", ")")))
+        sentences = []
+        # `p.then(cb)` with no call before the chain: peel off the object.
+        peel = re.fullmatch(
+            r"([\w$][\w$.]*)\.(then|catch|finally)\s*\((.*)\)", _mask(base)
+        )
+        if peel:
+            obj = base[:peel.end(1)]
+            verb = peel.group(2)
+            role = "problem" if verb == "catch" else "result"
+            act = self._callback_action(self._inner(base, "(", ")"), role)
+            if verb == "then":
+                sentences.append(f"When {quote(obj)} finishes its work, {act}")
+            elif verb == "catch":
+                sentences.append(f"If {quote(obj)} fails, {act}")
+            else:
+                sentences.append(
+                    f"Once {quote(obj)} is done, whether it worked or not, {act}"
+                )
+        elif base and segs:
+            sentences.append(self._statement(base).rstrip("."))
+        if not segs and not sentences:
+            return None
+        for verb, args in segs:
+            if verb == "then":
+                sentences.append(
+                    f"when that finishes, {self._callback_action(args, 'result')}"
+                )
+            elif verb == "catch":
+                sentences.append(
+                    "if anything goes wrong along the way, "
+                    f"{self._callback_action(args, 'problem')}"
+                )
+            elif verb == "finally":
+                sentences.append(
+                    f"afterwards, no matter what, "
+                    f"{self._callback_action(args, None)}"
+                )
+            else:
+                sentences.append(
+                    f"then, using what that gives, use its {quote(verb)} ability"
+                    f"{self._giving(args)}"
+                )
+        if not sentences or (len(sentences) < 2 and not peel):
+            return None
+        out = []
+        for s in sentences:
+            s = s.strip().rstrip(".")
+            out.append(s[0].upper() + s[1:] if s else s)
+        return ". ".join(out) + "."
+
+    def _callback_action(self, cb: str, role: str | None = "result") -> str:
+        """An imperative clause (lowercase, no final period) for running a
+        callback handed to something like .then() or setTimeout().
+
+        ``role`` says what the callback receives: a "result", a "problem",
+        or None (nothing is handed to it, e.g. a timer)."""
+        cb = cb.strip()
+        arrow = _find_top(cb, "=>")
+        params = None
+        body = None
+        if arrow != -1:
+            params = cb[:arrow].strip()
+            if params.lower().startswith("async"):
+                params = params[5:].strip()
+            if params.startswith("(") and self._matching_paren(params) == len(params) - 1:
+                params = params[1:-1]
+            body = cb[arrow + 2:].strip()
+        else:
+            m = re.match(
+                r"^(?:async\s+)?function\s*\*?\s*[\w$]*\s*\(([^)]*)\)\s*(\{.*\})$",
+                _mask(cb),
+            )
+            if m:
+                params = cb[m.start(1):m.end(1)]
+                body = cb[m.start(2):].strip()
+        if params is None:
+            if _IDENT_RE.fullmatch(cb):
+                handed = ""
+                if role == "result":
+                    handed = ", handing it what came back"
+                elif role == "problem":
+                    handed = ", handing it the problem"
+                return f"run the set of instructions called {quote(cb)}{handed}"
+            return f"run `{cb}`"
+        names = self._param_names(params)
+        thing = "the problem" if role == "problem" else "what came back"
+        taking = (
+            f"take {thing} (calling it {_join_words(names)}) and "
+            if names and role
+            else ""
+        )
+        if body.startswith("{") and self._matching_brace(body) == len(body) - 1:
+            inner = body[1:-1].strip()
+            if not inner:
+                return taking + "do nothing"
+            doing = self._inline_actions(inner).rstrip(".")
+        else:
+            s = self._statement(body)
+            doing = (s[0].lower() + s[1:]).rstrip(".") if s else f"do `{body}`"
+        return taking + doing
+
+    def _ms_phrase(self, ms: str) -> str:
+        try:
+            n = float(ms)
+        except ValueError:  # pragma: no cover - defensive
+            return f"`{ms}` milliseconds"
+        if n > 0 and n % 1000 == 0:
+            secs = int(n // 1000)
+            return f"{secs} second" + ("s" if secs != 1 else "")
+        return f"{ms} thousandths of a second"
+
+    def _arrow_value(self, expr: str):
+        """Describe an arrow function used as a value, or None."""
+        arrow = _find_top(expr, "=>")
+        if arrow == -1:
+            return None
+        params = expr[:arrow].strip()
+        if params.lower().startswith("async"):
+            params = params[5:].strip()
+        if params.startswith("("):
+            if self._matching_paren(params) != len(params) - 1:
+                return None
+            params = params[1:-1]
+        elif not _IDENT_RE.fullmatch(params):
+            return None
+        names = self._param_names(params)
+        given = f"given {_join_words(names)}, it " if names else "it "
+        body = expr[arrow + 2:].strip()
+        if body.startswith("{") and self._matching_brace(body) == len(body) - 1:
+            inner = body[1:-1].strip()
+            if not inner:
+                return "a small set of instructions that does nothing"
+            return (
+                f"a small set of instructions ({given}does this: "
+                f"{self._inline_actions(inner).rstrip('.')})"
+            )
+        if body.startswith("(") and self._matching_paren(body) == len(body) - 1:
+            body = body[1:-1].strip()
+        return (
+            f"a small set of instructions ({given}works out and hands back "
+            f"{self._value(body)})"
+        )
+
+    def _pair_desc(self, pair: str, its: bool) -> str:
+        """One entry of an object literal, e.g. `price: 3`, `...defaults`, `x`."""
+        pair = pair.strip()
+        if pair.startswith("..."):
+            return f"everything copied in from {self._operand(pair[3:].strip())}"
+        if _IDENT_RE.fullmatch(pair):
+            lead = "its " if its else ""
+            return f"{lead}{quote(pair)} is the current value of {quote(pair)}"
+        bits = _split_top(pair, ":")
+        if len(bits) >= 2:
+            key = bits[0].strip().strip("'\"")
+            val = pair[len(bits[0]) + 1:].strip()
+            if re.fullmatch(r"[\w$ ]+", key) and key.strip() not in _KEYWORDS:
+                lead = "its " if its else ""
+                return f"{lead}{quote(key)} is {self._value(val)}"
+        return f"`{pair}`"
+
     def _declaration(self, kind: str, part: str) -> str:
         masked = _mask(part)
         eq = self._find_assignment(masked)
@@ -905,10 +1335,25 @@ class JavaScriptTranslator(Translator):
             body = value[arrow + 2:].strip()
             names = self._param_names(params)
             given = (
-                f"given {_join_words([quote(n) for n in names])}, "
+                f"given {_join_words(names)}, "
                 if names
                 else "when used, "
             )
+            # A `{ ... }` right after `=>` is a block of steps, not a value.
+            if body.startswith("{") and self._matching_brace(body) == len(body) - 1:
+                inner_body = body[1:-1].strip()
+                if not inner_body:
+                    return (
+                        f"Create a set of instructions called {quote(name)}: "
+                        f"{given}it does nothing (its body is empty)."
+                    )
+                return (
+                    f"Create a set of instructions called {quote(name)}: "
+                    f"{given}it does this — {self._inline_actions(inner_body)}"
+                )
+            # `({ ... })` is an object handed back, wrapped in parentheses.
+            if body.startswith("(") and self._matching_paren(body) == len(body) - 1:
+                body = body[1:-1].strip()
             return (
                 f"Create a set of instructions called {quote(name)}: "
                 f"{given}it works out and hands back {self._value(body)}."
@@ -967,6 +1412,29 @@ class JavaScriptTranslator(Translator):
                 f"{self._condition(body)}."
             )
 
+        # .reduce with a starting value: boil a list down to one value
+        m = re.fullmatch(r"([\w$][\w$.]*)\.reduce\s*\((.*)\)", vmask)
+        if m:
+            args = self._inner(value, "(", ")")
+            aparts = _split_top(args, ",")
+            if len(aparts) == 2 and _find_top(aparts[0], "=>") != -1:
+                cb, init = aparts[0].strip(), aparts[1].strip()
+                arrow = _find_top(cb, "=>")
+                params = cb[:arrow].strip().strip("()")
+                pnames = [p.strip() for p in _split_top(params, ",") if p.strip()]
+                body = cb[arrow + 2:].strip()
+                if len(pnames) >= 2 and all(
+                    _IDENT_RE.fullmatch(p) for p in pnames[:2]
+                ):
+                    acc, item = pnames[0], pnames[1]
+                    return (
+                        f"Combine all the items of {quote(m.group(1))} into one "
+                        f"value called {quote(name)}: start a running total "
+                        f"(called {quote(acc)}) at {self._value(init)}, then go "
+                        f"through each item (calling it {quote(item)}) and update "
+                        f"the running total to {self._value(body)}."
+                    )
+
         # new Something(...)
         m = re.match(r"^new\s+([\w$.]+)\s*\((.*)\)$", vmask)
         if m:
@@ -994,18 +1462,11 @@ class JavaScriptTranslator(Translator):
                 return (
                     f"Create an empty collection of named details called {quote(name)}."
                 )
-            pairs = []
-            for pair in _split_top(inner, ","):
-                pair = pair.strip()
-                if not pair:
-                    continue
-                bits = _split_top(pair, ":")
-                if len(bits) == 2:
-                    pairs.append(
-                        f"its {quote(bits[0].strip())} is {self._value(bits[1].strip())}"
-                    )
-                else:
-                    pairs.append(f"`{pair}`")
+            pairs = [
+                self._pair_desc(pair, its=True)
+                for pair in _split_top(inner, ",")
+                if pair.strip()
+            ]
             return (
                 f"Create a collection of named details called {quote(name)}: "
                 f"{_join_words(pairs)}."
@@ -1107,6 +1568,10 @@ class JavaScriptTranslator(Translator):
         if expr.startswith("..."):
             return f"all the items of {self._operand(expr[3:].strip())}"
 
+        arrow_desc = self._arrow_value(expr)
+        if arrow_desc:
+            return arrow_desc
+
         m = re.match(r"^await\s+(.+)$", masked)
         if m:
             rest = expr[m.start(1):].strip()
@@ -1138,6 +1603,14 @@ class JavaScriptTranslator(Translator):
                 f"{self._value(else_v)}"
             )
 
+        # `x ?? fallback`: use the fallback when x is missing
+        nn = self._split_token(expr, masked, "??")
+        if len(nn) == 2:
+            return (
+                f"{self._value(nn[0])} — or {self._value(nn[1])} if that "
+                "is missing"
+            )
+
         if expr.startswith("[") and expr.endswith("]"):
             inner = expr[1:-1].strip()
             if not inner:
@@ -1151,23 +1624,25 @@ class JavaScriptTranslator(Translator):
             inner = expr[1:-1].strip()
             if not inner:
                 return "an empty collection of named details"
-            pairs = []
-            for pair in _split_top(inner, ","):
-                pair = pair.strip()
-                if not pair:
-                    continue
-                bits = _split_top(pair, ":")
-                if len(bits) == 2:
-                    pairs.append(
-                        f"{quote(bits[0].strip())} is {self._value(bits[1].strip())}"
-                    )
-                else:
-                    pairs.append(f"`{pair}`")
+            pairs = [
+                self._pair_desc(pair, its=False)
+                for pair in _split_top(inner, ",")
+                if pair.strip()
+            ]
             return f"a group of named details ({_join_words(pairs)})"
 
         m = re.fullmatch(r"([\w$][\w$.]*)\.length", expr)
         if m:
             return f"the number of items in {quote(m.group(1))}"
+
+        m = re.fullmatch(r"Object\.(keys|values|entries)\((.+)\)", masked)
+        if m:
+            what = {
+                "keys": "the list of names used in",
+                "values": "the list of values stored in",
+                "entries": "the list of name-and-value pairs in",
+            }[m.group(1)]
+            return f"{what} {self._operand(self._inner(expr, '(', ')'))}"
 
         # .length chained onto a call or lookup result
         m = re.fullmatch(r"(.+[\)\]])\.length", masked)
@@ -1230,7 +1705,7 @@ class JavaScriptTranslator(Translator):
                     return f" {word} ".join(self._operand(p) for p in parts)
 
         m = re.fullmatch(r"([\w$][\w$.]*)\.([\w$]+)\((.*)\)", masked)
-        if m:
+        if m and self._matching_paren(expr) == len(expr) - 1:
             obj, method = m.group(1), m.group(2)
             args = self._inner(expr, "(", ")")
             return (
@@ -1238,7 +1713,7 @@ class JavaScriptTranslator(Translator):
                 f"{self._giving(args)}"
             )
         m = re.fullmatch(r"([\w$]+)\((.*)\)", masked)
-        if m and m.group(1) not in _KEYWORDS:
+        if m and m.group(1) not in _KEYWORDS and self._matching_paren(expr) == len(expr) - 1:
             args = self._inner(expr, "(", ")")
             return (
                 f"the answer from running the instructions called {quote(m.group(1))}"
@@ -1251,6 +1726,16 @@ class JavaScriptTranslator(Translator):
         m = re.fullmatch(r"([\w$]+)\.([\w$]+)", expr)
         if m:
             return f"the {quote(m.group(2))} of {quote(m.group(1))}"
+        # longer dotted lookups, possibly with the "safe" `?.` question mark
+        m = re.fullmatch(r"[\w$]+(?:(?:\?\.|\.)[\w$]+)+", expr)
+        if m:
+            names = re.split(r"\?\.|\.", expr)
+            desc = "this object" if names[0] == "this" else quote(names[0])
+            for n in names[1:]:
+                desc = f"the {quote(n)} of {desc}"
+            if "?." in expr:
+                desc += " (or nothing, if any part along the way is missing)"
+            return desc
         m = re.fullmatch(r"([\w$]+)\[(.+)\]", masked)
         if m:
             pos = expr[m.start(2):m.end(2)]
@@ -1352,6 +1837,21 @@ class JavaScriptTranslator(Translator):
                 left = cond[:idx].strip()
                 right = cond[idx + len(op):].strip()
                 r_desc = self._operand(right)
+                # typeof x === "string"  ->  'x' is a piece of text
+                m_t = re.fullmatch(r"typeof\s+([\w$][\w$.]*)", left)
+                if m_t and op in ("===", "==", "!==", "!="):
+                    kind = right.strip("'\"")
+                    what = {
+                        "string": "a piece of text",
+                        "number": "a number",
+                        "boolean": "a true/false value",
+                        "function": "a set of instructions",
+                        "object": "a collection of named details",
+                        "undefined": "missing",
+                    }.get(kind)
+                    if what:
+                        no = "not " if op in ("!==", "!=") else ""
+                        return f"{self._operand(m_t.group(1))} is {no}{what}"
                 if right in ("null", "undefined") or r_desc == "nothing":
                     if op in ("===", "=="):
                         return f"{self._operand(left)} is nothing"
@@ -1367,6 +1867,12 @@ class JavaScriptTranslator(Translator):
         m = re.fullmatch(r"([\w$][\w$.]*)\.([\w$]+)", cond)
         if m:
             return f"the {quote(m.group(2))} of {quote(m.group(1))} is true"
+        m = re.fullmatch(r"([\w$][\w$.]*)\s+instanceof\s+([\w$.]+)", cond)
+        if m:
+            return (
+                f"{self._operand(m.group(1))} was made from the "
+                f"{quote(m.group(2))} blueprint"
+            )
         return f"`{cond}` is true"
 
     def _template(self, lit: str) -> str:

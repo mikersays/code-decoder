@@ -1,5 +1,6 @@
 """Tests for the Ruby -> plain English translator (stdlib unittest only)."""
 
+import time
 import unittest
 
 import code_decoder  # noqa: F401  (import registers every language)
@@ -240,6 +241,240 @@ class TestRubyOutput(unittest.TestCase):
 
     def test_autodetection_by_filename(self):
         self.assertEqual(detect_language("x = 1", filename="script.rb"), "ruby")
+
+    # ---- regression tests for coverage fixes ---------------------------
+
+    def test_upto_do_block(self):
+        out = rb("1.upto(5) do |i|\n  puts i\nend\n")
+        low = out.lower()
+        self.assertIn("count from 1 up to 5", low)
+        self.assertIn("'i'", low)
+
+    def test_downto_inline_block(self):
+        out = rb("10.downto(1) { |i| puts i }")
+        self.assertIn("count down from 10 to 1", out.lower())
+
+    def test_inline_map_statement(self):
+        out = rb("names.map { |n| n.upcase }")
+        low = out.lower()
+        self.assertIn("build a new list", low)
+        self.assertNotIn("run this instruction", low)
+
+    def test_safe_navigation_statement(self):
+        out = rb("user&.save")
+        low = out.lower()
+        self.assertIn("if 'user' actually has a value", low)
+        self.assertIn("'save'", low)
+        self.assertIn("skip this", low)
+
+    def test_safe_navigation_expression(self):
+        out = rb("name = user&.name")
+        low = out.lower()
+        self.assertIn("'name' instructions", low)
+        self.assertIn("or nothing at all if 'user' has no value", low)
+
+    def test_method_call_without_parens_on_receiver(self):
+        out = rb("s.push 4")
+        self.assertIn("add 4 to the end of 's'", out.lower())
+
+    def test_hash_symbol_key_assignment_not_doubled(self):
+        out = rb("h = {}\nh[:age] = 31\n")
+        low = out.lower()
+        self.assertIn("the entry labeled 'age' in 'h'", low)
+        self.assertNotIn("the entry labeled the fixed label", low)
+
+    def test_index_position_assignment(self):
+        out = rb("nums = [1]\nnums[0] = 5\n")
+        self.assertIn("the item at position 0 (counting from 0) in 'nums'", out.lower())
+
+    def test_yield_with_and_without_values(self):
+        out = rb("def run\n  yield\n  yield 1, 2\nend\n")
+        low = out.lower()
+        self.assertIn("extra steps that were handed to these instructions", low)
+        self.assertIn("handing them 1 and 2", low)
+        self.assertNotIn("called 'yield'", low)
+
+    def test_super_is_the_original_version(self):
+        out = rb("class Dog < Animal\n  def speak\n    super\n  end\nend\n")
+        low = out.lower()
+        self.assertIn("original version of these instructions", low)
+        self.assertNotIn("hand back is 'super'", low)
+
+    def test_exit_stops_the_program(self):
+        self.assertIn("stop the program right here", rb("exit").lower())
+
+    def test_include_mixin_gives_abilities(self):
+        out = rb("class Dog\n  include Walkable\nend\n")
+        low = out.lower()
+        self.assertIn("give every dog all the abilities", low)
+        self.assertIn("'walkable'", low)
+        self.assertNotIn("called 'include'", low)
+
+    def test_percent_w_word_list(self):
+        out = rb("names = %w[amy bob]")
+        low = out.lower()
+        self.assertIn("a list of the words", low)
+        self.assertIn('"amy"', low)
+
+    def test_percent_i_symbol_list(self):
+        out = rb("tags = %i[red green]")
+        self.assertIn("a list of the fixed labels", out.lower())
+
+    def test_one_line_if_then_end(self):
+        out = rb('if x > 1 then puts "big" end\nputs "after"\n')
+        low = out.lower()
+        self.assertIn("if 'x' is greater than 1, then:", low)
+        self.assertIn('display the message "big"', low)
+        # the statement after the one-liner must be back at the top level
+        self.assertIn('\n2. display the message "after"', low)
+
+    def test_one_line_if_then_else_end(self):
+        out = rb('if ok then puts "yes" else puts "no" end')
+        low = out.lower()
+        self.assertIn('"yes"', low)
+        self.assertIn("otherwise:", low)
+        self.assertIn('"no"', low)
+
+    def test_spaceship_not_misread_as_at_most(self):
+        out = rb("z = a <=> b")
+        self.assertNotIn("is at most", out.lower())
+
+    def test_regex_match_not_misread_as_division(self):
+        out = rb("ok = str =~ /ab/")
+        low = out.lower()
+        self.assertIn("matches the pattern", low)
+        self.assertNotIn("divided by", low)
+
+    def test_puts_with_several_values(self):
+        out = rb('puts "a", "b"')
+        low = out.lower()
+        self.assertIn('the text "a" and the text "b"', low)
+        self.assertIn("each on its own line", low)
+
+    def test_or_gives_a_fallback_value(self):
+        out = rb('name = input || "guest"')
+        low = out.lower()
+        self.assertIn("if it has a value, and otherwise", low)
+        self.assertIn('"guest"', low)
+
+    def test_negation_as_a_value(self):
+        out = rb("valid = !done")
+        self.assertIn("not true", out.lower())
+
+    def test_splat_multiple_assignment(self):
+        out = rb("first, *rest = list")
+        low = out.lower()
+        self.assertIn("split 'list' into pieces", low)
+        self.assertIn("'rest' (which collects everything left over)", low)
+
+    def test_heredoc_lines_are_not_instructions(self):
+        out = rb('text = <<~LETTER\n  Dear friend\nLETTER\nputs "next"\n')
+        low = out.lower()
+        self.assertIn("block of text written on the lines just below", low)
+        self.assertNotIn("`dear friend`", low)
+        self.assertIn('display the message "next"', low)
+
+    def test_raise_with_error_kind(self):
+        out = rb('raise ArgumentError, "bad"')
+        low = out.lower()
+        self.assertIn("an 'argumenterror' error", low)
+        self.assertIn('the text "bad"', low)
+
+    def test_inheritance_article_an(self):
+        out = rb("class Owl < Animal\nend\n")
+        self.assertIn("everything an animal can", out.lower())
+
+    def test_find_inline_block(self):
+        out = rb("found = arr.find { |x| x > 5 }")
+        low = out.lower()
+        self.assertIn("the first item of 'arr'", low)
+        self.assertIn("'x' is greater than 5", low)
+
+    def test_gsub_and_split(self):
+        out = rb('clean = text.gsub("a", "b")\nwords = line.split(",")\n')
+        low = out.lower()
+        self.assertIn('every appearance of the text "a" replaced by the text "b"', low)
+        self.assertIn("chopped into a list of pieces", low)
+
+    def test_map_with_symbol_shorthand(self):
+        out = rb("caps = names.map(&:upcase)")
+        low = out.lower()
+        self.assertIn("new list", low)
+        self.assertIn("capital letters", low)
+
+    def test_sum_with_block(self):
+        out = rb("total = nums.sum { |n| n.price }")
+        low = out.lower()
+        self.assertIn("adding up", low)
+        self.assertIn("'price'", low)
+
+    def test_def_self_mentions_blueprint(self):
+        out = rb('class Shop\n  def self.open\n    puts "hi"\n  end\nend\n')
+        self.assertIn("blueprint itself", out.lower())
+
+    def test_when_then_one_liner_keeps_its_body(self):
+        out = rb('case x\nwhen 1 then puts "one"\nwhen 2\n  puts "two"\nend\n')
+        low = out.lower()
+        self.assertIn("if it is 1:", low)
+        self.assertIn('display the message "one"', low)
+        self.assertIn('display the message "two"', low)
+        self.assertNotIn("then puts", low)
+
+    def test_underscored_number_reads_with_commas(self):
+        out = rb("price = 100_000")
+        self.assertIn("100,000", out)
+
+    def test_predicate_call_in_condition(self):
+        out = rb('puts "senior" if e.senior?')
+        self.assertIn("'e' answers yes to 'senior?'", out.lower())
+
+    def test_implicit_boolean_return(self):
+        out = rb("def adult?\n  @age >= 18\nend\n")
+        low = out.lower()
+        self.assertIn("hand back is whether", low)
+        self.assertIn("'age' is at least 18", low)
+
+
+class TestRubyPerformanceRegressions(unittest.TestCase):
+    """Huge single-line expressions must finish promptly, never 'hang'."""
+
+    def test_huge_plus_chain_finishes_fast(self):
+        code = "x = " + " + ".join(["y"] * 25000)  # ~100 KB on one line
+        start = time.perf_counter()
+        out = translate(code, language="ruby")
+        self.assertLess(time.perf_counter() - start, 4.0)
+        self.assertTrue(out.strip())
+
+    def test_huge_method_chain_finishes_fast(self):
+        code = "a" + ".b" * 10000
+        start = time.perf_counter()
+        out = translate(code, language="ruby")
+        self.assertLess(time.perf_counter() - start, 4.0)
+        self.assertTrue(out.strip())
+
+    def test_deeply_nested_parens_finish_fast(self):
+        code = "x = " + "(" * 5000 + "1" + ")" * 5000
+        start = time.perf_counter()
+        out = translate(code, language="ruby")
+        self.assertLess(time.perf_counter() - start, 3.0)
+        self.assertTrue(out.strip())
+
+    def test_paren_stripping_still_reads_normally(self):
+        out = rb("x = ((2 + 3)) * 4")
+        self.assertIn("(2 plus 3 — worked out first) times 4", out)
+
+
+class TestRubySuffixChains(unittest.TestCase):
+    def test_suffix_after_join_applies_to_the_whole_text(self):
+        out = rb('words = "a b c".split\nputs words.join("-").upcase')
+        self.assertIn(
+            'separated by the text "-", then converted to ALL CAPITAL letters',
+            out,
+        )
+
+    def test_suffix_on_a_simple_name_stays_plain(self):
+        out = rb("puts name.upcase")
+        self.assertIn("'name' converted to ALL CAPITAL letters", out)
 
 
 if __name__ == "__main__":

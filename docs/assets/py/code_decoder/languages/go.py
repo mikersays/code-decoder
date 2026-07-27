@@ -278,7 +278,7 @@ def _fill_format(fmt_literal: str, args: list[str]) -> str | None:
 
 def _call_parts(expr: str) -> tuple[str, str] | None:
     """If expr is exactly one call like name(args) or a.b(args), split it."""
-    m = re.match(r"^([\w.]+)\(", expr.strip())
+    m = re.match(r"^(\w+(?:\.\w+)*)\(", expr.strip())
     if not m:
         return None
     expr = expr.strip()
@@ -375,7 +375,8 @@ def _call_value(target: str, argstr: str, d: int) -> str:
     if target == "fmt.Errorf" and args:
         filled = _fill_format(args[0], args[1:])
         if filled is not None:
-            return f'an error report saying "{filled}" ([bracketed] parts filled in)'
+            note = " ([bracketed] parts filled in)" if "[" in filled else ""
+            return f'an error report saying "{filled}"{note}'
         return f"an error report built from the pattern {args[0]}"
     if target in _BASIC_TYPES and len(args) == 1:
         return f"{_value(args[0], d + 1)} converted into {_type_words(target)}"
@@ -760,6 +761,8 @@ class GoTranslator(Translator):
         # entries inside struct definitions and multi-line literals
         if enclosing == "struct":
             return self._struct_field(code), "block"
+        if enclosing == "interface":
+            return self._interface_member(code), "block"
         if enclosing in ("listlit", "maplit", "structlit"):
             return self._literal_entry(enclosing, code), "block"
 
@@ -790,6 +793,15 @@ class GoTranslator(Translator):
                 "struct",
             )
 
+        m = re.match(r"^type\s+(\w+)\s+interface\s*\{$", code)
+        if m:
+            name = m.group(1)
+            return (
+                f"Define a role called {quote(name)}: any kind of value counts "
+                f"as a {quote(name)} as long as it can do all of the following:",
+                "interface",
+            )
+
         m = re.match(r"^type\s+(\w+)\s+(.+?)\s*\{?$", code)
         if m and not code.endswith("interface {"):
             return (
@@ -811,9 +823,29 @@ class GoTranslator(Translator):
         if m:
             return self._for_header(m.group(1))
 
+        if re.match(r"^select\s*\{$", code):
+            return (
+                "Wait here until one of the following can happen, then do "
+                "only that one:",
+                "switchselect",
+            )
+
         m = re.match(r"^switch\s*(.*?)\s*\{$", code)
         if m:
             subject = m.group(1).strip()
+            tm = re.match(r"^(?:(\w+)\s*:=\s*)?([\w.\[\]()]+)\.\(type\)$", subject)
+            if tm:
+                alias, subj = tm.group(1), tm.group(2)
+                calling = (
+                    f" (below, {quote(alias)} is a handy name for it)"
+                    if alias and alias != "_"
+                    else ""
+                )
+                return (
+                    f"Look at what kind of thing {quote(subj)} is{calling}, "
+                    "and pick whichever of the following cases matches:",
+                    "switchtype",
+                )
             if subject:
                 return (
                     f"Look at {_value_phrase(subject)} and pick whichever of "
@@ -831,18 +863,36 @@ class GoTranslator(Translator):
         )
         if m:
             rest = m.group(1)
+            if enclosing == "switchselect":
+                return self._select_case(rest), "block"
+            if enclosing == "switchtype":
+                kinds = " or ".join(
+                    "nothing at all" if k == "nil" else _type_words(k)
+                    for k in _split_top(rest, ",")
+                )
+                return f"If it is {kinds}, then:", "block"
             if enclosing == "switchcond" or _find_comparison(rest):
                 return f"If {_cond(rest)}, then:", "block"
             vals = " or ".join(_value(v) for v in _split_top(rest, ","))
             return f"If it is {vals}, then:", "block"
 
         if re.match(r"^default\s*:$", code):
+            if enclosing == "switchselect":
+                return (
+                    "If none of those can happen right away, don't wait — "
+                    "do this instead:",
+                    "block",
+                )
             return "If none of the cases above matched, then:", "block"
 
         if code == "break":
-            return "Stop this loop right here and move on to whatever comes after it.", "block"
+            return (
+                "Stop repeating right here and move on to whatever comes "
+                "after this repeating block.",
+                "block",
+            )
         if code == "continue":
-            return "Skip the rest of this round and start the next round of the loop.", "block"
+            return "Skip the rest of this round and start the next round.", "block"
         if code == "fallthrough":
             return "Also run the next case below, no matter what.", "block"
 
@@ -852,7 +902,16 @@ class GoTranslator(Translator):
 
         m = re.match(r"^defer\s+(.+)$", code)
         if m:
-            inner = self._call_stmt(m.group(1)) or f"run `{m.group(1)}`"
+            rest = m.group(1)
+            if rest.startswith("func") and _mask(rest).count("{") > _mask(
+                rest
+            ).count("}"):
+                return (
+                    "Just before this set of instructions finishes (no matter "
+                    "how it ends), do the following:",
+                    "block",
+                )
+            inner = self._call_stmt(rest) or f"run `{rest}`"
             return (
                 "Just before this set of instructions finishes (no matter how "
                 f"it ends), {inner[0].lower() + inner[1:].rstrip('.')}.",
@@ -939,6 +998,47 @@ class GoTranslator(Translator):
             return f"`{code}`"
         each = "each " if len(names_list) > 1 else ""
         return f"{_join([quote(n) for n in names_list])} — {each}{_type_words(typ)}."
+
+    def _interface_member(self, code: str) -> str:
+        code = code.strip().rstrip(",")
+        m = re.match(r"^(\w+)\s*\(", code)
+        if m:
+            name = m.group(1)
+            params_str, j = _extract_paren(code, m.end() - 1)
+            rets = self._parse_returns(code[j + 1 :])
+            needs = self._params_prose(params_str)
+            gives = self._returns_prose(rets)
+            return f"Be asked to {quote(name)}{needs}{gives}."
+        if _IDENT_RE.match(code) or _SELECTOR_RE.match(code):
+            return f"Everything a {quote(code)} can do."
+        return f"`{code}`."
+
+    @staticmethod
+    def _select_case(rest: str) -> str:
+        """One arm of a select block: waiting to receive or send a message."""
+        m = re.match(r"^(?:(.+?)\s*:?=\s*)?<-\s*(.+)$", rest)
+        if m:
+            names = [n.strip() for n in (m.group(1) or "").split(",") if n.strip()]
+            ch = m.group(2).strip()
+            stored = ""
+            if names and names[0] != "_":
+                stored = f", store it in a new value called {quote(names[0])}"
+            if len(names) == 2 and names[1] != "_":
+                stored += (
+                    f", store in {quote(names[1])} whether the channel is "
+                    "still open"
+                )
+            return (
+                f"When a message arrives through the channel {quote(ch)}"
+                f"{stored}, then:"
+            )
+        m = re.match(r"^([\w.\[\]]+)\s*<-\s*(.+)$", rest)
+        if m:
+            return (
+                f"When the channel {quote(m.group(1))} is ready to take a "
+                f"message, send {_value_phrase(m.group(2))} through it, then:"
+            )
+        return f"If `{rest}` can happen, then:"
 
     @staticmethod
     def _literal_entry(kind: str, code: str) -> str:
@@ -1168,7 +1268,7 @@ class GoTranslator(Translator):
 
         # opening of a multi-line composite literal:  xs := []string{
         if right.endswith("{") and _mask(right).count("{") > _mask(right).count("}"):
-            head = right[:-1].strip()
+            head = right[:-1].lstrip("&").strip()
             got = self._literal_open(names[0], head)
             if got:
                 return got
@@ -1193,6 +1293,25 @@ class GoTranslator(Translator):
                 f"and store it in a new value called {stored}{extra}.",
                 "block",
             )
+
+        # v, ok := data.(SomeType) — checking what kind of thing data is
+        ta = re.match(r"^([\w.\[\]]+)\.\(([^)]+)\)$", right)
+        if ta:
+            base, typ = ta.group(1), ta.group(2)
+            if len(names) == 2:
+                return (
+                    f"Check whether {quote(base)} is really {_type_words(typ)}: "
+                    f"if so, store it in a new value called {quote(names[0])}, "
+                    f"and store in {quote(names[1])} whether it really was.",
+                    "block",
+                )
+            if len(names) == 1:
+                return (
+                    f"Create a value called {quote(names[0])} holding "
+                    f"{quote(base)} treated as {_type_words(typ)} (the program "
+                    "stops with an error if it is not).",
+                    "block",
+                )
 
         if len(names) > 1:
             # v, ok := m[key]
@@ -1433,6 +1552,12 @@ class GoTranslator(Translator):
             )
         vals = _split_top(rest, ",")
         if len(vals) == 1:
+            v = vals[0].strip()
+            if _IDENT_RE.match(v) and _is_err_name(v):
+                return (
+                    "Hand the error report back to whoever asked, so they "
+                    "know something went wrong."
+                )
             return f"Hand back {_value_phrase(vals[0])} as the answer."
         if len(vals) == 2:
             first, second = vals
@@ -1481,12 +1606,15 @@ class GoTranslator(Translator):
         if target == "fmt.Fprintf" and len(args) >= 2:
             dest = args[0].strip()
             filled = _fill_format(args[1], args[2:])
-            body = (
-                f'the message "{filled}" ([bracketed] parts filled in with '
-                "those values)"
-                if filled is not None
-                else f"a message built from the pattern {args[1]}"
-            )
+            if filled is not None:
+                note = (
+                    " ([bracketed] parts filled in with those values)"
+                    if "[" in filled
+                    else ""
+                )
+                body = f'the message "{filled}"{note}'
+            else:
+                body = f"a message built from the pattern {args[1]}"
             if dest == "os.Stderr":
                 return f"Display {body} on the screen as an error message."
             return f"Write {body} to {quote(dest)}."

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Code Decoder — code, retold in plain English</title>
-<meta name="description" content="Code Decoder reads a program's source code and retells it in plain English, one numbered step at a time. Seven languages, no jargon, no AI, no setup.">
+<meta name="description" content="Code Decoder reads a program's source code and retells it in plain English, one numbered step at a time. Ten languages, no jargon, no AI, no setup.">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📖</text></svg>">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -41,7 +41,7 @@
 </section>
 
 <section class="gallery" id="languages">
-  <h2>Seven languages, one voice</h2>
+  <h2>Ten languages, one voice</h2>
   <p class="section-lede">Real programs from this project's <code>examples/</code> folder,
   translated by the tool itself. Pick a language:</p>
   <div class="tabs" role="tablist" aria-label="Language" id="tabs"></div>
@@ -83,13 +83,16 @@
       <label for="play-lang">Language</label>
       <select id="play-lang">
         <option value="">Detect automatically</option>
+        <option value="bash">Bash</option>
         <option value="c">C</option>
         <option value="cpp">C++</option>
         <option value="go">Go</option>
         <option value="java">Java</option>
         <option value="javascript">JavaScript</option>
+        <option value="php">PHP</option>
         <option value="python">Python</option>
         <option value="ruby">Ruby</option>
+        <option value="rust">Rust</option>
       </select>
       <button class="button" id="play-btn">Decode</button>
       <span class="play-status" id="play-status" role="status"></span>
@@ -127,7 +130,7 @@ cd code-decoder
 
 python3 -m code_decoder examples/inventory.py   <span class="sh-c"># explain a file</span>
 cat mystery.rb | python3 -m code_decoder        <span class="sh-c"># pipe code in — language auto-detected</span>
-python3 -m code_decoder --list                  <span class="sh-c"># the seven languages</span></code></pre>
+python3 -m code_decoder --list                  <span class="sh-c"># the ten languages</span></code></pre>
 </section>
 
 </main>

@@ -267,5 +267,193 @@ class TestGoBasics(unittest.TestCase):
         self.assertEqual(detect_language("x := 1", filename="weather.go"), "go")
 
 
+class TestGoConcurrencyAndTypes(unittest.TestCase):
+    def test_interface_definition(self):
+        out = go(
+            """
+            type Shape interface {
+                Area() float64
+                fmt.Stringer
+            }
+            """
+        )
+        low = out.lower()
+        self.assertIn("define a role called 'shape'", low)
+        self.assertIn("counts as a 'shape'", low)
+        self.assertIn("be asked to 'area'", low)
+        self.assertIn("hands back a number", low)
+        self.assertIn("everything a 'fmt.stringer' can do", low)
+        self.assertNotIn("run this instruction", low)
+
+    def test_select_statement(self):
+        out = go(
+            """
+            func main() {
+                select {
+                case msg := <-ch:
+                    fmt.Println(msg)
+                case out <- result:
+                    fmt.Println("sent")
+                default:
+                    fmt.Println("nothing yet")
+                }
+            }
+            """
+        )
+        low = out.lower()
+        self.assertIn("wait here until one of the following can happen", low)
+        self.assertIn("when a message arrives through the channel 'ch'", low)
+        self.assertIn("store it in a new value called 'msg'", low)
+        self.assertIn("when the channel 'out' is ready to take a message", low)
+        self.assertIn("none of those can happen right away", low)
+        self.assertNotIn("run this instruction", low)
+
+    def test_select_case_bodies_are_indented_deeper(self):
+        out = go(
+            """
+            func main() {
+                select {
+                case <-done:
+                    fmt.Println("done")
+                }
+            }
+            """
+        )
+        lines = out.splitlines()
+        case_line = next(l for l in lines if "arrives through the channel" in l)
+        body_line = next(l for l in lines if "Display" in l)
+        indent = lambda l: len(l) - len(l.lstrip())
+        self.assertLess(indent(case_line), indent(body_line))
+
+    def test_type_switch(self):
+        out = go(
+            """
+            func describe(x interface{}) {
+                switch v := x.(type) {
+                case string, int:
+                    fmt.Println(v)
+                case nil:
+                    fmt.Println("nothing")
+                }
+            }
+            """
+        )
+        low = out.lower()
+        self.assertIn("look at what kind of thing 'x' is", low)
+        self.assertIn("'v' is a handy name", low)
+        self.assertIn("if it is a piece of text or a whole number", low)
+        self.assertIn("if it is nothing at all", low)
+
+    def test_type_assertion_comma_ok(self):
+        out = go("func main() {\n    v, ok := data.(string)\n}")
+        low = out.lower()
+        self.assertIn("check whether 'data' is really a piece of text", low)
+        self.assertIn("store it in a new value called 'v'", low)
+        self.assertIn("store in 'ok' whether it really was", low)
+        self.assertNotIn("'data.'", low)
+
+    def test_type_assertion_single_value(self):
+        out = go("func main() {\n    t := data.(int)\n}")
+        low = out.lower()
+        self.assertIn("'data' treated as a whole number", low)
+        self.assertIn("stops with an error if it is not", low)
+
+    def test_multiline_pointer_struct_literal(self):
+        out = go(
+            """
+            func main() {
+                u := &User{
+                    Name: "Ada",
+                    Age:  36,
+                }
+            }
+            """
+        )
+        low = out.lower()
+        self.assertIn("create a new 'user' called 'u'", low)
+        self.assertIn("its 'name' is set to \"ada\"", low)
+        self.assertIn("its 'age' is set to 36", low)
+        self.assertNotIn("run this instruction", low)
+
+    def test_defer_with_anonymous_function(self):
+        out = go(
+            """
+            func main() {
+                defer func() {
+                    fmt.Println("cleanup")
+                }()
+            }
+            """
+        )
+        low = out.lower()
+        self.assertIn("just before this set of instructions finishes", low)
+        self.assertIn("do the following", low)
+        self.assertIn('display the message "cleanup"', low)
+        self.assertNotIn("`func()", low)
+
+    def test_return_bare_err(self):
+        out = go(
+            """
+            func run() error {
+                if err != nil {
+                    return err
+                }
+                return nil
+            }
+            """
+        )
+        low = out.lower()
+        self.assertIn("hand the error report back to whoever asked", low)
+        self.assertIn("something went wrong", low)
+
+
+class TestGoRegressions(unittest.TestCase):
+    def test_break_and_continue_avoid_loop_jargon(self):
+        out = go(
+            """
+            package main
+            func main() {
+            \tfor {
+            \t\tif x > 1 {
+            \t\t\tbreak
+            \t\t}
+            \t\tcontinue
+            \t}
+            }
+            """
+        )
+        self.assertIn("Stop repeating right here", out)
+        self.assertIn("start the next round.", out)
+        self.assertNotIn("loop", out.lower())
+
+    def test_errorf_without_placeholders_has_no_bracket_note(self):
+        out = go(
+            """
+            package main
+            import "fmt"
+            func divide(a, b int) (int, error) {
+            \tif b == 0 {
+            \t\treturn 0, fmt.Errorf("cannot divide by zero")
+            \t}
+            \treturn a / b, nil
+            }
+            """
+        )
+        self.assertIn('an error report saying "cannot divide by zero"', out)
+        self.assertNotIn("[bracketed]", out)
+
+    def test_errorf_with_placeholders_keeps_bracket_note(self):
+        out = go(
+            """
+            package main
+            import "fmt"
+            func check(n int) error {
+            \treturn fmt.Errorf("bad value %d", n)
+            }
+            """
+        )
+        self.assertIn("[bracketed]", out)
+
+
 if __name__ == "__main__":
     unittest.main()

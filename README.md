@@ -86,13 +86,16 @@ This is a JavaScript program. In plain English, here is what it does:
 
 | Language   | `--language` name | File extensions      | Example file           |
 | ---------- | ----------------- | -------------------- | ---------------------- |
+| Bash       | `bash`            | `.sh`, `.bash`       | `examples/backup.sh`   |
 | C          | `c`               | `.c`, `.h`           | `examples/bank.c`      |
 | C++        | `cpp`             | `.cpp`, `.cc`, `.hpp`| `examples/shapes.cpp`  |
 | Go         | `go`              | `.go`                | `examples/weather.go`  |
 | Java       | `java`            | `.java`              | `examples/Library.java`|
 | JavaScript | `javascript`      | `.js`, `.mjs`, `.jsx`| `examples/cart.js`     |
+| PHP        | `php`             | `.php`               | `examples/recipes.php` |
 | Python     | `python`          | `.py`                | `examples/inventory.py`|
 | Ruby       | `ruby`            | `.rb`                | `examples/playlist.rb` |
+| Rust       | `rust`            | `.rs`                | `examples/orders.rs`   |
 
 ## How it works
 
@@ -112,4 +115,4 @@ That's it — every module in `code_decoder/languages/` is imported automaticall
 python3 -m unittest discover -q
 ```
 
-144 tests should pass in well under a second.
+398 tests should pass in well under a second.

@@ -156,6 +156,11 @@ def _join_words(items: list[str]) -> str:
     return ", ".join(items[:-1]) + " and " + items[-1]
 
 
+def _a_an(word: str) -> str:
+    """Prefix a noun with 'a' or 'an' as English wants."""
+    return ("an " if word[:1].lower() in "aeiou" else "a ") + word
+
+
 def _plural(name: str) -> str:
     """Naive plural of a class name, for 'a blueprint for making circles'."""
     word = name.strip()
@@ -478,6 +483,21 @@ class CTranslator(Translator):
             head = head[:-1].strip() if head.endswith("{") else head
             return self._header(head, depth)
 
+        # A whole function written on one line: `int square(int n) { … }`.
+        # Without this it would read as an instruction that runs right here.
+        m = re.match(r"^([^{}]+)\{(.*)\}$", _mask(stripped), re.S)
+        if m:
+            head = stripped[: m.end(1)].strip()
+            body = stripped[m.start(2) : m.end(2)].strip()
+            sentence = self._function_header(head, _mask(head), depth)
+            if sentence:
+                tail = " It does the following:"
+                if sentence.endswith(tail):
+                    sentence = sentence[: -len(tail)]
+                if not body:
+                    return f"{sentence} It does nothing."
+                return f"{sentence} All it does: {self._inline_actions(body, depth)}"
+
         return self._statement(stripped, depth)
 
     # ------------------------------------------------------------------
@@ -551,6 +571,11 @@ class CTranslator(Translator):
 
         if re.match(r"^while\s*\(", masked):
             cond = self._inner(head, "(", ")")
+            if cond.strip() in ("1", "true"):
+                return (
+                    "Keep repeating the following forever (a step inside must "
+                    "stop it):"
+                )
             return f"As long as {self._condition(cond)}, keep repeating the following:"
 
         if re.fullmatch(r"do", head):
@@ -703,6 +728,10 @@ class CTranslator(Translator):
                 )
         if len(parts) == 3:
             init, cond, update = parts
+            if not (init or cond or update):
+                return (
+                    "Repeat the following forever (a step inside must stop it):"
+                )
             m_init = re.match(r"^(?:[\w\s]+?\s+)?(\w+)\s*=\s*(.+)$", init)
             if m_init:
                 var, start = m_init.group(1), m_init.group(2).strip()
@@ -740,7 +769,7 @@ class CTranslator(Translator):
             if pieces:
                 text = "; ".join(pieces)
                 return (text[0].upper() + text[1:]) + ":"
-        return f"Repeat the following (the loop is set up as `for ({inner})`):"
+        return f"Repeat the following (the repetition is set up as `for ({inner})`):"
 
     def _comma_actions(self, text: str) -> str:
         """Describe comma-separated mini-statements: `i = 0, j = 10`."""
@@ -768,7 +797,10 @@ class CTranslator(Translator):
         masked = _mask(line)
 
         if line == "break":
-            return "Stop here and leave this loop (or this set of cases) right away."
+            return (
+                "Stop here and leave this repeating block (or this set of "
+                "cases) right away."
+            )
         if line == "continue":
             return "Skip the rest of this round and start the next one."
         if line == "return":
@@ -791,6 +823,17 @@ class CTranslator(Translator):
             return f"If it is {self._value(value)}:"
         if line == "default:":
             return "If none of the cases above matched:"
+
+        # goto and its labels ---------------------------------------------
+        m = re.fullmatch(r"goto\s+(\w+)", line)
+        if m:
+            return f"Jump straight to the spot marked {quote(m.group(1))}."
+        m = re.fullmatch(r"(\w+)\s*:", line)
+        if m and m.group(1) not in _KEYWORDS:
+            return (
+                f"Mark this spot with the name {quote(m.group(1))}, so other "
+                "steps can jump straight here."
+            )
 
         # printing -------------------------------------------------------
         m = re.match(r"^printf\s*\(", masked)
@@ -836,6 +879,34 @@ class CTranslator(Translator):
                     f"{quote(args[0].strip())}."
                 )
 
+        # a one-line enum: enum Color { RED, GREEN = 5, BLUE } ---------------
+        m = re.fullmatch(
+            r"(?:typedef\s+)?enum(?:\s+(\w+))?\s*\{(.*)\}\s*(\w+)?", masked
+        )
+        if m:
+            inner = line[m.start(2):m.end(2)]
+            choices = []
+            for item in _split_top(inner, ","):
+                item = item.strip()
+                if not item:
+                    continue
+                m2 = re.fullmatch(r"(\w+)\s*=\s*(.+)", item)
+                if m2:
+                    choices.append(
+                        f"{quote(m2.group(1))} (standing for "
+                        f"{self._value(m2.group(2))})"
+                    )
+                else:
+                    choices.append(quote(item))
+            name = m.group(1) or m.group(3)
+            called = f" called {quote(name)}" if name else ""
+            if choices:
+                return (
+                    f"Define a fixed set of named choices{called}: "
+                    f"{_join_words(choices)}."
+                )
+            return f"Define a fixed set of named choices{called}."
+
         # function prototype --------------------------------------------------
         proto = self._prototype(line, masked)
         if proto:
@@ -859,6 +930,12 @@ class CTranslator(Translator):
         if m and "==" not in masked:
             target = line[m.start(1):m.end(1)]
             value = line[m.start(3):].strip()
+            if m.group(2) == "+" and value[:1] == '"':
+                # adding text glues it on the end; it is not arithmetic
+                return (
+                    f"Add {self._value(value)} to the end of "
+                    f"{self._target(target)}."
+                )
             verb = {
                 "+": "Increase {t} by {v}.",
                 "-": "Decrease {t} by {v}.",
@@ -900,10 +977,29 @@ class CTranslator(Translator):
             if not rest:
                 return (
                     header.rstrip(":")
-                    + ". (This loop has no separate body — each round only "
-                    "does the counting written in the loop itself.)"
+                    + ". (There are no separate steps to repeat — each round "
+                    "only does the counting written in the `for (...)` part.)"
                 )
             return f"{header} {self._inline_actions(rest, depth)}"
+
+        # a `while (...)` written on one line (body inline, or no body) ------
+        m = re.match(r"^while\s*\(", masked)
+        if m:
+            cond = self._inner(line, "(", ")")
+            close = self._matching_paren(line)
+            rest = line[close + 1:].strip() if close != -1 else ""
+            forever = cond.strip() in ("1", "true")
+            if rest:
+                head = (
+                    "Keep repeating this forever (a step inside must stop it)"
+                    if forever
+                    else f"As long as {self._condition(cond)}, keep repeating this"
+                )
+                return f"{head}: {self._inline_actions(rest, depth)}"
+            return (
+                f"Wait here, doing nothing over and over, as long as "
+                f"{self._condition(cond)}."
+            )
 
         # single-line if (with or without braces), possibly with an else ----
         m = re.match(r"^if\s*\(", masked)
@@ -945,6 +1041,56 @@ class CTranslator(Translator):
             return (
                 f"Use the {quote(m.group(2))} ability of the bundle that "
                 f"{quote(m.group(1))} points to{self._giving(args)}."
+            )
+
+        # a value of a named (capitalized) kind: `Point p;`, `Node *n = ...` --
+        member = (self._structs and depth == self._structs[-1] + 1) or (
+            self._classes and depth == self._classes[-1][0] + 1
+        )
+        m = re.fullmatch(r"([A-Z]\w*)\s+(\w+)\s*=\s*\{(.*)\}", masked)
+        if m and m.group(1) not in _KEYWORDS:
+            inner = line[m.start(3):m.end(3)]
+            items = _join_words(
+                [self._value(i.strip()) for i in _split_top(inner, ",") if i.strip()]
+            )
+            filled = f", filled in with {items}" if items else ""
+            return (
+                f"Create a value called {quote(m.group(2))} of the "
+                f"{quote(m.group(1))} kind{filled}."
+            )
+        m = re.fullmatch(r"([A-Z]\w*)\s+(\w+)", line)
+        if m and m.group(1) not in _KEYWORDS:
+            if member:
+                return (
+                    f"One piece: a value called {quote(m.group(2))} of the "
+                    f"{quote(m.group(1))} kind."
+                )
+            return (
+                f"Create a value called {quote(m.group(2))} of the "
+                f"{quote(m.group(1))} kind (it will be filled in later)."
+            )
+        m = re.fullmatch(r"([A-Z]\w*)\s*\*+\s*(\w+)(?:\s*=\s*(.+))?", masked)
+        if m and m.group(1) not in _KEYWORDS:
+            name = m.group(2)
+            init = line[m.start(3):].strip() if m.group(3) else ""
+            if member or not init:
+                lead = "One piece:" if member else "Create"
+                return (
+                    f"{lead} a value called {quote(name)} that will hold the "
+                    f"location of a {quote(m.group(1))} value in memory."
+                )
+            if init in ("NULL", "nullptr", "0"):
+                return (
+                    f"Create a value called {quote(name)} that will hold a "
+                    "location in memory — for now it points at nothing."
+                )
+            malloc = self._malloc_sentence(init, name)
+            if malloc:
+                return malloc
+            return (
+                f"Create a value called {quote(name)}, set to "
+                f"{self._value(init)} (it holds a location in the computer's "
+                "memory)."
             )
 
         return f"Run this instruction: `{line}`."
@@ -1055,6 +1201,8 @@ class CTranslator(Translator):
         type_str, rest = m.group(1), m.group(2)
         if re.match(r"^\**\s*\w+\s*\(", _mask(rest)):
             return None  # function definition/prototype, not a variable
+        if re.search(r"\boperator\b", _mask(line)):
+            return None  # C++ operator overload, not a variable
         member = (self._structs and depth == self._structs[-1] + 1) or (
             self._classes and depth == self._classes[-1][0] + 1
         )
@@ -1062,6 +1210,28 @@ class CTranslator(Translator):
         for part in _split_top(rest, ","):
             part = part.strip()
             if not part:
+                continue
+            # a C++ reference: `int &r = x` — another name for something
+            mref = re.match(r"^&\s*(\w+)\s*=\s*(.+)$", part)
+            if mref:
+                sentences.append(
+                    f"From now on, {quote(mref.group(1))} is another name for "
+                    f"{self._target(mref.group(2).strip())} — changing one "
+                    "changes the other."
+                )
+                continue
+            # a 2-D array: `int grid[3][4]` — a grid of rows and columns
+            m2d = re.match(r"^(\w+)\s*\[([^\]]+)\]\s*\[([^\]]+)\]\s*$", part)
+            if m2d:
+                what = (
+                    f"a grid called {quote(m2d.group(1))} with "
+                    f"{self._operand(m2d.group(2).strip())} rows and "
+                    f"{self._operand(m2d.group(3).strip())} columns of "
+                    f"{_type_plural(type_str)}"
+                )
+                sentences.append(
+                    f"One piece: {what}." if member else f"Set aside {what}."
+                )
                 continue
             d = _DECLARATOR_RE.match(part)
             if not d:
@@ -1165,10 +1335,28 @@ class CTranslator(Translator):
 
     def _malloc_sentence(self, init: str, name: str):
         init = re.sub(r"^\(\s*[\w\s*]+\s*\)\s*", "", init.strip())  # drop a cast
-        m = re.match(r"^(?:malloc|calloc)\s*\(", _mask(init))
+        m = re.match(r"^(malloc|calloc)\s*\(", _mask(init))
         if not m:
             return None
         inner = self._inner(init, "(", ")")
+        if m.group(1) == "calloc":
+            # calloc(count, size) takes two arguments, not one byte count.
+            args = _split_top(inner, ",")
+            if len(args) == 2:
+                count = args[0].strip()
+                m2 = re.fullmatch(r"sizeof\s*\(([\w\s]+)\)", args[1].strip())
+                if m2:
+                    return (
+                        f"Ask the computer to set aside fresh memory, all cleared "
+                        f"to zero, with room for {self._operand(count)} "
+                        f"{_type_plural(m2.group(1).strip())}, and remember where "
+                        f"it is in {quote(name)}."
+                    )
+            return (
+                f"Ask the computer to set aside a fresh block of memory, all "
+                f"cleared to zero (`calloc({inner})`), and remember where it is "
+                f"in {quote(name)}."
+            )
         m2 = re.fullmatch(
             r"(.+?)\s*\*\s*sizeof\s*\(([\w\s]+)\)|sizeof\s*\(([\w\s]+)\)\s*\*\s*(.+?)",
             _mask(inner),
@@ -1227,9 +1415,17 @@ class CTranslator(Translator):
         m = re.fullmatch(r"(\w+)\s*\[(.+)\]", _mask(target))
         if m and "][" not in _mask(target):
             pos = target[m.start(2):m.end(2)]
+            if pos.strip()[:1] in "\"'":
+                # a look-up table keyed by text, not a numbered position
+                return (
+                    f"Change the entry for {self._value(pos.strip())} in "
+                    f"{quote(m.group(1))} to {self._value(value)}."
+                )
+            value_desc = self._value(value)
+            note = "" if "(positions start at 0)" in value_desc else " (positions start at 0)"
             return (
                 f"Change the item at position {self._operand(pos)} in "
-                f"{quote(m.group(1))} to {self._value(value)} (positions start at 0)."
+                f"{quote(m.group(1))} to {value_desc}{note}."
             )
         if _IDENT_RE.fullmatch(target):
             return f"Change {quote(target)} to {self._value(value)}."
@@ -1463,6 +1659,8 @@ class CTranslator(Translator):
         m = re.fullmatch(r"(\w+)\[(.+)\]", masked)
         if m and "][" not in masked:
             pos = expr[m.start(2):m.end(2)]
+            if pos.strip()[:1] in "\"'":
+                return f"the entry for {self._value(pos.strip())} in {quote(m.group(1))}"
             return (
                 f"the item at position {self._operand(pos)} in {quote(m.group(1))} "
                 "(positions start at 0)"
@@ -1589,7 +1787,7 @@ class CTranslator(Translator):
                 return f"{self._operand(left)} {phrase} {r_desc}"
 
         if _IDENT_RE.fullmatch(cond):
-            return f"{quote(cond)} is true"
+            return f"{quote(cond)} is not 0"
         return f"`{cond}` is true"
 
     # ------------------------------------------------------------------
@@ -1616,6 +1814,8 @@ class CTranslator(Translator):
         m = re.fullmatch(r"(\w+)\s*\[(.+)\]", _mask(target))
         if m and "][" not in _mask(target):
             pos = target[m.start(2):m.end(2)]
+            if pos.strip()[:1] in "\"'":
+                return f"the entry for {self._value(pos.strip())} in {quote(m.group(1))}"
             return f"the item at position {self._operand(pos)} in {quote(m.group(1))}"
         if _IDENT_RE.fullmatch(target):
             return quote(target)
@@ -1779,7 +1979,10 @@ class CTranslator(Translator):
                 if j >= len(masked):
                     return None
                 idx = expr[i + 1:j]
-                desc = f"the item at position {self._operand(idx)} in {desc}"
+                if idx.strip()[:1] in "\"'":
+                    desc = f"the entry for {self._value(idx.strip())} in {desc}"
+                else:
+                    desc = f"the item at position {self._operand(idx)} in {desc}"
                 i = j + 1
                 hops += 1
                 continue
@@ -1914,11 +2117,22 @@ class CppTranslator(CTranslator):
                     inits = self._member_inits(tail)
                     if inits:
                         sentence += f"; it {_join_words(inits)}"
+                    if not described and not inits:
+                        return sentence + ", it does the following:"
                     return sentence + ". Then it does the following:"
-                if before == "~" + cls_name:
+                if before in ("~" + cls_name, "virtual ~" + cls_name):
                     return (
-                        f"When a {one} is thrown away, do the following first:"
+                        f"When {_a_an(one)} is thrown away, do the following first:"
                     )
+
+        # operator overloading: teach objects what a sign like + means -------
+        m = re.search(r"\boperator\s*([^\s(]+)\s*\(", masked)
+        if m:
+            op = head[m.start(1):m.end(1)]
+            return (
+                f"Teach these objects what the {quote(op)} sign means when it "
+                "is used with them. It works like this:"
+            )
 
         m = re.match(r"^namespace(?:\s+(\w+))?$", head)
         if m:
@@ -1977,6 +2191,34 @@ class CppTranslator(CTranslator):
             return (
                 f"Use the tools from the {quote(m.group(1))} family by their "
                 "short names."
+            )
+        m = re.fullmatch(r"using\s+std::(\w+)", line)
+        if m:
+            return (
+                f"Allow the tool {quote(m.group(1))} from the standard toolbox "
+                "to be used by its short name."
+            )
+        m = re.fullmatch(r"using\s+(\w+)\s*=\s*(.+)", line)
+        if m:
+            return (
+                f"From now on, {quote(m.group(1))} is a short name for "
+                f"`{m.group(2).strip()}`."
+            )
+
+        # a template line: the next definition works for any kind of value ---
+        m = re.fullmatch(r"template\s*<(.*)>", line)
+        if m:
+            names = re.findall(r"\b(?:typename|class)\s+(\w+)", m.group(1))
+            if names:
+                stand = _join_words([quote(n) for n in names])
+                verb = "stand" if len(names) > 1 else "stands"
+                return (
+                    f"The next definition is a general recipe: it works for any "
+                    f"kind of value, and {stand} {verb} for whichever kind is used."
+                )
+            return (
+                "The next definition is a general recipe that works for any "
+                "kind of value."
             )
 
         # visibility labels inside a class ---------------------------------
@@ -2081,6 +2323,22 @@ class CppTranslator(CTranslator):
                 f"up as `{init}`."
             )
 
+        # std::map declarations: a look-up table ------------------------------
+        m = re.match(
+            r"^(?:std::)?(?:unordered_)?map\s*<(.+)>\s+(\w+)\s*$", masked
+        )
+        if m:
+            name = m.group(2)
+            kv = _split_top(m.group(1), ",")
+            detail = ""
+            if len(kv) == 2:
+                kw = _type_word(kv[0].strip()) or f"a {quote(kv[0].strip())} value"
+                vw = _type_word(kv[1].strip()) or f"a {quote(kv[1].strip())} value"
+                detail = f", where {kw} leads to {vw}"
+            if member:
+                return f"One piece: a look-up table called {quote(name)}{detail}."
+            return f"Create an empty look-up table called {quote(name)}{detail}."
+
         # a blueprint object set up with braces: Point p = {10, 20};
         m = re.fullmatch(r"([A-Z]\w*)\s+(\w+)\s*=\s*\{(.*)\}", masked)
         if m and m.group(1) not in _KEYWORDS:
@@ -2101,6 +2359,21 @@ class CppTranslator(CTranslator):
             return (
                 f"Add {self._value(arg)} to the end of the list {quote(m.group(1))}."
             )
+        m = re.fullmatch(r"([\w.]+)\.pop_back\s*\(\s*\)", masked)
+        if m:
+            return f"Remove the last item from the list {quote(m.group(1))}."
+        m = re.fullmatch(r"([\w.]+)\.clear\s*\(\s*\)", masked)
+        if m:
+            return f"Empty out {quote(m.group(1))}, removing everything in it."
+
+        # sort a whole list ----------------------------------------------------
+        m = re.fullmatch(
+            r"(?:std::)?sort\s*\(\s*(\w+)\.begin\s*\(\s*\)\s*,\s*"
+            r"(\w+)\.end\s*\(\s*\)\s*\)",
+            masked,
+        )
+        if m and m.group(1) == m.group(2):
+            return f"Sort the list {quote(m.group(1))} from smallest to largest."
 
         # new / delete ----------------------------------------------------------
         m = re.match(r"^delete\s*\[\]\s*(\w+)$", line)
@@ -2124,19 +2397,64 @@ class CppTranslator(CTranslator):
                 f"in {quote(m.group(2))}."
             )
 
+        # empty constructor/destructor bodies written inline -------------------
+        if member:
+            cls_name = self._classes[-1][1]
+            one = _plural(cls_name)[:-1] if _plural(cls_name).endswith("s") else "one"
+            m = re.fullmatch(r"(?:virtual\s+)?~(\w+)\s*\(\s*\)\s*\{\s*\}", line)
+            if m:
+                return (
+                    f"When {_a_an(one)} is thrown away, nothing special needs "
+                    "to happen."
+                )
+            m = re.fullmatch(r"(\w+)\s*\(\s*\)\s*\{\s*\}", line)
+            if m and m.group(1) == cls_name:
+                return f"Creating a new {one} needs no special set-up steps."
+
+        # a pure virtual method: every child blueprint must provide it ---------
+        m = re.fullmatch(
+            r"virtual\s+[\w:<>&*\s]+?(\w+)\s*\(([^()]*)\)\s*(?:const\s*)?=\s*0",
+            masked,
+        )
+        if m:
+            return (
+                f"Promise an ability called {quote(m.group(1))} — every "
+                "blueprint built on this one must spell out its own steps for it."
+            )
+
         # Object made from a blueprint: `Circle c(5.0);` or `Circle c;` ---------
         m = re.fullmatch(r"([A-Z]\w*)\s+(\w+)\s*\((.*)\)", masked)
         if m:
             args = self._inner(line, "(", ")")
+            if member:
+                # inside a class body this is a method announcement
+                return (
+                    f"Give each one an ability called {quote(m.group(2))} — "
+                    "its full steps are written elsewhere."
+                )
             return (
                 f"Create a new object called {quote(m.group(2))} from the "
                 f"{quote(m.group(1))} blueprint{self._giving(args)}."
             )
         m = re.fullmatch(r"([A-Z]\w*)\s+(\w+)", line)
         if m and m.group(1) not in _KEYWORDS:
+            if member:
+                return (
+                    f"One piece: an object called {quote(m.group(2))} made from "
+                    f"the {quote(m.group(1))} blueprint."
+                )
             return (
                 f"Create a new object called {quote(m.group(2))} from the "
                 f"{quote(m.group(1))} blueprint."
+            )
+
+        # a call to a tool from the standard toolbox: std::something(...) -----
+        m = re.fullmatch(r"std::(\w+)\s*\((.*)\)", masked)
+        if m:
+            args = self._inner(line, "(", ")")
+            return (
+                f"Run the standard tool called {quote(m.group(1))}"
+                f"{self._giving(args)}."
             )
 
         return super()._statement(line, depth)
@@ -2187,16 +2505,28 @@ class CppTranslator(CTranslator):
         m = re.match(r"^new\s+(\w+)\s*\((.*)\)$", masked)
         if m:
             args = self._inner(expr, "(", ")")
+            word = _type_word(m.group(1))
+            if word:
+                started = f", started at {self._value(args.strip())}" if args.strip() else ""
+                return f"a fresh spot in memory holding {word}{started}"
             return (
                 f"a brand-new object made from the {quote(m.group(1))} "
                 f"blueprint{self._giving(args)}"
+            )
+        m = re.fullmatch(r"new\s+((?:std::)?\w+(?:\s+\w+)*)", masked)
+        if m:
+            word = _type_word(m.group(1))
+            if word:
+                return f"a fresh spot in memory holding {word}"
+            return (
+                f"a brand-new object made from the {quote(m.group(1))} blueprint"
             )
         m = re.match(r"^new\s+(\w+)\s*\[(.+)\]$", masked)
         if m:
             count = expr[m.start(2):m.end(2)]
             return (
                 f"a fresh batch of memory with room for {self._operand(count)} "
-                f"{quote(m.group(1))} values"
+                f"{_type_plural(m.group(1))}"
             )
         m = re.fullmatch(r"([\w.]+)\.size\(\)", expr)
         if m:

@@ -1,6 +1,7 @@
 """Tests for the Java plain-English translator (stdlib unittest only)."""
 
 import textwrap
+import time
 import unittest
 
 import code_decoder  # noqa: F401  (importing registers all languages)
@@ -276,6 +277,209 @@ class TestJavaTranslator(unittest.TestCase):
         self.assertLess(indent(ability), indent(cond))
         self.assertLess(indent(cond), indent(display))
 
+    def test_record_declaration(self):
+        out = decode("public record Point(int x, int y) {}\n")
+        low = out.lower()
+        self.assertIn("simple blueprint called 'point'", low)
+        self.assertIn("bundles together 'x' (a whole number)", low)
+        self.assertIn("'y' (a whole number)", low)
+        self.assertNotIn("set of instructions called 'point'", low)
+
+    def test_switch_arrow_cases(self):
+        out = decode(
+            """
+            switch (day) {
+                case MONDAY -> System.out.println("Start");
+                case SATURDAY, SUNDAY -> System.out.println("Weekend");
+                default -> System.out.println("Midweek");
+            }
+            """
+        )
+        low = out.lower()
+        self.assertIn("if it is 'monday': display", low)
+        self.assertIn("'saturday' or 'sunday'", low)
+        self.assertIn("if none of the cases above matched: display", low)
+        # Must not be misread as a lambda.
+        self.assertNotIn("kept for later", low)
+
+    def test_switch_expression_assignment_and_yield(self):
+        out = decode(
+            """
+            String label = switch (day) {
+                case 1 -> "Mon";
+                case 2 -> {
+                    yield "Tue";
+                }
+                default -> "Other";
+            };
+            """
+        )
+        low = out.lower()
+        self.assertIn("store its answer in 'label'", low)
+        self.assertIn('the answer is the text "mon"', low)
+        self.assertIn('the answer for this case is the text "tue"', low)
+
+    def test_classic_switch_indents_case_bodies(self):
+        out = decode(
+            """
+            switch (n) {
+                case 1:
+                    System.out.println("one");
+                    break;
+                default:
+                    System.out.println("other");
+            }
+            """
+        )
+        lines = out.splitlines()
+        label = next(l for l in lines if "If it is 1" in l)
+        body = next(l for l in lines if "one" in l and "screen" in l)
+
+        def indent(s):
+            return len(s) - len(s.lstrip())
+
+        self.assertLess(indent(label), indent(body))
+
+    def test_stacked_case_labels_on_one_line(self):
+        out = decode(
+            'switch (n) {\n'
+            '    case 2: case 3:\n'
+            '        System.out.println("mid");\n'
+            '        break;\n'
+            '}\n'
+        )
+        self.assertIn("If it is 2 or 3:", out)
+
+    def test_try_with_resources(self):
+        out = decode(
+            """
+            try (Scanner sc = new Scanner(System.in)) {
+                sc.nextLine();
+            }
+            """
+        )
+        low = out.lower()
+        self.assertIn("keyboard", low)
+        self.assertIn("'sc'", out)
+        self.assertIn("closed automatically", low)
+        self.assertIn("in case something goes wrong", low)
+
+    def test_chained_calls_keep_every_step(self):
+        out = decode('sb.append("a").append("b");\n')
+        low = out.lower()
+        self.assertIn('the text "a"', low)
+        self.assertIn('the text "b"', low)
+        self.assertIn("end of the text being built in 'sb'", low)
+
+        out2 = decode(
+            "List<String> caps = names.stream()"
+            ".map(n -> n.toUpperCase()).collect(Collectors.toList());\n"
+        )
+        self.assertIn("one after another", out2.lower())
+        self.assertIn("map(", out2)
+        self.assertIn("collect(", out2)
+
+    def test_string_format(self):
+        out = decode('String msg = String.format("Hi %s", name);\n')
+        low = out.lower()
+        self.assertIn('the text "hi %s"', low)
+        self.assertIn("% slots filled in with the value of 'name'", low)
+
+    def test_stringbuilder(self):
+        out = decode(
+            "StringBuilder sb = new StringBuilder();\n"
+            "String out = sb.toString();\n"
+        )
+        low = out.lower()
+        self.assertIn("build up a piece of text bit by bit", low)
+        self.assertIn("the value of 'sb', turned into text", low)
+
+    def test_generic_method_and_throws(self):
+        out = decode(
+            """
+            public class Util {
+                public <T> T first(List<T> items) throws BadListException {
+                    return items.get(0);
+                }
+            }
+            """
+        )
+        low = out.lower()
+        self.assertIn("ability called 'first'", low)
+        self.assertIn("reports the problem instead of finishing", low)
+
+    def test_one_line_method_body(self):
+        out = decode(
+            """
+            public class Box {
+                public int getSize() { return size; }
+            }
+            """
+        )
+        low = out.lower()
+        self.assertIn("ability called 'getsize'", low)
+        self.assertIn("hand back the value of 'size' as the answer", low)
+
+    def test_enum_constants_with_values(self):
+        out = decode(
+            """
+            public enum Planet {
+                MERCURY(3.3), VENUS(4.8);
+                private final double mass;
+                Planet(double mass) { this.mass = mass; }
+            }
+            """
+        )
+        low = out.lower()
+        self.assertIn("'mercury' (set up with 3.3)", low)
+        self.assertIn("'venus' (set up with 4.8)", low)
+        self.assertIn("whenever a new planet is created", low)
+        # The field belongs to each choice, not "nothing in it yet" locals.
+        self.assertIn("keeps a number with decimals called 'mass'", low)
+
+    def test_instanceof(self):
+        out = decode(
+            'if (o instanceof Dog d) {\n'
+            '    d.bark();\n'
+            '}\n'
+        )
+        low = out.lower()
+        self.assertIn("'o' was made from the 'dog' blueprint", low)
+        self.assertIn("calling it 'd' from here on", low)
+
+    def test_boolean_expression_return_and_value(self):
+        out = decode("return count > 0 && name != null;\n")
+        low = out.lower()
+        self.assertIn("hand back true if 'count' is more than 0", low)
+        self.assertIn("'name' is not nothing, and false otherwise", low)
+        out2 = decode("boolean ok = a >= b;\n")
+        self.assertIn("true if 'a' is at least 'b', otherwise false", out2.lower())
+
+    def test_super_call(self):
+        out = decode(
+            """
+            public class Dog extends Animal {
+                public Dog(String name) {
+                    super(name);
+                }
+            }
+            """
+        )
+        low = out.lower()
+        self.assertIn("setup steps of the blueprint this one builds on", low)
+        self.assertNotIn("own setup steps", low)
+
+    def test_array_initializer(self):
+        out = decode("int[] nums = {1, 2, 3};\n")
+        self.assertIn("a list holding 1, 2 and 3", out.lower())
+
+    def test_foreach_with_lambda(self):
+        out = decode("names.forEach(n -> System.out.println(n));\n")
+        low = out.lower()
+        self.assertIn("go through 'names' one item at a time", low)
+        self.assertIn("calling each one 'n'", low)
+        self.assertIn("display the value of 'n' on the screen", low)
+
     def test_autodetection_picks_java(self):
         snippet = textwrap.dedent(
             """
@@ -294,6 +498,40 @@ class TestJavaTranslator(unittest.TestCase):
         self.assertEqual(detect_language(snippet), "java")
         # And the filename extension alone should also settle it.
         self.assertEqual(detect_language("", filename="Greeter.java"), "java")
+
+
+class TestJavaRegressions(unittest.TestCase):
+    def test_class_name_plurals_are_real_words(self):
+        self.assertIn("for making grades.", decode("public class Grades {\n}"))
+        self.assertNotIn("gradeses", decode("public class Grades {\n}"))
+        self.assertIn("for making ages.", decode("public class Ages {\n}"))
+        self.assertIn("for making 'Sw's.", decode("public class Sw {\n}"))
+        self.assertIn("for making libraries.", decode("public class Library {\n}"))
+        self.assertIn("for making buses.", decode("public class Bus {\n}"))
+
+    def test_break_and_while_true_avoid_loop_jargon(self):
+        out = decode(
+            """
+            public class Waiter {
+                public static void main(String[] args) {
+                    while (true) {
+                        break;
+                    }
+                }
+            }
+            """
+        )
+        self.assertIn("Keep repeating the following forever", out)
+        self.assertIn("leave this repeating block", out)
+        self.assertNotIn("this loop", out)
+        self.assertNotIn("'true' is true", out)
+
+    def test_deeply_nested_calls_finish_fast(self):
+        code = "f(" * 8000 + "1" + ")" * 8000
+        start = time.perf_counter()
+        out = translate(code, language="java")
+        self.assertLess(time.perf_counter() - start, 4.0)
+        self.assertTrue(out.strip())
 
 
 if __name__ == "__main__":

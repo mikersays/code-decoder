@@ -142,8 +142,13 @@ def _plural(name: str) -> str:
     """Naive plural of a class name, for 'a blueprint for making dogs'."""
     word = name.strip()
     lowered = word[0].lower() + word[1:] if word else word
+    if word and not re.search(r"[aeiouyAEIOUY]", word):
+        # no vowel to build a real word from ('Sw') — pluralize the name itself
+        return quote(word) + "s"
     if re.search(r"[^aeiou]y$", lowered):
         return lowered[:-1] + "ies"
+    if lowered.endswith("es"):
+        return lowered  # already reads as a plural: Grades, Ages
     if lowered.endswith(("s", "x", "z", "ch", "sh")):
         return lowered + "es"
     return lowered + "s"
@@ -228,7 +233,7 @@ def _type_singular(t: str) -> str:
                 f"{_type_plural(args[1])}"
             )
         return "a lookup table"
-    if base in ("Object", "var"):
+    if base in ("Object", "var") or (len(base) == 1 and base.isupper()):
         return "a value (of any kind)"
     if base and base[0].isupper():
         return f"a {quote(base)} object"
@@ -254,7 +259,7 @@ _METHOD_RE = re.compile(
     r"^(?P<mods>(?:(?:public|private|protected|static|final|abstract|"
     r"synchronized|native|default|strictfp)\s+)*)"
     r"(?P<ret>[\w$.]+(?:\s*<[^{}()]*>)?(?:\s*\[\s*\])*)\s+"
-    r"(?P<name>[\w$]+)\s*\((?P<params>.*)\)\s*(?:throws\s+[\w$.,\s]+)?$"
+    r"(?P<name>[\w$]+)\s*\((?P<params>.*)\)\s*(?:throws\s+(?P<throws>[\w$.,\s]+))?$"
 )
 _CTOR_RE = re.compile(
     r"^(?P<mods>(?:(?:public|private|protected)\s+)*)"
@@ -264,6 +269,11 @@ _DECL_RE = re.compile(
     r"^(?P<mods>(?:(?:public|private|protected|static|final|transient|volatile)\s+)*)"
     r"(?P<type>[A-Za-z_$][\w$]*(?:\s*<[^<>=;]*(?:<[^<>]*>[^<>=;]*)*>)?(?:\s*\[\s*\])*)"
     r"\s+(?P<name>[A-Za-z_$][\w$]*)\s*(?:=\s*(?P<value>.+))?$"
+)
+_RECORD_RE = re.compile(
+    r"^(?:(?:public|private|protected|final|static)\s+)*record\s+"
+    r"([A-Za-z_$][\w$]*)(?:\s*<[^{}]*>)?\s*\((?P<params>.*)\)"
+    r"(?:\s+implements\s+[\w$.,\s<>]+)?$"
 )
 
 
@@ -302,10 +312,12 @@ class JavaTranslator(Translator):
             source = str(code)
         contexts: list[tuple[str, str, int]] = []  # (kind, name, depth)
         braceless_at: int | None = None  # depth of a brace-less loop header
+        label_depths: set[int] = set()  # depths of classic `case X:` labels
         for depth, line in iter_code_lines(source):
             try:
                 while contexts and depth <= contexts[-1][2]:
                     contexts.pop()
+                label_depths = {ld for ld in label_depths if depth >= ld}
 
                 masked = _mask(line)
 
@@ -324,17 +336,30 @@ class JavaTranslator(Translator):
                         exp.add(depth, self._note(note))
                     continue
 
+                # Classic `case X:` labels do not open a brace, so bump the
+                # display depth of everything under them by hand.
+                is_label = bool(
+                    re.match(r"^\s*(?:case\b[^:]*|default\s*):", masked)
+                )
+                bump = sum(
+                    1
+                    for ld in label_depths
+                    if depth > ld or (depth == ld and not is_label)
+                )
+
                 # The one statement after a brace-less `for (...)` header is
                 # its body: show it indented under the loop sentence.
-                disp = depth
+                disp = depth + bump
                 if braceless_at is not None:
                     if depth == braceless_at:
-                        disp = depth + 1
+                        disp += 1
                     braceless_at = None
 
                 sentence, ctx = self._line_sentence(line, masked, depth, contexts)
                 if ctx:
                     contexts.append(ctx)
+                if is_label:
+                    label_depths.add(depth)
                 stripped_line = line.strip().rstrip(";").strip()
                 if re.match(r"^for\s*\(", _mask(stripped_line)) and _mask(
                     stripped_line
@@ -404,6 +429,37 @@ class JavaTranslator(Translator):
                 )
             return (f"Mark the next item with the special label `{stripped}`.", None)
 
+        # One-line definitions with an inline body, like
+        # `public int getX() { return x; }` or `record Point(int x, int y) {}`.
+        bi = smasked.find("{")
+        if bi > 0 and self._matching_brace(stripped) == len(stripped) - 1:
+            head = stripped[:bi].strip()
+            body = stripped[bi + 1:-1].strip()
+            hm = _mask(head)
+            mm = _METHOD_RE.match(hm)
+            is_method = bool(
+                mm
+                and mm.group("name") not in _KEYWORDS
+                and mm.group("ret") not in ("new", "return", "record")
+                and not re.match(r"^(?:if|for|while|switch|catch|do|else|try)\b", hm)
+            )
+            cm = _CTOR_RE.match(hm)
+            is_ctor = bool(
+                cm
+                and contexts
+                and contexts[-1][0] in ("class", "enum")
+                and cm.group("name") == contexts[-1][1]
+            )
+            if is_method or is_ctor or _RECORD_RE.match(hm):
+                head_sentence, _ctx = self._header(head, depth, contexts)
+                if body:
+                    return (
+                        f"{head_sentence} "
+                        f"{self._inline_actions(body, depth, contexts)}",
+                        None,
+                    )
+                return (head_sentence, None)
+
         # Header lines (end with an opening brace).
         if masked.rstrip().rstrip(";").endswith("{"):
             head = line.strip().rstrip(";").strip()
@@ -432,6 +488,12 @@ class JavaTranslator(Translator):
         m = re.match(r"^while\s*\(", masked)
         if m:
             cond = self._inner(head, "(", ")")
+            if cond.strip() == "true":
+                return (
+                    "Keep repeating the following forever (a step inside "
+                    "must stop it):",
+                    None,
+                )
             return (
                 f"As long as {self._condition(cond)}, keep repeating the following:",
                 None,
@@ -444,6 +506,15 @@ class JavaTranslator(Translator):
                 None,
             )
 
+        # `case A, B -> {` and `default -> {` inside a switch.
+        if re.match(r"^(?:case\b|default\b)", masked) and masked.rstrip().endswith("->"):
+            left = head[: head.rfind("->")].strip()
+            if left == "default":
+                return ("If none of the cases above matched, do the following:", None)
+            labels = _split_args(left[4:].strip())
+            listed = " or ".join(self._operand(l) for l in labels)
+            return (f"If it is {listed}, do the following:", None)
+
         m = re.match(r"^switch\s*\(", masked)
         if m:
             subject = self._inner(head, "(", ")")
@@ -453,11 +524,49 @@ class JavaTranslator(Translator):
                 None,
             )
 
-        if re.fullmatch(r"try(\s*\([^)]*\))?", masked):
+        # `return switch (x) {` and `label = switch (x) {`: the cases below
+        # each produce an answer.
+        m = re.match(r"^return\s+switch\s*\(", masked)
+        if m:
+            subject = self._inner(head, "(", ")")
+            return (
+                f"Look at {self._operand(subject)}, find the matching case "
+                "below, and hand back its answer:",
+                None,
+            )
+        eq = self._find_assignment(masked)
+        if eq != -1 and re.match(r"^switch\s*\(", masked[eq + 1:].lstrip()):
+            lhs = head[:eq].strip()
+            m2 = re.match(r"^(?:.*[\s.])?([A-Za-z_$][\w$]*)$", lhs)
+            target = quote(m2.group(1)) if m2 else f"`{lhs}`"
+            subject = self._inner(head[eq:], "(", ")")
+            return (
+                f"Look at {self._operand(subject)}, find the matching case "
+                f"below, and store its answer in {target}:",
+                None,
+            )
+
+        if re.fullmatch(r"try", masked):
             return (
                 "Try the following steps, keeping watch in case something goes wrong:",
                 None,
             )
+        m = re.match(r"^try\s*\(", masked)
+        if m:
+            setups = []
+            for res in _split_top(self._inner(head, "(", ")"), ";"):
+                res = res.strip()
+                if not res:
+                    continue
+                s = self._statement(res, depth, contexts)
+                setups.append(s if s.endswith(".") else s + ".")
+            opening = " ".join(setups)
+            tail = (
+                "Then try the following steps, keeping watch in case "
+                "something goes wrong (what was opened here is closed "
+                "automatically at the end):"
+            )
+            return ((opening + " " + tail).strip(), None)
 
         m = _CLASS_RE.match(head)
         if m:
@@ -497,6 +606,21 @@ class JavaTranslator(Translator):
                 ("enum", name, depth),
             )
 
+        m = _RECORD_RE.match(masked)
+        if m:
+            name = m.group(1)
+            plist = self._param_list(self._inner(head, "(", ")"))
+            sentence = (
+                f"Define a simple blueprint called {quote(name)} for making "
+                f"{_plural(name)}"
+            )
+            if plist:
+                described = _join_words([f"{quote(n)} ({t})" for n, t in plist])
+                sentence += (
+                    f": each {_noun(name)} just bundles together {described}"
+                )
+            return (sentence + ".", ("class", name, depth))
+
         # The main method: where the program starts.
         if re.search(r"\bvoid\s+main\s*\(", masked) and "static" in masked:
             return (
@@ -505,12 +629,39 @@ class JavaTranslator(Translator):
                 None,
             )
 
-        inside_class = bool(contexts) and contexts[-1][0] == "class"
-        class_name = contexts[-1][1] if contexts else ""
+        # Generic helpers like `public <T> T max(List<T> items)`: drop the
+        # leading <...> so the ordinary method matching can see the rest.
+        gm = re.match(
+            r"^(?:(?:public|private|protected|static|final|abstract|"
+            r"synchronized|native|default|strictfp)\s+)*<",
+            masked,
+        )
+        if gm:
+            lt = gm.end() - 1
+            d = 0
+            for i in range(lt, len(masked)):
+                if masked[i] == "<":
+                    d += 1
+                elif masked[i] == ">":
+                    d -= 1
+                    if d == 0:
+                        head = (head[:lt] + head[i + 1:]).strip()
+                        masked = _mask(head)
+                        break
+
+        inside_type = bool(contexts) and contexts[-1][0] in (
+            "class", "interface", "enum",
+        )
+        type_name = contexts[-1][1] if contexts else ""
 
         # Constructor: same name as the class, no return type.
         m = _CTOR_RE.match(masked)
-        if m and inside_class and m.group("name") == class_name:
+        if (
+            m
+            and bool(contexts)
+            and contexts[-1][0] in ("class", "enum")
+            and m.group("name") == type_name
+        ):
             params = self._param_list(self._inner(head, "(", ")"))
             given = (
                 f"it is given {_join_words([f'{quote(n)} ({t})' for n, t in params])}, and "
@@ -518,21 +669,24 @@ class JavaTranslator(Translator):
                 else ""
             )
             return (
-                f"Whenever a new {_noun(class_name)} is created, {given}"
+                f"Whenever a new {_noun(type_name)} is created, {given}"
                 "it does the following to set itself up:",
                 None,
             )
 
         # Ordinary method definitions.
         m = _METHOD_RE.match(masked)
-        if m and m.group("name") not in _KEYWORDS and m.group("ret") not in ("new", "return"):
+        if m and m.group("name") not in _KEYWORDS and m.group("ret") not in (
+            "new", "return", "record",
+        ):
             return (
                 self._method_sentence(
                     m.group("mods"),
                     m.group("ret").strip(),
                     m.group("name"),
                     self._inner(head, "(", ")"),
-                    inside_class,
+                    inside_type,
+                    bool(m.group("throws")),
                 ),
                 None,
             )
@@ -550,7 +704,7 @@ class JavaTranslator(Translator):
             return (f"Under the instruction `{head}`, do the following:", None)
         return (sentence + " In detail:", None)
 
-    def _method_sentence(self, mods, ret, name, params, inside_class):
+    def _method_sentence(self, mods, ret, name, params, inside_class, has_throws=False):
         param_list = self._param_list(params)
         if inside_class:
             sentence = f"Give it an ability called {quote(name)}."
@@ -569,6 +723,11 @@ class JavaTranslator(Translator):
             sentence += (
                 " It belongs to the blueprint itself, not to any one object "
                 "made from it."
+            )
+        if has_throws:
+            sentence += (
+                " If it runs into a problem it cannot handle, it stops and "
+                "reports the problem instead of finishing."
             )
         return sentence + " When used, it does the following:"
 
@@ -679,7 +838,7 @@ class JavaTranslator(Translator):
             if pieces:
                 text = "; ".join(pieces)
                 return (text[0].upper() + text[1:]) + ":"
-        return f"Repeat the following (the loop is set up as `for ({inner})`):"
+        return f"Repeat the following (the repetition is set up as `for ({inner})`):"
 
     # ------------------------------------------------------------------
     # simple statements
@@ -720,7 +879,10 @@ class JavaTranslator(Translator):
 
         # flow control ----------------------------------------------------
         if line == "break":
-            return "Stop here and leave this loop (or choice) right away."
+            return (
+                "Stop here and leave this repeating block (or this set of "
+                "cases) right away."
+            )
         if line == "continue":
             return "Skip the rest of this round and start the next one."
         if line == "return":
@@ -728,6 +890,11 @@ class JavaTranslator(Translator):
         m = re.match(r"^return\s+(.+)$", masked)
         if m:
             value = line[m.start(1):].strip()
+            if self._is_boolean_expr(_mask(value)):
+                return (
+                    f"Hand back true if {self._condition(value)}, and false "
+                    "otherwise."
+                )
             return f"Hand back {self._value(value)} as the answer."
         m = re.match(r"^throw\s+(.+)$", masked)
         if m:
@@ -745,6 +912,10 @@ class JavaTranslator(Translator):
         m = re.match(r"^System\.exit\s*\(", masked)
         if m:
             return "Stop the entire program right here."
+        m = re.match(r"^yield\s+(.+)$", masked)
+        if m:
+            value = line[m.start(1):].strip()
+            return f"The answer for this case is {self._value(value)}."
 
         # printing ----------------------------------------------------------
         m = re.match(r"^System\.(?:out|err)\.(println|print|printf)\s*\(", masked)
@@ -782,19 +953,77 @@ class JavaTranslator(Translator):
             return f"Display {described} on the screen{tail}."
 
         # switch labels ------------------------------------------------
-        m2 = re.match(r"^case\s+(.+?):?$", masked)
-        if m2:
-            value = line[m2.start(1):].rstrip(":").strip()
-            return f"If it is {self._value(value)}:"
-        if line.rstrip(":") == "default" and masked.startswith("default"):
-            return "If none of the cases above matched:"
+        if re.match(r"^(?:case\b|default\b)", masked):
+            arrow = _find_top(masked, "->")
+            if arrow != -1:
+                left = line[:arrow].strip()
+                body = line[arrow + 2:].strip()
+                if left == "default":
+                    intro = "If none of the cases above matched"
+                else:
+                    labels = _split_args(left[4:].strip())
+                    listed = " or ".join(self._operand(l) for l in labels)
+                    intro = f"If it is {listed}"
+                action = self._statement(body, depth, contexts) if body else ""
+                if not action or action.startswith("Run this instruction"):
+                    return f"{intro}, the answer is {self._value(body)}."
+                return f"{intro}: {action[0].lower() + action[1:]}"
+            m2 = re.match(r"^case\s+([^:]+):(.*)$", masked)
+            if m2:
+                # Collect stacked labels like `case 2: case 3:` as one choice.
+                values = [line[m2.start(1):m2.end(1)].strip()]
+                rest = line[m2.start(2):].strip()
+                while True:
+                    rm = re.match(r"^case\s+([^:]+):(.*)$", _mask(rest))
+                    if not rm:
+                        break
+                    values.append(rest[rm.start(1):rm.end(1)].strip())
+                    rest = rest[rm.start(2):].strip()
+                listed = " or ".join(self._operand(v) for v in values)
+                intro = f"If it is {listed}"
+                if rest:
+                    return f"{intro}: {self._inline_actions(rest, depth, contexts)}"
+                return intro + ":"
+            m2 = re.match(r"^case\s+(.+?)$", masked)
+            if m2:
+                value = line[m2.start(1):].rstrip(":").strip()
+                return f"If it is {self._operand(value)}:"
+            m2 = re.match(r"^default\s*:(.*)$", masked)
+            if m2:
+                rest = line[m2.start(1):].strip()
+                if rest:
+                    return (
+                        "If none of the cases above matched: "
+                        f"{self._inline_actions(rest, depth, contexts)}"
+                    )
+                return "If none of the cases above matched:"
+            if line.rstrip(":").strip() == "default":
+                return "If none of the cases above matched:"
 
         # enum options -------------------------------------------------
         if contexts and contexts[-1][0] == "enum" and depth == contexts[-1][2] + 1:
-            if re.fullmatch(r"[A-Z_][\w$]*(?:\s*,\s*[A-Z_][\w$]*)*,?", line):
-                names = [quote(n.strip()) for n in line.rstrip(",").split(",")]
-                return f"One of the choices: {_join_words(names)}." if len(names) == 1 else (
-                    f"The choices include {_join_words(names)}."
+            entry_re = r"[A-Z_][\w$]*(?:\s*\([^()]*(?:\([^()]*\)[^()]*)*\))?"
+            if re.fullmatch(rf"{entry_re}(?:\s*,\s*{entry_re})*\s*,?", masked):
+                names = []
+                for part in _split_top(line.rstrip(","), ","):
+                    part = part.strip()
+                    pm = re.match(r"^([A-Z_][\w$]*)\s*\((.*)\)$", _mask(part))
+                    if pm:
+                        args = self._inner(part, "(", ")")
+                        described = _join_words(
+                            [self._value(a) for a in _split_args(args)]
+                        )
+                        names.append(
+                            f"{quote(pm.group(1))} (set up with {described})"
+                            if described
+                            else quote(pm.group(1))
+                        )
+                    else:
+                        names.append(quote(part))
+                return (
+                    f"One of the choices: {names[0]}."
+                    if len(names) == 1
+                    else f"The choices include {_join_words(names)}."
                 )
 
         # a promised ability inside an interface ------------------------
@@ -831,7 +1060,7 @@ class JavaTranslator(Translator):
                 type_text = m.group("type").strip()
                 is_field = bool(
                     contexts
-                    and contexts[-1][0] in ("class", "interface")
+                    and contexts[-1][0] in ("class", "interface", "enum")
                     and depth == contexts[-1][2] + 1
                 )
                 if is_field:
@@ -1006,15 +1235,43 @@ class JavaTranslator(Translator):
         m = re.fullmatch(r"(this|super)\s*\((.*)\)", masked)
         if m:
             args = self._inner(line, "(", ")")
+            if m.group(1) == "super":
+                return (
+                    "First run the setup steps of the blueprint this one "
+                    f"builds on{self._giving(args)}."
+                )
             return f"First run this blueprint's own setup steps{self._giving(args)}."
         m = re.fullmatch(r"([\w$][\w$.]*)\.([\w$]+)\s*\((.*)\)", masked)
         if m:
             obj, method = m.group(1), m.group(2)
-            args = self._inner(line, "(", ")")
-            return (
-                f"Use the {quote(method)} ability of {self._target(obj)[0].lower() + self._target(obj)[1:]}"
-                f"{self._giving(args)}."
-            )
+            if self._matching_paren(line) == len(line) - 1:
+                args = self._inner(line, "(", ")")
+                if method == "forEach":
+                    fe = self._foreach_sentence(obj, args, depth, contexts)
+                    if fe:
+                        return fe
+                return (
+                    f"Use the {quote(method)} ability of {self._target(obj)[0].lower() + self._target(obj)[1:]}"
+                    f"{self._giving(args)}."
+                )
+            # A chain like `sb.append("a").append("b")` or a stream recipe:
+            # never silently drop the later steps.
+            chain = self._chain_parts(line)
+            if chain:
+                base, calls = chain
+                if len(calls) > 1 and all(n == "append" for n, _ in calls):
+                    added = ", then ".join(
+                        self._value(a.strip()) for _, a in calls
+                    )
+                    return (
+                        f"Add {added} onto the end of the text being built "
+                        f"in {quote(base)}."
+                    )
+                steps = ", then ".join(f"`{n}({a.strip()})`" for n, a in calls)
+                return (
+                    f"Starting from {quote(base)}, run these steps one "
+                    f"after another: {steps}."
+                )
 
         return f"Run this instruction: `{line}`."
 
@@ -1077,6 +1334,69 @@ class JavaTranslator(Translator):
         return text + "."
 
     # ------------------------------------------------------------------
+    # chained calls: `base.m1(a).m2(b)...`
+    # ------------------------------------------------------------------
+
+    def _chain_parts(self, expr):
+        """Parse `base.m1(a).m2(b)` into (base, [(name, args), ...]).
+
+        Returns None when the expression is not a plain chain of calls."""
+        masked = _mask(expr)
+        m = re.match(r"^([\w$][\w$.]*)\.([\w$]+)\s*\(", masked)
+        if not m:
+            return None
+        base = m.group(1)
+        name = m.group(2)
+        calls = []
+        i = m.end() - 1  # at the '('
+        while True:
+            d = 0
+            close = -1
+            for j in range(i, len(masked)):
+                if masked[j] == "(":
+                    d += 1
+                elif masked[j] == ")":
+                    d -= 1
+                    if d == 0:
+                        close = j
+                        break
+            if close == -1:
+                return None
+            calls.append((name, expr[i + 1:close]))
+            rest = masked[close + 1:]
+            if not rest.strip():
+                break
+            m2 = re.match(r"^\s*\.\s*([\w$]+)\s*\(", rest)
+            if not m2:
+                return None
+            name = m2.group(1)
+            i = close + 1 + m2.end() - 1
+        return base, calls
+
+    def _foreach_sentence(self, obj, args, depth, contexts):
+        """`names.forEach(n -> ...)` -> a go-through-each-item sentence."""
+        marg = _mask(args)
+        arrow = _find_top(marg, "->")
+        if arrow == -1:
+            return None
+        pname = args[:arrow].strip()
+        if pname.startswith("(") and pname.endswith(")"):
+            pname = pname[1:-1].strip()
+        bits = pname.split()
+        pname = bits[-1] if bits else pname
+        body = args[arrow + 2:].strip()
+        if not pname or not _IDENT_RE.fullmatch(pname) or body.startswith("{"):
+            return None
+        action = self._statement(body, depth, contexts)
+        if not action or action.startswith("Run this instruction"):
+            return None
+        return (
+            f"Go through {quote(obj)} one item at a time, calling each one "
+            f"{quote(pname)}, and for each one: "
+            + action[0].lower() + action[1:]
+        )
+
+    # ------------------------------------------------------------------
     # declarations and fields
     # ------------------------------------------------------------------
 
@@ -1126,6 +1446,11 @@ class JavaTranslator(Translator):
         if m:
             cls = m.group(1)
             args = self._inner(value, "(", ")")
+            if cls in ("StringBuilder", "StringBuffer") and not args.strip():
+                return (
+                    "Get ready to build up a piece of text bit by bit, "
+                    f"calling it {quote(name)}."
+                )
             if cls in _LIST_TYPES and not args.strip():
                 base, gen, _dims = _parse_type(type_text)
                 holds = f" It will hold {_type_plural(gen[0])}." if gen else ""
@@ -1186,8 +1511,23 @@ class JavaTranslator(Translator):
     # expressions -> phrases
     # ------------------------------------------------------------------
 
+    _value_depth = 0  # recursion depth of _value, to cap pathological nesting
+
     def _value(self, expr: str) -> str:
         """Describe an expression that produces a value."""
+        # Past a handful of layers, quote verbatim: vague is acceptable, and
+        # the cap keeps absurdly nested code from re-scanning the whole
+        # remainder once per layer.
+        if self._value_depth > 6:
+            expr = (expr or "").strip().rstrip(";").strip()
+            return f"`{expr}`" if expr else "nothing"
+        self._value_depth += 1
+        try:
+            return self._value_described(expr)
+        finally:
+            self._value_depth -= 1
+
+    def _value_described(self, expr: str) -> str:
         expr = expr.strip().rstrip(";").strip()
         if not expr:
             return "nothing"
@@ -1214,6 +1554,31 @@ class JavaTranslator(Translator):
             and _STRING_RE.fullmatch(expr)
         ):
             return f'the single character "{expr[1:-1]}"'
+
+        # {1, 2, 3} — a list spelled out in the code
+        if (
+            masked.startswith("{")
+            and masked.endswith("}")
+            and self._matching_brace(expr) == len(expr) - 1
+        ):
+            items = _split_args(expr[1:-1])
+            if not items:
+                return "an empty list"
+            if len(items) <= 8:
+                return "a list holding " + _join_words(
+                    [self._value(i) for i in items]
+                )
+            return f"a list of {len(items)} values spelled out in the code"
+        m = re.match(r"^new\s+([\w$.]+)\s*\[\s*\]\s*\{(.*)\}$", masked)
+        if m:
+            inner = expr[expr.find("{") + 1: expr.rfind("}")]
+            items = _split_args(inner)
+            if not items:
+                return "an empty list"
+            return (
+                f"a list of {_type_plural(m.group(1))} holding "
+                + _join_words([self._value(i) for i in items])
+            )
 
         # (int) x style casts — only when the cast covers one simple value,
         # so we never mis-describe what the cast applies to.
@@ -1290,6 +1655,18 @@ class JavaTranslator(Translator):
                 f"{self._value(else_v)}"
             )
 
+        # a chain like `names.stream().map(...).collect(...)`: never let a
+        # single-call pattern below silently swallow the later steps.
+        if re.fullmatch(r"[\w$][\w$.]*\.[\w$]+\(.*\)", masked):
+            chain = self._chain_parts(expr)
+            if chain and len(chain[1]) > 1:
+                base, calls = chain
+                steps = ", then ".join(f"`{n}({a.strip()})`" for n, a in calls)
+                return (
+                    f"the result of taking {self._operand(base)} and running "
+                    f"these steps on it, one after another: {steps}"
+                )
+
         # sizes and lengths
         m = re.fullmatch(r"([\w$][\w$.]*)\.size\(\)", masked)
         if m:
@@ -1314,6 +1691,32 @@ class JavaTranslator(Translator):
         if m:
             arg = expr[m.start(1):expr.rfind(")")]
             return f"{self._value(arg)}, turned into text"
+        m = re.fullmatch(r"([\w$][\w$.]*)\.toString\(\s*\)", masked)
+        if m:
+            return f"the value of {quote(m.group(1))}, turned into text"
+
+        # String.format("...", a, b): a fill-in-the-blanks message
+        m = re.fullmatch(r"String\.format\((.+)\)", masked)
+        if m:
+            parts = _split_args(self._inner(expr, "(", ")"))
+            if parts:
+                fmt = self._value(parts[0])
+                rest = _join_words([self._value(a) for a in parts[1:]])
+                if rest:
+                    return f"{fmt}, with its % slots filled in with {rest}"
+                return fmt
+
+        # ready-made lists: List.of(...), Arrays.asList(...)
+        m = re.fullmatch(r"(?:List\.of|Arrays\.asList|Set\.of)\((.*)\)", masked)
+        if m:
+            items = _split_args(self._inner(expr, "(", ")"))
+            if not items:
+                return "an empty list"
+            return "a list holding " + _join_words(
+                [self._value(i) for i in items]
+            )
+        if re.fullmatch(r"Map\.of\(\s*\)", masked):
+            return "an empty lookup table"
 
         # a few friendly Math helpers
         m = re.fullmatch(r"Math\.(\w+)\((.+)\)", masked)
@@ -1347,6 +1750,10 @@ class JavaTranslator(Translator):
                 _join_words([self._value(p.strip()) for p in plus_parts])
                 + ", all joined together into one piece of text"
             )
+
+        # a true/false test used as a value: `a > b`, `x != null && ok`
+        if self._is_boolean_expr(masked):
+            return f"true if {self._condition(expr)}, otherwise false"
 
         # simple arithmetic with one kind of operator
         for op, word in (
@@ -1545,6 +1952,21 @@ class JavaTranslator(Translator):
             arg = cond[m.start(2):cond.rfind(")")]
             return f"{self._operand(m.group(1))} ends with {self._value(arg)}"
 
+        m = re.fullmatch(
+            r"([\w$][\w$.]*)\s+instanceof\s+(?:final\s+)?([\w$.]+(?:<[^<>]*>)?)"
+            r"(?:\s+([A-Za-z_$][\w$]*))?",
+            masked,
+        )
+        if m:
+            base = m.group(2).split("<")[0].split(".")[-1]
+            s = (
+                f"{self._operand(m.group(1))} was made from the "
+                f"{quote(base)} blueprint"
+            )
+            if m.group(3):
+                s += f" (calling it {quote(m.group(3))} from here on)"
+            return s
+
         for op, phrase in (
             ("==", "is equal to"),
             ("!=", "is not"),
@@ -1575,6 +1997,26 @@ class JavaTranslator(Translator):
     # ------------------------------------------------------------------
     # small utilities
     # ------------------------------------------------------------------
+
+    def _is_boolean_expr(self, masked: str) -> bool:
+        """Does this (masked) expression clearly produce true or false?"""
+        if self._find_ternary(masked):
+            return False
+        if _find_top(masked, "&&") != -1 or _find_top(masked, "||") != -1:
+            return True
+        if re.search(r"\binstanceof\b", masked):
+            return True
+        if any(
+            self._find_comparison(masked, op) != -1
+            for op in ("==", "!=", "<=", ">=")
+        ):
+            return True
+        if not re.search(r"<[^ =<>][^<>]*>", masked):
+            # No generics in sight, so a bare < or > is a comparison.
+            return any(
+                self._find_comparison(masked, op) != -1 for op in ("<", ">")
+            )
+        return False
 
     def _note(self, text: str) -> str:
         return f'Note from the programmer: "{text.strip()}"'

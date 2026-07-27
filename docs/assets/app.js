@@ -95,7 +95,7 @@
 
   /* ---------- gallery tabs ---------- */
 
-  var ORDER = ["python", "javascript", "java", "c", "cpp", "go", "ruby"];
+  var ORDER = ["python", "javascript", "java", "c", "cpp", "go", "ruby", "bash", "rust", "php"];
   var tabs = document.getElementById("tabs");
 
   function showDemo(name) {
