@@ -8,6 +8,7 @@ to quoting the code verbatim — :meth:`translate` never raises.
 
 from __future__ import annotations
 
+import contextlib
 import re
 
 from ..core import (
@@ -126,6 +127,39 @@ def _split_top(expr: str, sep: str) -> list[str]:
     return parts
 
 
+_SELF_OP_VERBS = {
+    "+": "Increase",
+    "-": "Decrease",
+    "*": "Multiply",
+    "/": "Divide",
+}
+
+
+def _lone_operand(masked: str) -> bool:
+    """True when the masked text is a single operand, doing no arithmetic of
+    its own at the top level.
+
+    `total = total * 3` really is "Multiply 'total' by 3", but multiplying and
+    dividing bind tighter than the rest, so `total = total * 3 + 5` works out
+    the times first and is *not* "Multiply 'total' by 3 + 5". Only a lone
+    operand may be folded into the shorter wording.
+    """
+    rest = masked.strip()
+    if rest[:1] in ("+", "-"):
+        rest = rest[1:].lstrip()  # a sign in front of the operand, not a sum
+    if not rest:
+        return False
+    depth = 0
+    for ch in rest:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and ch in "+-*/%<>=!&|^?:,~":
+            return False
+    return True
+
+
 def _find_top(expr: str, token: str) -> int:
     """Index of a token at nesting depth 0 (outside strings), or -1."""
     masked = _mask(expr)
@@ -150,6 +184,43 @@ def _join_words(items: list[str]) -> str:
     if len(items) == 1:
         return items[0]
     return ", ".join(items[:-1]) + " and " + items[-1]
+
+
+# Phrases that open a trailing list of their own. A description carrying one of
+# these cannot be dropped inside another such list: "giving it the result of
+# using the 'min' ability of 'Math', giving it 'a' and 'b' and 'c'" reads as if
+# the last three all went to 'min'.
+_CLAUSE_OPENERS = (", giving it ", ", one after another: ")
+
+# One more `.name(` step of a chain, matched in place (see _chain_parts).
+_CHAIN_STEP_RE = re.compile(r"\.\s*([\w$]+)\s*\(")
+
+
+def _opens_clause(desc: str) -> bool:
+    """True when a description trails off into a list clause of its own.
+
+    Only clauses at the top level count: anything already wrapped in brackets
+    (an arrow function's "(given 'x', ...)", say) is fenced off and reads fine
+    wherever it lands. Quoted code and quoted text are skipped whole.
+    """
+    depth = 0
+    i = 0
+    while i < len(desc):
+        ch = desc[i]
+        if ch in "`\"":
+            end = desc.find(ch, i + 1)
+            i = len(desc) if end == -1 else end + 1
+            continue
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            for marker in _CLAUSE_OPENERS:
+                if desc.startswith(marker, i):
+                    return True
+        i += 1
+    return False
 
 
 # Sentences that report a value a blueprint remembers, rather than an ability.
@@ -1108,7 +1179,7 @@ class JavaScriptTranslator(Translator):
         if m:
             args = self._inner(line, "(", ")")
             described = _join_words(
-                [self._value(a.strip()) for a in _split_top(args, ",") if a.strip()]
+                self._values([a.strip() for a in _split_top(args, ",") if a.strip()])
             ) or "a blank line"
             kind = m.group(1)
             if kind == "warn":
@@ -1173,18 +1244,27 @@ class JavaScriptTranslator(Translator):
             value = line[eq + 1:].strip()
             if re.fullmatch(r"[\w$][\w$.\[\]\x00'\"]*", _mask(target)):
                 # x = x + item  ->  Increase 'x' by item
+                # x = x * item  ->  Multiply 'x' by item
                 m_grow = re.match(
-                    rf"^{re.escape(target)}\s*([+\-])\s*(.+)$", _mask(value)
+                    rf"^{re.escape(target)}\s*([+\-*/])\s*(.+)$", _mask(value)
                 )
                 if m_grow:
+                    op = m_grow.group(1)
                     extra = value[m_grow.start(2):].strip()
-                    if m_grow.group(1) == "+" and _is_text(extra):
+                    if op == "+" and _is_text(extra):
                         return (
                             f"Add {self._value(extra)} onto the end of "
                             f"{self._target(target)}."
                         )
-                    verb = "Increase" if m_grow.group(1) == "+" else "Decrease"
-                    return f"{verb} {self._target(target)} by {self._value(extra)}."
+                    # Adding may go on for ever (`total + a + b` increases it by
+                    # both), but the others need the right-hand side to be one
+                    # operand: `total - a - b` takes away both, so it is not a
+                    # decrease by "a minus b".
+                    if op == "+" or _lone_operand(_mask(extra)):
+                        verb = _SELF_OP_VERBS[op]
+                        return (
+                            f"{verb} {self._target(target)} by {self._value(extra)}."
+                        )
                 m_this = re.match(r"^this\.([\w$]+)$", target)
                 if m_this:
                     return (
@@ -1564,20 +1644,24 @@ class JavaScriptTranslator(Translator):
         names = self._param_names(params)
         given = f"given {_join_words(names)}, it " if names else "it "
         body = expr[arrow + 2:].strip()
-        if body.startswith("{") and self._matching_brace(body) == len(body) - 1:
-            inner = body[1:-1].strip()
-            if not inner:
-                return "a small set of instructions that does nothing"
+        # Everything below goes inside this description's own brackets, so it
+        # is safe to spell out in full even when the arrow function itself is
+        # one item of a longer list.
+        with self._own_brackets():
+            if body.startswith("{") and self._matching_brace(body) == len(body) - 1:
+                inner = body[1:-1].strip()
+                if not inner:
+                    return "a small set of instructions that does nothing"
+                return (
+                    f"a small set of instructions ({given}does this: "
+                    f"{self._inline_actions(inner).rstrip('.')})"
+                )
+            if body.startswith("(") and self._matching_paren(body) == len(body) - 1:
+                body = body[1:-1].strip()
             return (
-                f"a small set of instructions ({given}does this: "
-                f"{self._inline_actions(inner).rstrip('.')})"
+                f"a small set of instructions ({given}works out and hands back "
+                f"{self._value(body)})"
             )
-        if body.startswith("(") and self._matching_paren(body) == len(body) - 1:
-            body = body[1:-1].strip()
-        return (
-            f"a small set of instructions ({given}works out and hands back "
-            f"{self._value(body)})"
-        )
 
     def _pair_desc(self, pair: str, its: bool) -> str:
         """One entry of an object literal, e.g. `price: 3`, `...defaults`, `x`."""
@@ -1595,6 +1679,17 @@ class JavaScriptTranslator(Translator):
                 lead = "its " if its else ""
                 return f"{lead}{quote(key)} is {self._value(val)}"
         return f"`{pair}`"
+
+    def _pair_list(self, inner: str, its: bool) -> list[str]:
+        """Every entry of an object literal, read as one "and" list."""
+        parts = [p for p in _split_top(inner, ",") if p.strip()]
+        if len(parts) > 1:
+            self._embedded += 1
+            try:
+                return [self._pair_desc(p, its=its) for p in parts]
+            finally:
+                self._embedded -= 1
+        return [self._pair_desc(p, its=its) for p in parts]
 
     def _declaration(self, kind: str, part: str) -> str:
         masked = _mask(part)
@@ -1740,7 +1835,7 @@ class JavaScriptTranslator(Translator):
             if not inner:
                 return f"Create an empty list called {quote(name)}."
             items = _join_words(
-                [self._value(i.strip()) for i in _split_top(inner, ",") if i.strip()]
+                self._values([i.strip() for i in _split_top(inner, ",") if i.strip()])
             )
             return f"Create a list called {quote(name)} containing {items}."
 
@@ -1751,11 +1846,7 @@ class JavaScriptTranslator(Translator):
                 return (
                     f"Create an empty collection of named details called {quote(name)}."
                 )
-            pairs = [
-                self._pair_desc(pair, its=True)
-                for pair in _split_top(inner, ",")
-                if pair.strip()
-            ]
+            pairs = self._pair_list(inner, its=True)
             return (
                 f"Create a collection of named details called {quote(name)}: "
                 f"{_join_words(pairs)}."
@@ -1831,6 +1922,13 @@ class JavaScriptTranslator(Translator):
     # ------------------------------------------------------------------
 
     _value_depth = 0  # recursion depth of _value, to cap pathological nesting
+    # >0 while describing something that lands mid-sentence: one item of an
+    # "and" list of several, or a phrase the sentence carries on past.
+    _embedded = 0
+    # >0 while describing whatever is handed to a call. Even the only thing
+    # handed over must not open a second "giving it ..." list, or the reader
+    # cannot tell which call is being handed what.
+    _handed_over = 0
     _list_names: frozenset = frozenset()  # names seen holding a list
 
     def _value(self, expr: str) -> str:
@@ -1843,9 +1941,61 @@ class JavaScriptTranslator(Translator):
             return f"`{expr}`" if expr else "nothing"
         self._value_depth += 1
         try:
-            return self._value_described(expr)
+            desc = self._value_described(expr)
         finally:
             self._value_depth -= 1
+        # Mid-sentence, a description that opens a list of its own would
+        # swallow whatever follows it. Quote the code instead: vague but honest
+        # beats a sentence that hands the wrong values to the wrong thing.
+        if (self._embedded or self._handed_over) and _opens_clause(desc):
+            bare = (expr or "").strip().rstrip(";").strip()
+            if bare:
+                return f"`{bare}`"
+        return desc
+
+    def _value_mid(self, expr: str) -> str:
+        """Describe a value the sentence carries on past, so its wording has to
+        stop cleanly instead of trailing off into a list of its own."""
+        self._embedded += 1
+        try:
+            return self._value(expr)
+        finally:
+            self._embedded -= 1
+
+    def _fenced(self, desc: str) -> str:
+        """Bracket a description that runs on in two halves ("X if ...,
+        otherwise Y") when it lands mid-sentence, so the second half cannot be
+        read as part of whatever comes next."""
+        return f"({desc})" if self._embedded else desc
+
+    def _values(self, parts: list[str], handed_over: bool = False) -> list[str]:
+        """Describe several expressions that will be read as one "and" list.
+
+        Two or more items have to keep their own trailing clauses to
+        themselves; a single item is safe to spell out in full, unless it is
+        being handed to a call, where a nested "giving it ..." would leave the
+        reader guessing which call got what.
+        """
+        if len([p for p in parts if p.strip()]) > 1:
+            return [self._value_mid(p) for p in parts]
+        if handed_over:
+            self._handed_over += 1
+            try:
+                return [self._value(p) for p in parts]
+            finally:
+                self._handed_over -= 1
+        return [self._value(p) for p in parts]
+
+    @contextlib.contextmanager
+    def _own_brackets(self):
+        """Describe with the running-sentence guards lifted, for callers that
+        wrap whatever they get in brackets of their own."""
+        outer = self._embedded, self._handed_over
+        self._embedded, self._handed_over = 0, 0
+        try:
+            yield
+        finally:
+            self._embedded, self._handed_over = outer
 
     def _value_described(self, expr: str) -> str:
         expr = expr.strip().rstrip(";").strip()
@@ -1897,22 +2047,27 @@ class JavaScriptTranslator(Translator):
                 f"{self._giving(args)}"
             )
 
-        # ternary
+        # ternary. Both answers are read mid-sentence ("... if ..., otherwise
+        # ..."), and mid-sentence the whole two-way choice needs brackets of
+        # its own so the "otherwise" half cannot run on into whatever follows.
         q = self._find_ternary(masked)
         if q:
             cond = expr[: q[0]].strip()
             then_v = expr[q[0] + 1: q[1]].strip()
             else_v = expr[q[1] + 1:].strip()
-            return (
-                f"{self._value(then_v)} if {self._condition(cond)}, otherwise "
-                f"{self._value(else_v)}"
+            return self._fenced(
+                f"{self._value_mid(then_v)} if {self._condition(cond)}, "
+                f"otherwise {self._value_mid(else_v)}"
             )
 
         # `x ?? fallback`: use the fallback when x is missing
         nn = self._split_token(expr, masked, "??")
         if len(nn) == 2:
-            return (
-                f"{self._value(nn[0])} — or {self._value(nn[1])} if that "
+            # The dash is a hard break, so the first half can be spelled out in
+            # full; the second half is followed by "if that is missing", which
+            # a trailing "giving it ..." list would swallow.
+            return self._fenced(
+                f"{self._value(nn[0])} — or {self._value_mid(nn[1])} if that "
                 "is missing"
             )
 
@@ -1921,19 +2076,15 @@ class JavaScriptTranslator(Translator):
             if not inner:
                 return "an empty list"
             items = _join_words(
-                [self._value(i.strip()) for i in _split_top(inner, ",") if i.strip()]
+                self._values([i.strip() for i in _split_top(inner, ",") if i.strip()])
             )
-            return f"a list containing {items}"
+            return self._fenced(f"a list containing {items}")
 
         if expr.startswith("{") and expr.endswith("}"):
             inner = expr[1:-1].strip()
             if not inner:
                 return "an empty collection of named details"
-            pairs = [
-                self._pair_desc(pair, its=False)
-                for pair in _split_top(inner, ",")
-                if pair.strip()
-            ]
+            pairs = self._pair_list(inner, its=False)
             return f"a group of named details ({_join_words(pairs)})"
 
         m = re.fullmatch(r"([\w$][\w$.]*)\.length", expr)
@@ -1984,7 +2135,9 @@ class JavaScriptTranslator(Translator):
         m = re.fullmatch(r"(.+)\.toFixed\((\d+)\)", masked)
         if m:
             base = expr[: m.end(1)].strip()
-            return f"{self._value(base)}, rounded to {m.group(2)} decimal places"
+            return self._fenced(
+                f"{self._value_mid(base)}, rounded to {m.group(2)} decimal places"
+            )
 
         # string joining with +
         plus_parts = _split_top(expr, "+") if "+" in masked else [expr]
@@ -1992,8 +2145,8 @@ class JavaScriptTranslator(Translator):
         if len(plus_parts) > 1 and any(
             p.strip()[:1] in "\"'`" for p in plus_parts
         ):
-            return (
-                _join_words([self._value(p.strip()) for p in plus_parts])
+            return self._fenced(
+                _join_words(self._values([p.strip() for p in plus_parts]))
                 + ", all joined together into some text"
             )
 
@@ -2016,7 +2169,22 @@ class JavaScriptTranslator(Translator):
                 text = ", ".join(steps[:-1]) + ", then " + steps[-1]
             else:
                 text = " and ".join(steps)
-            return f"the result of {text}"
+            return self._fenced(f"the result of {text}")
+
+        # a run of calls, each working on what the one before handed back:
+        # `names.map(f).join(", ")`. Told as a sequence — stacking "the result
+        # of using ... of the result of using ..." is unreadable, and the
+        # single-call rules below would quietly drop the later steps.
+        chain = self._chain_parts(expr, masked)
+        if chain and len(chain[1]) > 1:
+            base, calls = chain
+            steps_text = ", then ".join(
+                f"`{name}({args.strip()})`" for name, args in calls
+            )
+            return (
+                f"the result of taking {self._operand(base)} and running these "
+                f"steps on it, one after another: {steps_text}"
+            )
 
         m = re.fullmatch(r"([\w$][\w$.]*)\.([\w$]+)\((.*)\)", masked)
         if m and self._matching_paren(expr) == len(expr) - 1:
@@ -2092,7 +2260,9 @@ class JavaScriptTranslator(Translator):
                 f"the remainder of dividing {self._operand(parts[0])} by "
                 f"{self._operand(parts[1])}"
             )
-        return self._value(expr)
+        # A test or a sum always carries on after this phrase ("... is at least
+        # 5"), so nothing here may trail off into a list of its own.
+        return self._value_mid(expr)
 
     def _holder(self, name: str) -> str:
         """Name something that holds other things, calling it a list only when
@@ -2131,7 +2301,7 @@ class JavaScriptTranslator(Translator):
                 arg = inner[m.start(2):inner.rfind(")")]
                 return (
                     f"{self._holder(m.group(1))} does not contain "
-                    f"{self._value(arg)}"
+                    f"{self._value_mid(arg)}"
                 )
             # `!items.length` says the list is empty; saying "NOT the case
             # that it is not empty" makes the reader unpick two negatives.
@@ -2150,7 +2320,7 @@ class JavaScriptTranslator(Translator):
         m = re.fullmatch(r"([\w$][\w$.]*)\.includes\((.+)\)", masked)
         if m:
             arg = cond[m.start(2):cond.rfind(")")]
-            return f"{self._holder(m.group(1))} contains {self._value(arg)}"
+            return f"{self._holder(m.group(1))} contains {self._value_mid(arg)}"
 
         # comparison operators, longest first
         for op, phrase in (
@@ -2213,6 +2383,9 @@ class JavaScriptTranslator(Translator):
             return f'the text "{inner}"' if inner else "an empty text"
         fills: list[str] = []
         counter = [0]
+        # More than one gap makes the "where ..." tail an "and" list, so each
+        # filled-in value has to keep any trailing clause of its own quiet.
+        gaps = len(re.findall(r"\$\{[^{}]*\}", inner))
 
         def repl(m: re.Match) -> str:
             e = m.group(1).strip()
@@ -2223,8 +2396,14 @@ class JavaScriptTranslator(Translator):
             fills.append(f"[{counter[0]}] is filled in with {self._value(e)}")
             return f"[{counter[0]}]"
 
-        shown = re.sub(r"\$\{([^{}]*)\}", repl, inner)
-        return f'the text "{shown}", where {_join_words(fills)}'
+        if gaps > 1:
+            self._embedded += 1
+        try:
+            shown = re.sub(r"\$\{([^{}]*)\}", repl, inner)
+        finally:
+            if gaps > 1:
+                self._embedded -= 1
+        return self._fenced(f'the text "{shown}", where {_join_words(fills)}')
 
     # ------------------------------------------------------------------
     # small utilities
@@ -2248,7 +2427,7 @@ class JavaScriptTranslator(Translator):
         parts = [a.strip() for a in _split_top(args, ",") if a.strip()]
         if not parts:
             return ""
-        return f", giving it {_join_words([self._value(a) for a in parts])}"
+        return f", giving it {_join_words(self._values(parts, handed_over=True))}"
 
     def _inner(self, line: str, open_ch: str, close_ch: str) -> str:
         """Text between the first top-level open_ch and its matching close_ch."""
@@ -2280,6 +2459,48 @@ class JavaScriptTranslator(Translator):
         open_at = m.end() - 1
         close = self._matching_paren(value[open_at:])
         return close != -1 and open_at + close == len(value.rstrip()) - 1
+
+    def _chain_parts(self, expr: str, masked: str | None = None):
+        """Parse `base.m1(a).m2(b)` into (base, [(name, args), ...]).
+
+        None when the expression is not one starting value with a run of calls
+        on it — anything else (a call on a call's result, a bracket lookup in
+        the middle, trailing text) is left to the honest verbatim fallback.
+        One pass over the masked line, so a very long chain stays cheap.
+        """
+        if masked is None:
+            masked = _mask(expr)
+        m = re.match(r"^([\w$][\w$.]*)\.([\w$]+)\s*\(", masked)
+        if not m:
+            return None
+        base, name = m.group(1), m.group(2)
+        calls: list[tuple[str, str]] = []
+        i = m.end() - 1  # sitting on the '('
+        while True:
+            depth, close = 0, -1
+            for j in range(i, len(masked)):
+                if masked[j] == "(":
+                    depth += 1
+                elif masked[j] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        close = j
+                        break
+            if close == -1:
+                return None
+            calls.append((name, expr[i + 1:close]))
+            after = close + 1
+            while after < len(masked) and masked[after].isspace():
+                after += 1
+            if after >= len(masked):
+                return base, calls
+            # Match from a position rather than on a slice: a chain thousands
+            # of calls long would otherwise copy the tail once per step.
+            m2 = _CHAIN_STEP_RE.match(masked, after)
+            if not m2:
+                return None
+            name = m2.group(1)
+            i = m2.end() - 1
 
     def _matching_paren(self, line: str) -> int:
         masked = _mask(line)

@@ -1075,6 +1075,303 @@ class TestOneVoiceGlossary(unittest.TestCase):
         self.assertNotIn("a piece of text", out)
 
 
+class TestKeysAreNotPositions(unittest.TestCase):
+    """Square brackets on a look-up table hold a key, not a numbered position."""
+
+    def test_compound_assignment_to_a_map_reads_as_an_entry(self):
+        out = cpp(
+            "void tally(void) {\n"
+            "    std::map<std::string, int> totals;\n"
+            "    totals[name] += value;\n"
+            "}"
+        )
+        self.assertIn("Increase the entry for 'name' in 'totals' by 'value'.", out)
+        self.assertNotIn("position 'name'", out)
+
+    def test_compound_and_plain_assignment_agree_on_the_wording(self):
+        out = cpp(
+            "void tally(void) {\n"
+            "    std::map<std::string, int> totals;\n"
+            "    totals[name] = value;\n"
+            "    totals[name] += value;\n"
+            "}"
+        )
+        self.assertIn("Change the entry for 'name' in 'totals' to", out)
+        self.assertIn("Increase the entry for 'name' in 'totals' by", out)
+        self.assertNotIn("positions start at 0", out)
+
+    def test_reading_a_map_entry_reads_as_an_entry(self):
+        out = cpp(
+            "void f(void) {\n"
+            "    std::map<std::string, int> ages;\n"
+            "    std::cout << ages[who];\n"
+            "    if (ages[who] > 18) { g(); }\n"
+            "}"
+        )
+        self.assertIn("the entry for 'who' in 'ages'", out)
+        self.assertNotIn("at position 'who'", out)
+
+    def test_counting_up_a_map_entry_reads_as_an_entry(self):
+        out = cpp(
+            "void f(void) {\n"
+            "    std::unordered_map<char, int> hits;\n"
+            "    hits[c]++;\n"
+            "}"
+        )
+        self.assertIn("Increase the entry for 'c' in 'hits' by 1.", out)
+        self.assertNotIn("position 'c'", out)
+
+    def test_a_map_handed_to_a_set_of_instructions_is_still_keyed(self):
+        out = cpp(
+            "void tally(std::map<std::string, int>& totals) {\n"
+            "    totals[name] += 1;\n"
+            "}"
+        )
+        self.assertIn("the entry for 'name' in 'totals'", out)
+
+    def test_a_map_reached_through_a_field_is_still_keyed(self):
+        out = cpp(
+            "struct Shop { std::map<std::string, int> totals; };\n"
+            "void f(Shop& s) {\n"
+            "    s.totals[name] += 1;\n"
+            "}"
+        )
+        self.assertIn("the entry for 'name' in the 'totals' of 's'", out)
+
+    def test_a_nickname_for_a_map_type_is_still_keyed(self):
+        out = cpp(
+            "using Ages = std::map<std::string, int>;\n"
+            "void f(void) {\n"
+            "    Ages ages;\n"
+            "    ages[who] += 1;\n"
+            "}"
+        )
+        self.assertIn("the entry for 'who' in 'ages'", out)
+
+    def test_typedef_nickname_for_a_map_type_is_still_keyed(self):
+        out = cpp(
+            "typedef std::map<std::string, int> Ages;\n"
+            "void f(void) {\n"
+            "    Ages ages;\n"
+            "    ages[who] += 1;\n"
+            "}"
+        )
+        self.assertIn("the entry for 'who' in 'ages'", out)
+
+    def test_a_plain_array_keeps_reading_as_positions(self):
+        out = cpp(
+            "void f(void) {\n"
+            "    int arr[10];\n"
+            "    arr[i] += 3;\n"
+            "    arr[2] = 4;\n"
+            "}"
+        )
+        self.assertIn("the item at position 'i' in 'arr'", out)
+        self.assertIn("the item at position 2 in 'arr'", out)
+        self.assertNotIn("entry for", out)
+
+    def test_a_growable_list_keeps_reading_as_positions(self):
+        out = cpp(
+            "void f(void) {\n"
+            "    std::vector<int> nums;\n"
+            "    nums[i] += 3;\n"
+            "}"
+        )
+        self.assertIn("the item at position 'i' in 'nums'", out)
+        self.assertNotIn("entry for", out)
+
+    def test_an_unknown_name_keeps_reading_as_positions(self):
+        out = cpp("void f(void) {\n    scores[key] += 1;\n}")
+        self.assertIn("the item at position 'key' in 'scores'", out)
+
+    def test_a_set_of_instructions_handing_back_a_map_is_not_a_map(self):
+        out = cpp(
+            "std::map<std::string, int> tally(void) {\n"
+            "    return t;\n"
+            "}\n"
+            "void f(void) {\n"
+            "    tally[i] += 1;\n"
+            "}"
+        )
+        self.assertIn("the item at position 'i' in 'tally'", out)
+
+    def test_text_in_the_brackets_is_a_key_even_without_a_declaration(self):
+        out = cpp('void f(void) {\n    counts["bob"] += 1;\n}')
+        self.assertIn('the entry for the text "bob" in \'counts\'', out)
+
+
+class TestBraceBuiltItems(unittest.TestCase):
+    """`list.push_back({...})` when we can say what is being built."""
+
+    TASK = (
+        "struct Task {\n"
+        "    std::string title;\n"
+        "    bool done;\n"
+        "    int priority;\n"
+        "};\n"
+    )
+
+    def test_braced_value_names_each_piece_of_the_blueprint(self):
+        out = cpp(
+            self.TASK
+            + "void f(void) {\n"
+            "    std::vector<Task> tasks;\n"
+            '    tasks.push_back({"Buy milk", false, 1});\n'
+            "}"
+        )
+        self.assertIn(
+            "Add a new task to the end of the list 'tasks', with its 'title' set "
+            'to the text "Buy milk", its \'done\' set to false and its '
+            "'priority' set to 1.",
+            out,
+        )
+        self.assertNotIn('`{"Buy milk", false, 1}`', out)
+
+    def test_too_few_values_does_not_guess_which_piece_is_which(self):
+        out = cpp(
+            self.TASK
+            + "void f(void) {\n"
+            "    std::vector<Task> tasks;\n"
+            '    tasks.push_back({"Buy milk"});\n'
+            "}"
+        )
+        self.assertIn(
+            "Add a new task to the end of the list 'tasks', built from the text "
+            '"Buy milk".',
+            out,
+        )
+        self.assertNotIn("its 'title' set to", out)
+
+    def test_a_blueprint_with_its_own_set_up_steps_is_not_filled_in_by_position(self):
+        out = cpp(
+            "struct Point {\n"
+            "    int x;\n"
+            "    int y;\n"
+            "    Point(int b, int a) : x(a), y(b) {}\n"
+            "};\n"
+            "void f(void) {\n"
+            "    std::vector<Point> pts;\n"
+            "    pts.push_back({3, 4});\n"
+            "}"
+        )
+        self.assertIn(
+            "Add a new point to the end of the list 'pts', built from 3 and 4.", out
+        )
+        self.assertNotIn("its 'x' set to", out)
+
+    def test_a_blueprint_built_on_another_is_not_filled_in_by_position(self):
+        out = cpp(
+            "struct Shape { int sides; };\n"
+            "struct Square : Shape { int side; };\n"
+            "void f(void) {\n"
+            "    std::vector<Square> squares;\n"
+            "    squares.push_back({4, 2});\n"
+            "}"
+        )
+        self.assertIn(
+            "Add a new square to the end of the list 'squares', built from 4 and 2.",
+            out,
+        )
+        self.assertNotIn("its 'side' set to", out)
+
+    def test_pieces_kept_out_of_reach_are_not_filled_in_by_position(self):
+        out = cpp(
+            "class Card {\n"
+            "private:\n"
+            "    int rank;\n"
+            "    int suit;\n"
+            "};\n"
+            "void f(void) {\n"
+            "    std::vector<Card> hand;\n"
+            "    hand.push_back({1, 2});\n"
+            "}"
+        )
+        self.assertIn(
+            "Add a new card to the end of the list 'hand', built from 1 and 2.", out
+        )
+        self.assertNotIn("its 'rank' set to", out)
+
+    def test_a_class_keeps_its_pieces_to_itself_unless_it_says_public(self):
+        out = cpp(
+            "class Card {\n"
+            "    int rank;\n"
+            "    int suit;\n"
+            "};\n"
+            "void f(void) {\n"
+            "    std::vector<Card> cards;\n"
+            "    cards.push_back({1, 2});\n"
+            "}"
+        )
+        self.assertIn(
+            "Add a new card to the end of the list 'cards', built from 1 and 2.", out
+        )
+        self.assertNotIn("its 'rank' set to", out)
+
+    def test_a_class_that_says_public_does_name_each_piece(self):
+        out = cpp(
+            "class Chip {\n"
+            "public:\n"
+            "    int value;\n"
+            "    int colour;\n"
+            "};\n"
+            "void f(void) {\n"
+            "    std::vector<Chip> chips;\n"
+            "    chips.push_back({5, 3});\n"
+            "}"
+        )
+        self.assertIn(
+            "Add a new chip to the end of the list 'chips', with its 'value' set "
+            "to 5 and its 'colour' set to 3.",
+            out,
+        )
+
+    def test_a_list_set_up_with_a_size_still_knows_what_it_holds(self):
+        out = cpp(
+            self.TASK
+            + "void f(void) {\n"
+            "    std::vector<Task> tasks(3);\n"
+            '    tasks.push_back({"Buy milk", false, 1});\n'
+            "}"
+        )
+        self.assertIn("with its 'title' set to the text \"Buy milk\"", out)
+
+    def test_pieces_named_in_the_braces_are_left_exactly_as_written(self):
+        out = cpp(
+            self.TASK
+            + "void f(void) {\n"
+            "    std::vector<Task> tasks;\n"
+            '    tasks.push_back({.title = "x", .done = true, .priority = 2});\n'
+            "}"
+        )
+        self.assertIn('{.title = "x", .done = true, .priority = 2}', out)
+        self.assertNotIn("its 'title' set to", out)
+
+    def test_one_braced_number_is_just_that_number(self):
+        out = cpp(
+            "void f(void) {\n"
+            "    std::vector<int> nums;\n"
+            "    nums.push_back({7});\n"
+            "}"
+        )
+        self.assertIn("Add 7 to the end of the list 'nums'.", out)
+
+    def test_a_braced_list_inside_a_list_is_described_as_a_list(self):
+        out = cpp(
+            "void f(void) {\n"
+            "    std::vector<std::vector<int>> rows;\n"
+            "    rows.push_back({1, 2});\n"
+            "}"
+        )
+        self.assertIn(
+            "Add a new growable list holding 1 and 2 to the end of the list 'rows'.",
+            out,
+        )
+
+    def test_an_unknown_list_keeps_the_honest_fallback(self):
+        out = cpp('void f(void) {\n    things.push_back({"a", 1});\n}')
+        self.assertIn('`{"a", 1}`', out)
+
+
 class TestNeverHangs(unittest.TestCase):
     """The invariant that no input can make translate() crawl or raise."""
 
@@ -1102,6 +1399,21 @@ class TestNeverHangs(unittest.TestCase):
 
     def test_many_braceless_headers_are_fast(self):
         code = "\n".join(["if (a)"] * 3000 + ["x = 1;"])
+        for language in ("c", "cpp"):
+            self._under_a_second(code, language)
+
+    def test_many_look_up_table_declarations_are_fast(self):
+        code = "void f(void) {\n" + "std::map<std::string, int> m;\n" * 3000 + "}"
+        for language in ("c", "cpp"):
+            self._under_a_second(code, language)
+
+    def test_one_huge_line_of_template_openings_is_fast(self):
+        code = "std::map<" * 20000 + "int x = 1;"
+        for language in ("c", "cpp"):
+            self._under_a_second(code, language)
+
+    def test_a_deeply_nested_blueprint_file_is_fast(self):
+        code = "".join(f"struct S{i} {{ int a;\n" for i in range(2000)) + "};" * 2000
         for language in ("c", "cpp"):
             self._under_a_second(code, language)
 

@@ -974,10 +974,47 @@ class TestGoSharedVoice(unittest.TestCase):
         self.assertNotIn("Change 'count' to 'count' minus", out)
         self.assertNotIn("by the value of 'price'", out)
 
-    def test_multiplying_into_a_value_keeps_its_own_wording(self):
+    def test_multiplying_into_a_value_reads_the_same_either_way(self):
         out = go("package main\nfunc main() {\n\ttotal *= 2\n\tn = n * 3\n}")
         self.assertIn("Multiply 'total' by 2.", out)
-        self.assertIn("Change 'n' to 'n' times 3.", out)
+        self.assertIn("Multiply 'n' by 3.", out)
+        self.assertNotIn("Change 'n' to 'n' times", out)
+
+    def test_dividing_into_a_value_reads_the_same_either_way(self):
+        out = go("package main\nfunc main() {\n\ttotal /= 2\n\tn = n / 3\n}")
+        self.assertIn("Divide 'total' by 2.", out)
+        self.assertIn("Divide 'n' by 3.", out)
+        self.assertNotIn("Change 'n' to 'n' divided by", out)
+
+    def test_multiply_and_divide_reach_fields_and_lookup_entries(self):
+        out = go(
+            "package main\n"
+            "func main() {\n"
+            "\tc.Total = c.Total * 2\n"
+            '\tm["k"] = m["k"] / 4\n'
+            "}"
+        )
+        self.assertIn("Multiply 'c.Total' by 2.", out)
+        self.assertIn('Divide the entry stored under "k" in \'m\' by 4.', out)
+
+    def test_a_longer_product_is_not_folded_into_multiply(self):
+        # `total * 3 + 5` multiplies before it adds, and `total / a / b` divides
+        # by both — neither may become "by 3 + 5" or "by 'a' divided by 'b'".
+        out = go(
+            "package main\n"
+            "func main() {\n"
+            "\ttotal = total * 3 + 5\n"
+            "\tn = n / a / b\n"
+            "\tp = other * 3\n"
+            "\tq = 3 * q\n"
+            "}"
+        )
+        self.assertNotIn("Multiply 'total'", out)
+        self.assertNotIn("Divide 'n'", out)
+        self.assertNotIn("Multiply 'p'", out)
+        self.assertNotIn("Multiply 'q'", out)
+        self.assertIn("'n' divided by 'a' divided by 'b'", out)
+        self.assertIn("'other' times 3", out)
 
     def test_break_out_of_a_loop_and_break_out_of_a_switch_differ(self):
         out = go(

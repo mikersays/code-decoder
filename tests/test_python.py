@@ -625,6 +625,43 @@ class TestPythonTranslator(unittest.TestCase):
         self.assertIn("increase its own 'balance' by 'earned'", low)
         self.assertNotIn("'total' plus 'price'", low)
 
+    def test_self_multiplication_reads_as_a_multiply(self):
+        out = decode(
+            """
+            total = 1
+            total = total * 3
+            total *= 3
+            total = total / 2
+            total /= 2
+            self.rate = self.rate * 3
+            rates["vat"] = rates["vat"] / 2
+            """
+        )
+        self.assertEqual(out.count("Multiply 'total' by 3."), 2)
+        self.assertEqual(out.count("Divide 'total' by 2."), 2)
+        self.assertIn("Multiply its own 'rate' by 3.", out)
+        self.assertIn(
+            'Divide the value stored under the label "vat" in \'rates\' by 2.', out
+        )
+        self.assertNotIn("'total' times 3", out)
+
+    def test_a_longer_product_is_not_folded_into_multiply(self):
+        # `total * 3 + 5` multiplies before it adds, and `total / a / b` divides
+        # by both — neither is "by 3 plus 5" or "by 'a' divided by 'b'".
+        out = decode(
+            """
+            total = 1
+            total = total * 3 + 5
+            n = n / a / b
+            p = other * 3
+            q = 3 * q
+            """
+        )
+        self.assertNotIn("Multiply", out)
+        self.assertNotIn("Divide", out)
+        self.assertIn("'n' divided by 'a' divided by 'b'", out)
+        self.assertIn("'other' times 3", out)
+
     def test_break_and_continue_wording_matches_the_other_languages(self):
         out = decode(
             """
@@ -687,6 +724,106 @@ class TestPythonTranslator(unittest.TestCase):
             "do the following:",
             low,
         )
+
+    def test_not_stored_as_a_value_does_not_stutter(self):
+        out = decode(
+            """
+            x = not ready
+            y = not self.items
+            z = not len(rows)
+            print(not done)
+            """
+        )
+        low = out.lower()
+        self.assertNotIn("set it to it is not the case that", low)
+        self.assertNotIn("it is not the case that", low)
+        self.assertIn("set it to whether 'ready' is empty or zero", low)
+        self.assertIn("set it to whether its own 'items' is empty or zero", low)
+        self.assertIn(
+            "set it to whether how many items are in 'rows' is zero", low
+        )
+        self.assertIn("display whether 'done' is empty or zero on the screen", low)
+
+    def test_not_handed_back_as_an_answer_reads_as_a_question(self):
+        out = decode(
+            """
+            def is_free(seat):
+                return not seat.taken
+            """
+        )
+        low = out.lower()
+        self.assertIn(
+            "hand back the answer: whether the 'taken' belonging to 'seat' "
+            "is empty or zero",
+            low,
+        )
+
+    def test_not_of_a_comparison_stored_as_a_value_says_the_opposite(self):
+        out = decode(
+            """
+            a = not (x == y)
+            b = not (x != y)
+            c = not (n <= 3)
+            d = not (n >= 3)
+            e = not (k in seen)
+            f = not (v is None)
+            """
+        )
+        low = out.lower()
+        self.assertIn("set it to whether 'x' is not equal to 'y'", low)
+        self.assertIn("set it to whether 'x' is equal to 'y'", low)
+        self.assertIn("set it to whether 'n' is more than 3", low)
+        self.assertIn("set it to whether 'n' is less than 3", low)
+        self.assertIn("set it to whether 'k' is not one of the items in 'seen'", low)
+        self.assertIn("set it to whether 'v' is not exactly nothing", low)
+
+    def test_not_of_a_constant_stored_as_a_value_is_folded(self):
+        out = decode("a = not True\nb = not 0")
+        low = out.lower()
+        self.assertIn("set it to false", low)
+        self.assertIn("set it to true", low)
+
+    def test_double_not_never_reads_as_a_double_negative(self):
+        out = decode(
+            """
+            x = not not ready
+            if not not ready:
+                pass
+            """
+        )
+        low = out.lower()
+        self.assertNotIn("not the case that it is not the case", low)
+        self.assertIn("set it to whether 'ready' is not empty or zero", low)
+        self.assertIn("if 'ready' is not empty or zero, then:", low)
+
+    def test_not_of_an_and_or_test_stored_as_a_value_stays_grouped(self):
+        out = decode("flag = not (a or b)\nother = not a or b")
+        low = out.lower()
+        self.assertIn(
+            "set it to the opposite of whether ('a' is not empty or zero "
+            "or 'b' is not empty or zero)",
+            low,
+        )
+        # The two programs mean opposite things and must not read the same.
+        self.assertIn("set it to (whether 'a' is empty or zero) or 'b'", low)
+
+    def test_not_used_as_a_test_keeps_its_wording(self):
+        out = decode(
+            """
+            if not ready:
+                pass
+            if not (a == b):
+                pass
+            while not done:
+                pass
+            assert not errors
+            """
+        )
+        low = out.lower()
+        self.assertIn("if 'ready' is empty or zero, then:", low)
+        self.assertIn("if it is not the case that 'a' is equal to 'b', then:", low)
+        self.assertIn("as long as 'done' is empty or zero", low)
+        self.assertIn("double-check that 'errors' is empty or zero", low)
 
     def test_autodetection_picks_python(self):
         snippet = textwrap.dedent(

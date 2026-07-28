@@ -1480,7 +1480,7 @@ class _Walker:
                 target = code[:pos].strip()
                 value = code[pos + len(op) :].strip()
                 if self._TARGET_PART.match(_mask(target)) and value:
-                    if op in ("+=", "-="):
+                    if op in ("+=", "-=", "*=", "/="):
                         return self._grow_sentence(target, op[0], value)
                     return verb.format(t=self._target(target), v=self._expr(value))
         pos = _find_top(masked, "||=")
@@ -1555,8 +1555,15 @@ class _Walker:
             return f"the entry labeled {self._expr(key)} in {base}"
         return quote(target)
 
+    _SELF_OP_VERBS = {
+        "+": "Increase",
+        "-": "Decrease",
+        "*": "Multiply",
+        "/": "Divide",
+    }
+
     def _grow_sentence(self, target, op, added):
-        """One verb for a value that grows into itself, whichever way the code
+        """One verb for a value that changes into itself, whichever way the code
         writes it (`total += x`, `total = total + x`). Text and lists are not
         'increased' — they get something stuck on the end."""
         added = added.strip()
@@ -1566,23 +1573,32 @@ class _Walker:
         )
         if op == "+" and (tacked_on or self.kinds.get(target.strip()) == "list"):
             return f"Add {self._expr(added)} onto the end of {self._target(target)}."
-        verb = "Increase" if op == "+" else "Decrease"
-        return f"{verb} {self._target(target)} by {self._expr(added)}."
+        return (
+            f"{self._SELF_OP_VERBS[op]} {self._target(target)} by "
+            f"{self._expr(added)}."
+        )
 
     def _accumulation(self, target, value, masked_v):
         """`total = total + price` restates the code; what it *means* is
-        'Increase total by price'. Only the very first top-level + or - can be
-        read this way, and only a `+` may be followed by more of them:
-        `total - a + b` is not 'decrease total by a plus b'."""
+        'Increase total by price'. `total = total * 3` is 'Multiply total by 3'
+        the same way. Only the very first top-level + - * or / can be read this
+        way, and only a `+` may be followed by more of them: `total - a + b` is
+        not 'decrease total by a plus b', and `total * 3 + 5` multiplies before
+        it adds, so it is not 'multiply total by 3 + 5' either."""
         for i, ch in _scan(masked_v):
-            if ch not in "+-":
+            if ch not in "+-*/":
                 continue
             if masked_v[i + 1 : i + 2] in ("=", ">"):
                 return None
+            if ch == "*" and masked_v[i + 1 : i + 2] == "*":
+                return None  # `total ** 2` raises to a power, a different sum
             left, added = value[:i].strip(), value[i + 1 :].strip()
             if left != target.strip() or not added:
                 return None
-            if ch == "-" and any(c in "+-" for _, c in _scan(_mask(added))):
+            # A `-` must not swallow another sum; times and divided-by must not
+            # swallow any further arithmetic at all.
+            blockers = "+-" if ch == "-" else "+-*/%"
+            if ch != "+" and any(c in blockers for _, c in _scan(_mask(added))):
                 return None
             return self._grow_sentence(target, ch, added)
         return None

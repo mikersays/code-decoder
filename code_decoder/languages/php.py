@@ -1453,6 +1453,168 @@ def _join_continuations(code: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# blocks squeezed onto a single line
+# ---------------------------------------------------------------------------
+
+# Only lines that begin with a block-opening keyword are ever taken apart, so
+# a `{` belonging to an expression — a `match (...) { ... }` answer table, an
+# array, a set of instructions stored in a value — is left exactly as it was.
+_BLOCK_HEAD_RE = re.compile(
+    r"^\}?\s*"
+    r"(?:(?:final|abstract|readonly|public|private|protected|static)\s+)*"
+    r"(?:class|interface|trait|function|if|elseif|else|for|foreach|while"
+    r"|do|try|catch|finally|switch)\b"
+)
+# `enum` is deliberately absent: nothing here reads a list of named choices
+# yet, so one is left quoted whole rather than chopped into pieces that each
+# say nothing.
+_CLASS_HEAD_RE = re.compile(
+    r"^(?:(?:final|abstract|readonly)\s+)*(?:class|interface|trait)\b"
+)
+# a closing brace that belongs with whatever follows it on the same line
+_STICKS_TO_CLOSE_RE = re.compile(r"^(?:else\s+if|elseif|else|catch|finally)\b")
+_DO_WHILE_TAIL_RE = re.compile(r"^while\s*\(.*\)\s*;?\s*$")
+# Hand-written PHP never squeezes hundreds of blocks onto one line; beyond
+# this the line is machine-made or scrambled, and taking it apart would only
+# turn one unreadable line into thousands of them.
+_MAX_INLINE_BLOCKS = 200
+
+
+def _comment_start(masked: str) -> int:
+    """Where a trailing ``//`` or ``#`` note begins, or -1 (``#[`` is not one)."""
+    ci = masked.find("//")
+    hm = re.search(r"#(?!\[)", masked)
+    hi = hm.start() if hm else -1
+    if ci == -1:
+        return hi
+    if hi == -1:
+        return ci
+    return min(ci, hi)
+
+
+def _block_shape(masked: str) -> tuple[bool, bool]:
+    """Report ``(has a block inside a block, opens a block that also closes)``.
+
+    Braces sitting inside ``(`` or ``[`` are not blocks at all, so they are
+    stepped over — and if one turns up there the line is left alone entirely.
+    """
+    depth = round_ = 0
+    nested = closed = False
+    for ch in masked:
+        if ch in "([":
+            round_ += 1
+        elif ch in ")]":
+            round_ = max(round_ - 1, 0)
+        elif round_:
+            if ch in "{}":
+                return False, False
+        elif ch == "{":
+            if depth:
+                nested = True
+            depth += 1
+        elif ch == "}":
+            if depth:
+                closed = True
+            depth = max(depth - 1, 0)
+    return nested, closed
+
+
+def _explode_one_line_blocks(code: str) -> str:
+    """Give every block written on one line its own lines again.
+
+    ``class C { public function h($a) { return $a; } }`` is ordinary PHP for a
+    small holder, but read as a single line there is nowhere to put the steps
+    it contains, so the whole class used to be quoted verbatim and nothing
+    about it was explained. Writing it out as
+
+    .. code-block:: text
+
+        class C {
+        public function h($a) {
+        return $a;
+        }
+        }
+
+    hands it to exactly the same reading as the spelled-out form. Only two
+    shapes are pulled apart: a block holding another block, and a blueprint
+    whose whole body shares its line. A lone one-line body such as
+    ``while ($i < 3) { echo $i; }`` is already folded into its heading as one
+    flowing sentence, which reads better, so it is left alone.
+    """
+    out: list[str] = []
+    for raw in code.splitlines():
+        out.extend(_split_one_line_block(raw))
+    return "\n".join(out)
+
+
+def _split_one_line_block(raw: str) -> list[str]:
+    stripped = raw.strip()
+    if "{" not in stripped or not _BLOCK_HEAD_RE.match(stripped):
+        return [raw]
+    masked = _mask(stripped)
+    if masked.count("{") > _MAX_INLINE_BLOCKS:
+        return [raw]
+    note = ""
+    at = _comment_start(masked)
+    if at != -1:
+        note = stripped[at:]
+        stripped = stripped[:at].rstrip()
+        masked = masked[:at].rstrip()
+    nested, closed = _block_shape(masked)
+    class_body = bool(_CLASS_HEAD_RE.match(stripped)) and closed
+    if not (nested or class_body):
+        return [raw]
+    indent = raw[: len(raw) - len(raw.lstrip())]
+    parts: list[str] = []
+    buf = ""
+    round_ = 0
+    i, n = 0, len(stripped)
+    while i < n:
+        ch = masked[i]
+        if ch in "([":
+            round_ += 1
+        elif ch in ")]":
+            round_ = max(round_ - 1, 0)
+        if round_ or ch not in "{}":
+            buf += stripped[i]
+            i += 1
+            continue
+        if ch == "{":
+            parts.append((buf + stripped[i]).strip())
+            buf = ""
+            i += 1
+            continue
+        # a closing brace: what came before it is a step of its own
+        if buf.strip():
+            parts.append(buf.strip())
+        buf = ""
+        j = i + 1
+        while j < n and masked[j] in " \t":
+            j += 1
+        rest = masked[j:]
+        if _STICKS_TO_CLOSE_RE.match(rest) or _DO_WHILE_TAIL_RE.match(rest):
+            buf = "} "        # `} else {`, `} catch (...) {`, `} while (...);`
+            i = j
+            continue
+        close = "}"
+        if j < n and masked[j] in ";,":
+            close = "}" + stripped[j]
+            j += 1
+        parts.append(close)
+        i = j
+    if buf.strip():
+        parts.append(buf.strip())
+    if not parts:  # pragma: no cover - defensive
+        return [raw]
+    # A note written at the end of the line was about the whole block, so it
+    # goes above it: left on the opening line it would be read as the first
+    # thing inside, ahead of the steps that really are.
+    if note:
+        parts.insert(0, note)
+    return [indent + p for p in parts]
+
+
+# ---------------------------------------------------------------------------
 # which blueprints list values of their own
 # ---------------------------------------------------------------------------
 
@@ -1554,7 +1716,8 @@ class PhpTranslator(Translator):
         # header line — PSR-12, the standard PHP style, puts every class and
         # function brace there, and left alone it reads as a step of its own.
         for clean in (_flatten_block_comments, _collapse_heredocs, _strip_tags,
-                      join_wrapped_lines, _join_continuations):
+                      join_wrapped_lines, _join_continuations,
+                      _explode_one_line_blocks):
             try:
                 text = clean(text)
             except Exception:  # pragma: no cover - defensive

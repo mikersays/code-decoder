@@ -290,10 +290,19 @@ class TestBashCommandsAndPlumbing(unittest.TestCase):
         self.assertIn("stop the whole script", low)
 
     def test_redirection_to_file_and_append(self):
+        # a redirected echo never reaches the screen, so the sentence has to
+        # open with the file — a reader who stops halfway must not be misled
         out = bash('echo "start" > log.txt\necho "more" >> log.txt')
         low = out.lower()
-        self.assertIn("saving whatever it prints into the file 'log.txt'", low)
-        self.assertIn("adding whatever it prints onto the end of the file 'log.txt'", low)
+        self.assertIn(
+            "write the message \"start\" into the file 'log.txt' "
+            "(replacing anything already there)",
+            low,
+        )
+        self.assertIn(
+            "add the message \"more\" onto the end of the file 'log.txt'", low
+        )
+        self.assertNotIn("on the screen", low)
 
     def test_dev_null_silencing(self):
         out = bash("ping -c 1 example.com > /dev/null 2>&1")
@@ -923,8 +932,51 @@ class TestBashSharedVoice(unittest.TestCase):
             "Increase 'count' by 1.", bash("count=0\n((count = count + 1))")
         )
 
-    def test_multiplying_into_itself_keeps_its_own_wording(self):
-        self.assertIn("'total' times 2", bash("total=1\ntotal=$((total * 2))"))
+    def test_multiplying_into_itself_reads_as_multiply(self):
+        out = bash("total=1\ntotal=$((total * 2))")
+        self.assertIn("Multiply 'total' by 2.", out)
+        self.assertNotIn("'total' times 2", out)
+
+    def test_dividing_into_itself_reads_as_divide(self):
+        out = bash("total=8\ntotal=$((total / 2))")
+        self.assertIn("Divide 'total' by 2.", out)
+        self.assertNotIn("'total' divided by 2", out)
+
+    def test_multiply_and_divide_match_their_compound_forms(self):
+        out = bash(
+            "total=1\n"
+            "total=$((total * 3))\n"
+            "((total *= 3))\n"
+            "total=$((total / 3))\n"
+            "((total /= 3))\n"
+        )
+        self.assertEqual(out.count("Multiply 'total' by 3."), 2)
+        self.assertEqual(out.count("Divide 'total' by 3."), 2)
+
+    def test_multiplying_reads_the_same_through_a_dollar_reference(self):
+        out = bash("total=1\ntotal=$(($total * 3))\ntotal=$((${total} / 2))")
+        self.assertIn("Multiply 'total' by 3.", out)
+        self.assertIn("Divide 'total' by 2.", out)
+
+    def test_arithmetic_block_assignment_also_reads_as_multiply(self):
+        self.assertIn(
+            "Multiply 'total' by 3.", bash("total=1\n((total = total * 3))")
+        )
+
+    def test_multiplying_something_else_is_not_folded_into_multiply(self):
+        out = bash("total=1\nother=2\ntotal=$((other * 3))")
+        self.assertNotIn("Multiply 'total'", out)
+        self.assertIn("'other' times 3", out)
+
+    def test_a_longer_product_is_not_folded_into_multiply(self):
+        # `total * 3 + 5` multiplies before it adds, and `total / a / b` divides
+        # by both — neither is "by 3 + 5" or "by 'a' divided by 'b'".
+        out = bash("total=1\ntotal=$((total * 3 + 5))")
+        self.assertNotIn("Multiply 'total'", out)
+        self.assertIn("`total * 3 + 5`", out)
+        out = bash("total=1\ntotal=$((total / a / b))")
+        self.assertNotIn("Divide 'total'", out)
+        self.assertIn("'total' divided by 'a' divided by 'b'", out)
 
     def test_a_longer_sum_is_not_folded_into_increase(self):
         out = bash("total=0\ntotal=$((total - a + b))")
@@ -963,6 +1015,303 @@ class TestBashPathologicalInput(unittest.TestCase):
 
     def test_stacked_block_redirects_finish_quickly(self):
         self.assertIn("plain English", bash("done " + "> a.txt " * 3000))
+
+    def test_a_wall_of_unclosed_loops_does_not_stall_the_look_ahead(self):
+        # each `for` looks ahead for its own `done`; the shared budget keeps
+        # that from turning into a crawl
+        code = "for i in 1; do\n" * 2000 + "done | sort\n"
+        self.assertIn("plain English", bash(code))
+
+
+class TestBashRedirectedOutputLeadsWithItsDestination(unittest.TestCase):
+    """A redirected command never prints on the screen, so the sentence must
+    open with where the text really goes — not correct itself halfway."""
+
+    def test_append_opens_with_the_file(self):
+        out = bash('echo "$line" >> "$tmp"')
+        self.assertIn(
+            "Add the message \"___\" onto the end of the file named in 'tmp'", out
+        )
+        self.assertIn("filling the blank in with the value of 'line'", out)
+        self.assertNotIn("on the screen", out)
+
+    def test_overwrite_opens_with_the_file(self):
+        out = bash('echo "hi" > out.txt')
+        self.assertIn(
+            "Write the message \"hi\" into the file 'out.txt' (replacing "
+            "anything already there)",
+            out,
+        )
+        self.assertNotIn("on the screen", out)
+
+    def test_dev_null_says_thrown_away_rather_than_shown(self):
+        out = bash('echo "hi" >/dev/null')
+        self.assertIn('Throw the message "hi" away instead of showing it', out)
+        self.assertNotIn("on the screen", out)
+
+    def test_both_streams_to_one_file_from_a_printing_command(self):
+        out = bash('echo "hi" &> all.log')
+        self.assertIn("complaints and all", out)
+        self.assertIn("'all.log'", out)
+        self.assertNotIn("on the screen", out)
+
+    def test_complaints_only_redirect_still_reaches_the_screen(self):
+        # `2>` moves the complaints; the normal message really does still show
+        out = bash('echo "hi" 2> err.log')
+        self.assertIn('Display the message "hi" on the screen', out)
+        self.assertIn("saving any complaints it prints into the file 'err.log'", out)
+
+    def test_error_message_redirect_still_reaches_the_screen(self):
+        out = bash('echo "oops" >&2')
+        self.assertIn("on the screen", out)
+        self.assertIn("as an error message", out)
+
+    def test_file_contents_copied_into_a_file_opens_with_the_file(self):
+        out = bash("cat notes.txt > copy.txt")
+        self.assertIn(
+            "Write the entire contents of the file 'notes.txt' into the file "
+            "'copy.txt'",
+            out,
+        )
+        self.assertNotIn("on the screen", out)
+
+    def test_listing_and_sorting_into_a_file_do_not_claim_the_screen(self):
+        out = bash("ls > list.txt\nsort names.txt > sorted.txt")
+        self.assertNotIn("on the screen", out)
+        self.assertNotIn("display them", out)
+        self.assertIn("Make a list of the files in the current folder", out)
+        self.assertIn("saving whatever it prints into the file 'list.txt'", out)
+        self.assertIn("saving whatever it prints into the file 'sorted.txt'", out)
+
+    def test_searching_into_a_file_neither_displays_nor_passes_on(self):
+        out = bash('grep "error" log.txt > found.txt')
+        self.assertIn(
+            'Search the file \'log.txt\' and pick out every line containing '
+            'the text "error"',
+            out,
+        )
+        self.assertIn("saving whatever it prints into the file 'found.txt'", out)
+        self.assertNotIn("display", out.lower())
+
+    def test_counting_lines_into_a_file_does_not_claim_the_screen(self):
+        out = bash("wc -l notes.txt > count.txt")
+        self.assertIn("Count how many lines the file 'notes.txt' holds", out)
+        self.assertNotIn("display the count", out)
+
+    def test_a_block_of_text_written_into_a_file_opens_with_the_file(self):
+        out = bash("cat <<EOF > notes.txt\nhello\nEOF")
+        self.assertIn(
+            "Write the block of text written on the lines just below (down to "
+            "the line that says EOF) into the file 'notes.txt'",
+            out,
+        )
+        self.assertNotIn("on the screen", out)
+
+    def test_a_block_of_text_added_to_a_file_opens_with_the_file(self):
+        out = bash("cat <<EOF >> log.txt\nhello\nEOF")
+        self.assertIn("onto the end of the file 'log.txt'", out)
+        self.assertNotIn("on the screen", out)
+
+    def test_a_plain_block_of_text_still_reaches_the_screen(self):
+        out = bash("cat <<EOF\nhello\nEOF")
+        self.assertIn("on the screen", out)
+
+    def test_appending_to_dev_null_hides_the_output_and_eats_no_arrow(self):
+        out = bash('echo "hi" >> /dev/null')
+        self.assertIn('Throw the message "hi" away instead of showing it', out)
+        self.assertNotIn('"hi >"', out)
+        self.assertNotIn("on the screen", out)
+
+    def test_appending_complaints_to_dev_null_hides_only_complaints(self):
+        out = bash("mycmd 2>> /dev/null")
+        self.assertIn("hiding any complaints it prints", out)
+        self.assertNotIn("`mycmd 2>`", out)
+
+    def test_an_unknown_command_keeps_its_plain_trailing_clause(self):
+        # nothing here ever claimed the screen, so the old wording still fits
+        out = bash("mycmd >> out.txt")
+        self.assertIn("Run the program 'mycmd'", out)
+        self.assertIn("adding whatever it prints onto the end of the file "
+                      "'out.txt'", out)
+
+
+class TestBashLoopWithItsWholeOutputDiverted(unittest.TestCase):
+    """`done | cmd` / `done > file` covers every step inside the loop, so the
+    steps inside must not claim the screen either."""
+
+    def test_echo_inside_a_piped_loop_is_handed_on_not_shown(self):
+        out = bash(
+            """
+            for f in *.txt; do
+              echo "$f"
+            done | sort
+            """
+        )
+        self.assertNotIn("on the screen", out)
+        self.assertIn(
+            'Hand the message "___" on to the next command instead of the '
+            "screen",
+            out,
+        )
+        self.assertIn("Take everything the steps above print", out)
+
+    def test_echo_inside_a_loop_redirected_to_a_file_is_not_shown(self):
+        out = bash(
+            """
+            for i in 1 2 3; do
+              echo "$i"
+            done > numbers.txt
+            """
+        )
+        self.assertNotIn("on the screen", out)
+        self.assertIn('Send the message "___" out, but not to the screen', out)
+        self.assertIn(
+            "Everything the steps above print is saved into the file "
+            "'numbers.txt'",
+            out,
+        )
+
+    def test_body_of_a_loop_nested_inside_a_piped_loop_is_also_silent(self):
+        out = bash(
+            """
+            for a in 1 2; do
+              for b in 3 4; do
+                echo "$a$b"
+              done
+            done | uniq
+            """
+        )
+        self.assertNotIn("on the screen", out)
+        self.assertIn("on to the next command", out)
+
+    def test_loop_written_on_one_line_still_silences_its_body(self):
+        out = bash('for f in a b; do echo "$f"; done | wc -l')
+        self.assertNotIn("on the screen", out)
+        self.assertIn("on to the next command", out)
+
+    def test_two_nested_loops_written_on_one_line_find_the_right_closer(self):
+        out = bash("for a in 1; do for b in 2; do echo x; done; done | sort")
+        self.assertNotIn("on the screen", out)
+        self.assertIn("on to the next command", out)
+
+    def test_a_plain_loop_beside_a_piped_one_keeps_its_screen_wording(self):
+        out = bash(
+            'for a in 1; do echo "x"; done; for b in 2; do echo "y"; done | sort'
+        )
+        self.assertIn('Display the message "x" on the screen', out)
+        self.assertIn('Hand the message "y" on to the next command', out)
+
+    def test_only_the_loops_complaints_redirected_leaves_the_screen_alone(self):
+        out = bash(
+            """
+            for f in a b; do
+              echo "$f"
+            done 2> err.log
+            """
+        )
+        self.assertIn("on the screen", out)
+        self.assertIn(
+            "Any complaints the steps above print are saved into the file "
+            "'err.log'",
+            out,
+        )
+
+    def test_loop_output_sent_to_the_error_stream_still_reaches_the_screen(self):
+        out = bash("for f in a b; do\n  echo x\ndone >&2")
+        self.assertIn("on the screen", out)
+
+    def test_a_loop_that_never_closes_keeps_the_plain_wording(self):
+        # nothing to look ahead to: better plain than wrong
+        out = bash("for f in a b; do\n  echo x")
+        self.assertIn("on the screen", out)
+
+    def test_steps_after_a_piped_loop_reach_the_screen_again(self):
+        out = bash('for f in a b; do echo x; done | sort\necho "after"')
+        self.assertIn('Display the message "after" on the screen', out)
+
+    def test_a_plain_loop_still_prints_on_the_screen(self):
+        out = bash('for x in a b; do\n  echo "plain"\ndone')
+        self.assertIn('Display the message "plain" on the screen', out)
+
+    def test_body_of_a_piped_if_does_not_claim_the_screen(self):
+        out = bash('if true; then\n  echo "hi"\nfi | sort')
+        self.assertNotIn("on the screen", out)
+        self.assertIn('Hand the message "hi" on to the next command', out)
+        self.assertIn("Take everything the steps above print", out)
+
+    def test_body_of_a_piped_case_does_not_claim_the_screen(self):
+        out = bash('case "$x" in\n  a) echo "hi";;\nesac | sort')
+        self.assertNotIn("on the screen", out)
+        self.assertIn("on to the next command", out)
+
+    def test_body_of_a_grouped_block_written_to_a_file_is_not_shown(self):
+        out = bash("{ echo one; } >> combined.txt")
+        self.assertNotIn("on the screen", out)
+        self.assertIn('Send the text "one" out, but not to the screen', out)
+        self.assertIn(
+            "Everything the steps above print is added onto the end of the "
+            "file 'combined.txt'",
+            out,
+        )
+
+    def test_a_function_defined_inside_a_piped_loop_is_counted_correctly(self):
+        # the `}` closing the function must not be mistaken for the loop's own
+        out = bash(
+            """
+            for i in 1; do
+              f() { echo "x"; }
+              f
+            done | sort
+            """
+        )
+        self.assertNotIn("on the screen", out)
+        self.assertIn("Take everything the steps above print", out)
+
+    def test_a_brace_on_its_own_line_belongs_to_the_function_header(self):
+        out = bash(
+            """
+            for i in 1; do
+              f()
+              {
+                echo "x"
+              }
+              f
+            done | sort
+            """
+        )
+        self.assertNotIn("on the screen", out)
+        self.assertIn("Take everything the steps above print", out)
+
+    def test_the_command_after_a_piped_block_still_reaches_the_screen(self):
+        # `sort` is the last link, so its own output really is shown
+        out = bash('if true; then\n  echo "hi"\nfi | sort')
+        self.assertIn("arrange the lines of its input in order and display them",
+                      out)
+
+
+class TestBashKeepsTheProgramsOwnSpacing(unittest.TestCase):
+    """Spaces inside quoted text belong to the program, not to us."""
+
+    def test_echo_keeps_leading_spaces(self):
+        out = bash('echo "  indented line"')
+        self.assertIn('"  indented line"', out)
+
+    def test_printf_keeps_the_leading_spaces_of_its_pattern(self):
+        out = bash('printf "  %s\\n" "$name"')
+        self.assertIn('"  [the value of \'name\']"', out)
+
+    def test_printf_keeps_runs_of_spaces_between_the_pieces(self):
+        out = bash('printf "%s:  %s\\n" "$a" "$b"')
+        self.assertIn(":  [the value of 'b']", out)
+
+    def test_printf_with_no_fill_ins_keeps_its_spacing(self):
+        out = bash('printf "  plain  text\\n"')
+        self.assertIn('"  plain  text"', out)
+
+    def test_printf_still_drops_the_gap_a_trailing_line_break_leaves(self):
+        out = bash('printf "Total: %d items\\n" "$count"')
+        self.assertIn('items"', out)
+        self.assertNotIn("itemsn", out)
 
 
 if __name__ == "__main__":

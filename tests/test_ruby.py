@@ -530,6 +530,54 @@ class TestRubySharedWording(unittest.TestCase):
         self.assertIn("Increase 'total' by 'price'.", short)
         self.assertEqual(short, long_)
 
+    def test_value_scaled_into_itself_is_a_multiply(self):
+        out = rb("total = 0\ntotal = total * 3\n")
+        self.assertIn("Multiply 'total' by 3.", out)
+        self.assertNotIn("Change 'total' to", out)
+        self.assertNotIn("'total' times 3", out)
+
+    def test_value_scaled_into_itself_can_be_a_divide(self):
+        out = rb("total = 8\ntotal = total / 2\n")
+        self.assertIn("Divide 'total' by 2.", out)
+        self.assertNotIn("'total' divided by 2", out)
+
+    def test_compound_and_longhand_scaling_read_the_same(self):
+        short = rb("total = 0\ntotal *= 3\n")
+        long_ = rb("total = 0\ntotal = total * 3\n")
+        self.assertIn("Multiply 'total' by 3.", short)
+        self.assertEqual(short, long_)
+        short = rb("total = 0\ntotal /= 3\n")
+        long_ = rb("total = 0\ntotal = total / 3\n")
+        self.assertIn("Divide 'total' by 3.", short)
+        self.assertEqual(short, long_)
+
+    def test_multiply_and_divide_reach_object_values_and_entries(self):
+        out = rb('@total = @total * 3\nrates["vat"] = rates["vat"] / 2\n')
+        self.assertIn("Multiply this object's own 'total' by 3.", out)
+        self.assertIn('Divide the entry labeled the text "vat" in \'rates\' by 2.', out)
+
+    def test_a_longer_product_is_not_folded_into_multiply(self):
+        # `total * 3 + 5` multiplies before it adds, and `total / a / b` divides
+        # by both — neither is "by 3 plus 5" or "by 'a' divided by 'b'".
+        out = rb("total = 0\ntotal = total * 3 + 5\n")
+        self.assertNotIn("Multiply 'total'", out)
+        out = rb("total = 0\ntotal = total / a / b\n")
+        self.assertNotIn("Divide 'total'", out)
+        self.assertIn("Change 'total' to 'total' divided by 'a' divided by 'b'.", out)
+
+    def test_raising_to_a_power_is_not_read_as_a_multiply(self):
+        out = rb("total = 2\ntotal = total ** 3\n")
+        self.assertNotIn("Multiply 'total'", out)
+        self.assertIn("raised to the power of 3", out)
+
+    def test_scaling_something_else_keeps_the_ordinary_wording(self):
+        out = rb("total = 0\ntotal = other * 3\n")
+        self.assertNotIn("Multiply", out)
+        self.assertIn("Change 'total' to 'other' times 3.", out)
+        out = rb("total = 0\ntotal = 3 * total\n")
+        self.assertNotIn("Multiply", out)
+        self.assertIn("Change 'total' to 3 times 'total'.", out)
+
     def test_text_growth_is_added_onto_the_end(self):
         out = rb('label = "a"\nlabel = label + "b"\n')
         self.assertIn('Add the text "b" onto the end of \'label\'.', out)
