@@ -44,7 +44,7 @@ class Explanation:
 
     def add(self, depth: int, text: str) -> None:
         """Add one step at the given nesting depth (0 = top level)."""
-        text = " ".join(str(text).split())
+        text = _tidy_spacing(str(text))
         if text:
             self._steps.append((max(int(depth), 0), text))
 
@@ -72,6 +72,39 @@ class Explanation:
 
     def __str__(self) -> str:
         return self.render()
+
+
+#: Spans whose spacing is the program's, not ours: quoted text the program
+#: prints, and code quoted verbatim in backticks.
+_VERBATIM_SPAN = re.compile(r'"[^"\n]*"|`[^`\n]*`')
+
+
+def _tidy_spacing(text: str) -> str:
+    """Tidy the spacing of a sentence without touching what it quotes.
+
+    Sentences are normalised to single spaces, but a run of spaces inside
+    quoted text belongs to the program being explained — collapsing it would
+    misreport what the program prints.
+    """
+
+    def squeeze(part: str) -> str:
+        if not part:
+            return ""
+        middle = " ".join(part.split())
+        if not middle:
+            return " "
+        lead = " " if part[:1].isspace() else ""
+        trail = " " if part[-1:].isspace() else ""
+        return lead + middle + trail
+
+    pieces: list[str] = []
+    at = 0
+    for match in _VERBATIM_SPAN.finditer(text):
+        pieces.append(squeeze(text[at : match.start()]))
+        pieces.append(re.sub(r"[\t\r\n]+", " ", match.group(0)))
+        at = match.end()
+    pieces.append(squeeze(text[at:]))
+    return "".join(pieces).strip()
 
 
 def _letter_label(n: int) -> str:
@@ -206,6 +239,10 @@ def _open_brackets(line: str) -> int:
     return sum(text.count(c) for c in "([") - sum(text.count(c) for c in ")]")
 
 
+#: A line that carries on the previous one's method chain.
+_CONTINUES_A_CHAIN = re.compile(r"(\?\.|->|::|\.)(?![.\d])")
+
+
 def _holds_a_block(line: str) -> bool:
     """True if ``{`` appears anywhere but the very end — i.e. this text wraps a
     body of its own rather than just a wrapped signature or call."""
@@ -233,13 +270,30 @@ def join_wrapped_lines(code: str, max_join: int = 24) -> str:
             continue
         pending = _open_brackets(line)
         joined, cursor, used = line, i, 0
-        while pending > 0 and cursor + 1 < total and used < max_join:
-            cursor += 1
-            used += 1
-            nxt = lines[cursor].strip()
-            if nxt:
-                joined = joined.rstrip() + " " + nxt
-                pending += _open_brackets(nxt)
+        while used < max_join:
+            if pending > 0:
+                if cursor + 1 >= total:
+                    break
+                cursor += 1
+                used += 1
+                nxt = lines[cursor].strip()
+                if nxt:
+                    joined = joined.rstrip() + " " + nxt
+                    pending += _open_brackets(nxt)
+                continue
+            # A chain continued on the next line (`.map(…)`, `->where(…)`) is
+            # one statement; left split, its head reads as the whole value.
+            look = cursor + 1
+            while look < total and not lines[look].strip():
+                look += 1
+            if look >= total or joined.rstrip()[-1:] in ";{}":
+                break
+            follow = lines[look].strip()
+            if not _CONTINUES_A_CHAIN.match(follow):
+                break
+            joined = joined.rstrip() + follow
+            pending += _open_brackets(follow)
+            cursor, used = look, used + 1
         if used and (pending > 0 or _holds_a_block(joined)):
             # Never balanced, or the brackets wrap a block of their own (a
             # callback body, an object literal): joining would bury real steps
