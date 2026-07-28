@@ -454,6 +454,129 @@ class TestGoRegressions(unittest.TestCase):
         )
         self.assertIn("[bracketed]", out)
 
+    def test_one_line_func_body_is_explained_not_reported_as_return_type(self):
+        out = go("func greet(n string) { fmt.Println(n) }")
+        low = out.lower()
+        self.assertIn("define a set of instructions called 'greet'", low)
+        self.assertIn("display the value of 'n' on the screen", low)
+        self.assertNotIn("hands back", low)
+        self.assertNotIn("fmt.println(n) }", low)
+
+    def test_one_line_method_reports_real_return_type_and_body(self):
+        out = go("func (r Rect) Area() float64 { return r.W * r.H }")
+        low = out.lower()
+        self.assertIn("hands back a number (it can have decimals)", low)
+        self.assertIn("hand back 'r.w' times 'r.h' as the answer", low)
+        self.assertNotIn("{ return", low)
+
+    def test_one_line_func_with_several_steps_lists_each_step(self):
+        out = go("func reset(c *Counter) { c.n = 0; c.name = \"\" }")
+        low = out.lower()
+        self.assertIn("change 'c.n' to 0", low)
+        self.assertIn("change 'c.name'", low)
+
+    def test_switch_with_setup_step_explains_it_and_keeps_the_subject(self):
+        out = go(
+            """
+            switch grade := score / 10; grade {
+            case 9:
+            \tfmt.Println("A")
+            }
+            """
+        )
+        low = out.lower()
+        self.assertIn("first, create a value called 'grade'", low)
+        self.assertIn("'score' divided by 10", low)
+        self.assertIn("then look at the value of 'grade'", low)
+        self.assertNotIn("`10; grade`", low)
+
+    def test_switch_with_setup_step_and_no_subject_checks_conditions(self):
+        out = go(
+            """
+            switch x := f(); {
+            case x > 1:
+            \tfmt.Println("big")
+            }
+            """
+        )
+        low = out.lower()
+        self.assertIn("first, create a value called 'x'", low)
+        self.assertIn("then check the following possibilities in order", low)
+
+    def test_struct_field_with_multi_word_type_keeps_name_and_type_apart(self):
+        out = go(
+            """
+            type Hub struct {
+            \tinbox chan int
+            \tdone <-chan bool
+            \tRun func(int) error
+            \tx, y int
+            \tsync.Mutex
+            }
+            """
+        )
+        low = out.lower()
+        self.assertIn("'inbox' — a message channel for passing whole numbers", low)
+        self.assertIn("'done' — a message channel carrying true/false values", low)
+        self.assertIn("'run' — a `func(int) error`", low)
+        self.assertIn("'x' and 'y' — each a whole number", low)
+        self.assertIn("'sync.mutex' — a 'sync.mutex'", low)
+        self.assertNotIn("'inbox chan'", low)
+
+    def test_var_of_list_or_lookup_table_starts_empty_not_at_zero(self):
+        out = go("var xs []int\nvar names []string\nvar counts map[string]int")
+        low = out.lower()
+        self.assertIn("a list of whole numbers, starting empty", low)
+        self.assertIn("a list of pieces of text, starting empty", low)
+        self.assertIn(
+            "a lookup table matching pieces of text to whole numbers, "
+            "starting empty",
+            low,
+        )
+        self.assertNotIn("starting at 0", low)
+
+    def test_var_of_plain_types_keeps_its_starting_value_wording(self):
+        out = go("var n int\nvar s string\nvar ok bool")
+        low = out.lower()
+        self.assertIn("a whole number, starting at 0", low)
+        self.assertIn("a piece of text, starting as empty text", low)
+        self.assertIn("a true/false value, starting as false", low)
+
+    def test_empty_map_literal_does_not_invent_a_type_name(self):
+        out = go("func main() {\n\tm := map[string]string{}\n\tn := map[string]int{}\n}")
+        low = out.lower()
+        self.assertIn(
+            "an empty lookup table matching pieces of text to pieces of text", low
+        )
+        self.assertIn(
+            "an empty lookup table matching pieces of text to whole numbers", low
+        )
+        self.assertNotIn("stringx", low)
+        self.assertNotIn("intx", low)
+
+    def test_return_type_containing_braces_survives_body_detection(self):
+        out = go(
+            """
+            func a() interface{} {
+            \treturn nil
+            }
+            func b() chan struct{} {
+            \treturn nil
+            }
+            """
+        )
+        self.assertIn("hands back a `interface{}`", out)
+        self.assertIn("passing `struct{}` values", out)
+
+    def test_deeply_nested_parentheses_finish_quickly(self):
+        import time
+
+        code = "x := " + "(" * 8000 + "1" + ")" * 8000
+        start = time.time()
+        out = translate(code, language="go")
+        self.assertLess(time.time() - start, 2.0)
+        self.assertIn("Create a value called 'x'", out)
+
 
 if __name__ == "__main__":
     unittest.main()

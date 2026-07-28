@@ -48,8 +48,13 @@ def _flatten_block_comments(code: str) -> str:
         lines = [ln.strip().strip("*").strip() for ln in m.group(1).splitlines()]
         return "\n".join("// " + ln for ln in lines if ln)
 
+    if "*/" not in code:  # unterminated (or absent) comment: nothing to flatten
+        return code
     try:
-        return re.sub(r"/\*+(.*?)\*+/", repl, code, flags=re.S)
+        # Anchor on the exact delimiters: `/\*+(.*?)\*+/` backtracks cubically on
+        # a long unterminated run of stars. Any extra stars land in group(1) and
+        # the per-line .strip("*") above throws them away, so output is unchanged.
+        return re.sub(r"/\*(.*?)\*/", repl, code, flags=re.S)
     except re.error:  # pragma: no cover - defensive
         return code
 
@@ -133,6 +138,25 @@ def _find_top(expr: str, token: str) -> int:
     return -1
 
 
+def _find_ternary_colon(rest: str) -> int:
+    """Index of the ':' dividing a choice's two answers, or -1.
+
+    The '::' in ``Status::ACTIVE`` is stepped over, otherwise the two halves
+    of a choice get cut in the wrong place.
+    """
+    pos = 0
+    while pos < len(rest):
+        c = _find_top(rest[pos:], ":")
+        if c == -1:
+            return -1
+        at = pos + c
+        if rest[at + 1 : at + 2] == ":" or (at and rest[at - 1] == ":"):
+            pos = at + 2
+            continue
+        return at
+    return -1
+
+
 def _find_assign(code: str) -> int:
     """Index of a plain '=' (not ==, =>, <=, +=, .=, ...), or -1."""
     masked = _mask(code)
@@ -164,16 +188,90 @@ def _extract_paren(s: str, i: int) -> tuple[str, int]:
     return s[i + 1 :], len(s)
 
 
+# Past this much nesting the expression is quoted verbatim instead of being
+# unwrapped layer by layer — the same give-up-and-quote cap the other
+# translators use, and it keeps the work linear on pathological input.
+_MAX_PAREN_LAYERS = 50
+
+
 def _strip_parens(expr: str) -> str:
-    """Remove one redundant layer of wrapping parentheses, if present."""
+    """Remove redundant layers of wrapping parentheses, if present.
+
+    One masking pass and one scan, so a deeply nested expression costs the
+    same as a shallow one of equal length.
+    """
     expr = expr.strip()
-    while expr.startswith("(") and expr.endswith(")"):
-        inner, j = _extract_paren(expr, 0)
-        if j == len(expr) - 1:
-            expr = inner.strip()
-        else:
-            break
-    return expr
+    if not (expr.startswith("(") and expr.endswith(")")):
+        return expr
+    masked = _mask(expr)
+    n = len(masked)
+    lead = 0
+    i = 0
+    while i < n and (masked[i] == "(" or masked[i].isspace()):
+        lead += masked[i] == "("
+        i += 1
+    trail = 0
+    j = n - 1
+    while j >= i and (masked[j] == ")" or masked[j].isspace()):
+        trail += masked[j] == ")"
+        j -= 1
+    layers = min(lead, trail)
+    if layers > _MAX_PAREN_LAYERS:
+        return expr
+    depth = lead
+    for k in range(i, j + 1):
+        ch = masked[k]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < layers:
+                layers = depth
+                if layers <= 0:
+                    return expr
+    if layers <= 0 or depth != trail:
+        return expr  # unbalanced: leave it exactly as written
+    return _peel(expr, layers)
+
+
+def _peel(expr: str, layers: int) -> str:
+    """Drop ``layers`` wrapping parentheses from both ends of ``expr``."""
+    start, end = 0, len(expr)
+    left = right = layers
+    while left:
+        if expr[start] == "(":
+            left -= 1
+        start += 1
+    while right:
+        end -= 1
+        if expr[end] == ")":
+            right -= 1
+    return expr[start:end].strip()
+
+
+def _closes_early(inside: str) -> bool:
+    """True if ``inside`` closes a brace it never opened.
+
+    That means the line holds more than one block — ``{ a; } elseif (b) { c; }``
+    — so the text between the outermost braces is not a single body.
+    """
+    masked = _mask(inside)
+    depth = 0
+    for ch in masked:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                return True
+    return False
+
+
+def _lower_first(sentence: str) -> str:
+    """Start a sentence in lower case when it is folded into another one."""
+    if sentence[:1].isupper() and (len(sentence) < 2 or sentence[1].islower()):
+        return sentence[0].lower() + sentence[1:]
+    return sentence
 
 
 def _join(items: list[str]) -> str:
@@ -430,6 +528,119 @@ def _index_phrase(base_desc: str, idx: str, d: int) -> str:
     return f"the entry labeled {_value(idx, d + 1)} in {base_desc}"
 
 
+# Characters that mark a real operator when they sit outside brackets and
+# strings. ':' is left out on purpose so `Class::CONST` does not count.
+_OP_CHARS = "+-*/%.<>=!?&|^"
+
+
+def _has_top_operator(expr: str) -> bool:
+    """True if a calculation happens at the top level of ``expr``.
+
+    Used to decide whether a wrapping pair of parentheses is doing real
+    grouping work (``($a + $b) * $c``) or is just decoration (``($x)``).
+    """
+    expr = expr.strip()
+    if not expr or _NUMBER_RE.match(expr) or _VAR_RE.match(expr) or _IDENT_RE.match(expr):
+        return False
+    masked = _mask(expr)
+    depth, prev, i = 0, "", 0
+    while i < len(masked):
+        ch = masked[i]
+        nxt = masked[i + 1] if i + 1 < len(masked) else ""
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and ch in _OP_CHARS:
+            if ch == "-" and nxt == ">":
+                i += 2
+                prev = ">"
+                continue
+            if ch == "." and prev.isdigit() and nxt.isdigit():
+                pass  # the dot inside a number like 1.8
+            elif ch in "+-" and (prev == "" or prev in "+-*/%(,[{<>=&|.?:"):
+                pass  # a sign in front of a value, not a calculation
+            else:
+                return True
+        if not ch.isspace():
+            prev = ch
+        i += 1
+    return False
+
+
+def _top_ops(expr: str) -> list[str]:
+    """The calculation signs sitting outside brackets and strings."""
+    masked = _mask(expr)
+    found: list[str] = []
+    depth, prev, i = 0, "", 0
+    while i < len(masked):
+        ch = masked[i]
+        nxt = masked[i + 1] if i + 1 < len(masked) else ""
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and ch in _OP_CHARS:
+            if ch == "-" and nxt == ">":
+                i += 2
+                prev = ">"
+                continue
+            if ch == "*" and nxt == "*":
+                found.append("**")
+                i += 2
+                prev = "*"
+                continue
+            if ch == "." and prev.isdigit() and nxt.isdigit():
+                pass  # the dot inside a number like 1.8
+            elif ch in "+-" and (prev == "" or prev in "+-*/%(,[{<>=&|.?:"):
+                pass  # a sign in front of a value, not a calculation
+            else:
+                found.append(ch)
+        if not ch.isspace():
+            prev = ch
+        i += 1
+    return found
+
+
+# For `$x = $x <op> rest`, the "grow / shrink" wording treats the whole of
+# `rest` as one amount. That is only faithful when everything left in `rest`
+# binds more tightly than <op>; otherwise PHP works the sum out in a
+# different order and the sentence would state the wrong number.
+_ACCUMULATE_OK = {
+    "+": set("+-*/%") | {"**"},
+    "-": set("*/%") | {"**"},
+    "*": {"*", "**"},
+    "/": {"**"},
+    ".": set("*/%.") | {"**"},
+}
+
+
+def _accumulates_safely(op: str, rest: str) -> bool:
+    """True if `$x = $x <op> rest` really does mean "change x by rest"."""
+    if not rest or rest[0] in "*/.%=&|^<>":
+        return False
+    allowed = _ACCUMULATE_OK.get(op, set())
+    return all(o in allowed for o in _top_ops(rest))
+
+
+def _grouped_value(piece: str, d: int) -> str:
+    """Describe one part of a calculation, keeping any grouping visible.
+
+    ``($a + $b) * $c`` must not read as "'a' plus 'b' times 'c'" — that says
+    something the code never computes — so a wrapped calculation is spelled
+    out as "the result of (...)".
+    """
+    text = piece.strip()
+    if text.startswith("(") and _mask(text).endswith(")"):
+        inner, j = _extract_paren(text, 0)
+        inner = inner.strip()
+        if j == len(text) - 1 and _has_top_operator(inner):
+            desc = _value(inner, d)
+            if not desc.startswith("`"):
+                return f"the result of ({desc})"
+    return _value(piece, d)
+
+
 def _arith(expr: str, d: int) -> str | None:
     """Describe an expression joined by one kind of + - * / % ** operator."""
     masked = _mask(expr)
@@ -474,7 +685,7 @@ def _arith(expr: str, d: int) -> str | None:
         pieces.append(expr[start:i])
         start = i + len(tok)
     pieces.append(expr[start:])
-    descs = [_value(p, d + 1) for p in pieces]
+    descs = [_grouped_value(p, d + 1) for p in pieces]
     if op == "%" and len(pieces) == 2:
         return f"the remainder of dividing {descs[0]} by {descs[1]}"
     if op == "%":
@@ -747,7 +958,7 @@ def _value(expr: str, d: int = 0) -> str:
                 f"{_value(expr[:q], d + 1)} if it has a value, and otherwise "
                 f"{_value(rest[1:], d + 1)}"
             )
-        c = _find_top(rest, ":")
+        c = _find_ternary_colon(rest)
         if c > 0:
             return (
                 f"{_value(rest[:c], d + 1)} if {_cond(expr[:q], d + 1)}, "
@@ -1124,6 +1335,26 @@ class PhpTranslator(Translator):
 
         # lines that begin by closing a block
         if code.startswith("}"):
+            # a whole branch written on one line: `} else { echo "no"; }`.
+            # Describe the header, then the steps, so nothing disappears.
+            oneline = re.match(
+                r"^(\}\s*(?:else\s*if|elseif)\s*\(.*\)\s*\{"
+                r"|\}\s*else\s*\{"
+                r"|\}\s*catch\s*\(.*\)\s*\{"
+                r"|\}\s*finally\s*\{)(.*)\}\s*;?$",
+                code,
+            )
+            if oneline:
+                self._handle_line(exp, depth, oneline.group(1), state)
+                steps = [s for s in _split_top(oneline.group(2), ";") if s]
+                for step in steps:
+                    self._handle_line(exp, depth + 1, step, state)
+                if not steps:
+                    exp.add(disp + 1, "There is nothing to do here.")
+                if comment:
+                    exp.add(disp, f'Note from the programmer: "{comment}"')
+                return
+
             m = re.match(r"^\}\s*else\s*if\s*\((.*)\)\s*\{$", code) or re.match(
                 r"^\}\s*elseif\s*\((.*)\)\s*\{$", code
             )
@@ -1150,8 +1381,13 @@ class PhpTranslator(Translator):
                 )
             elif re.match(r"^\}\s*finally\s*\{$", code):
                 exp.add(disp, "Finally, no matter what happened above:")
-            elif comment:
-                exp.add(disp, f'Note from the programmer: "{comment}"')
+            else:
+                # never let a line vanish: anything left over beyond the
+                # closing brace itself is quoted rather than dropped
+                if not re.fullmatch(r"[}\s;,)\]]*", code):
+                    exp.add(disp, f"Run this instruction: `{code}`")
+                if comment:
+                    exp.add(disp, f'Note from the programmer: "{comment}"')
             return
 
         # split multiple statements sharing one line, e.g. `echo "hi"; $x = 1;`
@@ -1239,37 +1475,59 @@ class PhpTranslator(Translator):
                 return f"If {_cond(inner)}, then do the following:", "block"
             # a whole one-line body: if (...) { do this; }
             if tail.startswith("{") and tail.endswith("}"):
+                # ... with a one-line else branch hanging off it
+                mt = re.match(r"^\{(.*)\}\s*else\s*\{(.*)\}$", _mask(tail), re.S)
+                if mt:
+                    yes = self._inline_steps(tail[mt.start(1) : mt.end(1)], state, depth)
+                    no = self._inline_steps(tail[mt.start(2) : mt.end(2)], state, depth)
+                    if yes and no:
+                        return (
+                            f"If {_cond(inner)}, then: {yes}. Otherwise: {no}.",
+                            "block",
+                        )
+                    return f"Run this instruction: `{code}`", "block"
+                if _closes_early(tail[1:-1]):
+                    # more than one block shares the line (an `elseif` chain,
+                    # say): quote it rather than describe it wrongly
+                    return f"Run this instruction: `{code}`", "block"
                 stmts = [s for s in _split_top(tail[1:-1], ";") if s]
                 if len(stmts) == 1:
                     body, _ = self._statement(stmts[0], state, depth)
                     return f"{body.rstrip('.')}, but only if {_cond(inner)}.", "block"
-                return f"If {_cond(inner)}, then run `{tail.strip('{} ')}`.", "block"
+                steps = self._inline_steps(tail[1:-1], state, depth)
+                if steps:
+                    return f"If {_cond(inner)}, then: {steps}.", "block"
+                return f"If {_cond(inner)}, then do the following:", "block"
             body, _ = self._statement(tail.rstrip(";"), state, depth)
             return f"{body.rstrip('.')}, but only if {_cond(inner)}.", "block"
 
         m = re.match(r"^foreach\s*\(", code)
         if m:
-            inner, _ = _extract_paren(code, m.end() - 1)
-            return self._foreach_header(inner, state)
+            inner, j = _extract_paren(code, m.end() - 1)
+            header = self._foreach_header(inner, state)
+            return self._with_inline_body(header, code[j + 1 :], state, depth)
 
         m = re.match(r"^for\s*\(", code)
         if m:
-            inner, _ = _extract_paren(code, m.end() - 1)
-            return self._for_header(inner, state)
+            inner, j = _extract_paren(code, m.end() - 1)
+            header = self._for_header(inner, state)
+            return self._with_inline_body(header, code[j + 1 :], state, depth)
 
         m = re.match(r"^while\s*\(", code)
         if m:
-            inner, _ = _extract_paren(code, m.end() - 1)
+            inner, j = _extract_paren(code, m.end() - 1)
             if inner.strip() == "true":
-                return (
+                header = (
                     "Keep repeating the following forever (a step inside "
                     "must stop it):",
                     "loop",
                 )
-            return (
-                f"Keep repeating the following as long as {_cond(inner)}:",
-                "loop",
-            )
+            else:
+                header = (
+                    f"Keep repeating the following as long as {_cond(inner)}:",
+                    "loop",
+                )
+            return self._with_inline_body(header, code[j + 1 :], state, depth)
 
         if re.match(r"^do\s*\{?$", code):
             return (
@@ -1594,6 +1852,48 @@ class PhpTranslator(Translator):
     # loop headers
     # ------------------------------------------------------------------
 
+    def _with_inline_body(
+        self,
+        header: tuple[str, str],
+        tail: str,
+        state: _State,
+        depth: int,
+    ) -> tuple[str, str]:
+        """Fold a whole one-line loop body into its header sentence.
+
+        ``while ($i < 3) { echo $i; }`` opens and closes on one line, so no
+        indented steps ever follow — the body has to be spelled out here or
+        the reader is promised steps that never appear.
+        """
+        tail = tail.strip()
+        if tail.startswith("{") and tail.endswith("}"):
+            inside = tail[1:-1]
+        elif tail and not tail.startswith("{") and tail not in (":", ";"):
+            inside = tail  # a body written without braces: while (...) echo $i;
+        else:
+            return header
+        sentence = header[0].strip()
+        head = re.sub(r"\bthe following\b", "this", sentence).rstrip(":").rstrip()
+        cut = re.search(r",?\s*(?:then\s+)?do this$", head)
+        if cut:
+            head, joiner = head[: cut.start()], ": "
+        else:
+            joiner = ", each time: "
+        steps = self._inline_steps(inside, state, depth)
+        if not steps:
+            return f"{head} — but there are no steps inside.", "block"
+        return f"{head}{joiner}{steps}.", "block"
+
+    def _inline_steps(self, src: str, state: _State, depth: int) -> str:
+        """Describe the steps of a one-line body as a single run-on clause."""
+        parts = []
+        for piece in _split_top(src, ";"):
+            if not piece:
+                continue
+            body, _ = self._statement(piece, state, depth)
+            parts.append(_lower_first(body.strip().rstrip(".")))
+        return "; then ".join(parts)
+
     def _foreach_header(self, inner: str, state: _State) -> tuple[str, str]:
         m = re.match(
             r"^(?P<subj>.+?)\s+as\s+(?:\$(?P<k>\w+)\s*=>\s*)?&?\s*\$(?P<v>\w+)$",
@@ -1869,7 +2169,12 @@ class PhpTranslator(Translator):
 
         # $x = $x + n  and friends read better as grow/shrink sentences
         m = re.match(r"^\$(\w+)\s*([+\-*/.])\s*(.+)$", right)
-        if m and m.group(1) == name and not is_new:
+        if (
+            m
+            and m.group(1) == name
+            and not is_new
+            and _accumulates_safely(m.group(2), m.group(3).strip())
+        ):
             v = _value_phrase(m.group(3))
             verb = {
                 "+": f"Increase {quote(name)} by {v}.",

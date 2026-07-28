@@ -10,15 +10,37 @@ from __future__ import annotations
 
 import re
 
-from ..core import Translator, register, iter_code_lines, quote
+from ..core import (
+    Translator,
+    register,
+    iter_code_lines,
+    join_wrapped_lines,
+    join_multiline_strings,
+    quote,
+)
 
-# Same literal shapes core.mask_strings recognizes, but we substitute with a
-# length-preserving filler so character positions found in the masked line can
-# be used to slice the original line.
+# A regular-expression literal (`/^ab+c$/gi`) can only appear where a value is
+# allowed to start, so we require one of those positions before it; that keeps
+# ordinary division (`total / 2`) from being mistaken for one. The prefix is
+# captured separately so the substitution can hand it back untouched. The
+# alternatives inside the literal start with different characters (`\`, `[`,
+# anything else) and the repetition is capped, so matching stays linear even on
+# a pathological line.
+_REGEX_LITERAL = (
+    r"(?P<pre>(?:^|\breturn|\btypeof|[=(,:\[!&|?{;>])\s*)"
+    r"(?P<regex>/(?![*/])"
+    r"(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\n\\\[]){1,300}"
+    r"/[gimsuyd]*)"
+)
+
+# Same literal shapes core.mask_strings recognizes (plus the regex literals
+# above), but we substitute with a length-preserving filler so character
+# positions found in the masked line can be used to slice the original line.
 _STRING_RE = re.compile(
     r'"(?:\\.|[^"\\])*"'
     r"|'(?:\\.|[^'\\])*'"
     r"|`(?:\\.|[^`\\])*`"
+    r"|" + _REGEX_LITERAL
 )
 
 _NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
@@ -33,12 +55,20 @@ _KEYWORDS = {
 }
 
 
+def _blank_inside(text: str) -> str:
+    return text[0] + "\x00" * (len(text) - 2) + text[-1]
+
+
 def _mask(line: str) -> str:
-    """Blank out string contents but keep the line's length unchanged."""
-    return _STRING_RE.sub(
-        lambda m: m.group(0)[0] + "\x00" * (len(m.group(0)) - 2) + m.group(0)[-1],
-        line,
-    )
+    """Blank out string (and regex) contents, keeping the length unchanged."""
+
+    def repl(m: re.Match) -> str:
+        literal = m.group("regex")
+        if literal is None:
+            return _blank_inside(m.group(0))
+        return m.group("pre") + _blank_inside(literal)
+
+    return _STRING_RE.sub(repl, line)
 
 
 def _flatten_block_comments(code: str) -> str:
@@ -50,8 +80,13 @@ def _flatten_block_comments(code: str) -> str:
         lines = [ln for ln in lines if ln]
         return "\n".join("// " + ln for ln in lines)
 
+    if "*/" not in code:  # unterminated (or absent) comment: nothing to flatten
+        return code
     try:
-        return re.sub(r"/\*+(.*?)\*+/", repl, code, flags=re.S)
+        # Anchor on the exact delimiters: `/\*+(.*?)\*+/` backtracks cubically on
+        # a long unterminated run of stars. Any extra stars land in group(1) and
+        # the per-line .strip("*") above throws them away, so output is unchanged.
+        return re.sub(r"/\*(.*?)\*/", repl, code, flags=re.S)
     except re.error:  # pragma: no cover - defensive
         return code
 
@@ -128,6 +163,11 @@ class JavaScriptTranslator(Translator):
         r"\bmodule\.exports\b",
         r"\brequire\s*\(\s*['\"]",
         r"\bawait\s+fetch\b",
+        # Class-shaped files match none of the above, so without these an
+        # ordinary ES6 class scores zero and is detected as another language.
+        r"^\s*constructor\s*\([^)]*\)\s*\{",
+        r"\bthis\.[\w$]+\s*[-+*/]?=[^=]",
+        r"\bnew\s+[A-Z][\w$]*\s*\(",
     )
 
     # ------------------------------------------------------------------
@@ -137,11 +177,19 @@ class JavaScriptTranslator(Translator):
     def translate(self, code: str):
         exp = self.new_explanation()
         try:
-            source = _flatten_block_comments(str(code))
+            source = _flatten_block_comments(join_multiline_strings(str(code)))
         except Exception:  # pragma: no cover - defensive
             source = str(code)
+        try:
+            # Put wrapped signatures and Allman braces back on one line, so a
+            # formatting choice never changes what the program appears to do.
+            source = join_wrapped_lines(source)
+        except Exception:  # pragma: no cover - defensive
+            pass
         class_depths: list[int] = []
         switch_depths: list[int] = []
+        loop_depths: list[int] = []  # so `break` knows what it actually leaves
+        object_depths: list[int] = []  # inside a multi-line { ... } object
         array_depth: int | None = None  # inside a multi-line [ ... ] literal
         last_label_idx: int | None = None  # step index of an empty case label
         for depth, line in iter_code_lines(source):
@@ -151,6 +199,10 @@ class JavaScriptTranslator(Translator):
                     class_depths.pop()
                 while switch_depths and depth <= switch_depths[-1]:
                     switch_depths.pop()
+                while loop_depths and depth <= loop_depths[-1]:
+                    loop_depths.pop()
+                while object_depths and depth <= object_depths[-1]:
+                    object_depths.pop()
 
                 masked = _mask(line)
 
@@ -194,10 +246,13 @@ class JavaScriptTranslator(Translator):
                         bonus += 1
                 disp = depth + bonus
 
-                # `break` inside a switch leaves the cases, not a loop.
+                # `break` inside a switch leaves the cases, not a loop — but
+                # only when no loop was opened inside the case, because then
+                # the break leaves that loop and the case carries on.
                 if (
                     switch_depths
                     and depth > switch_depths[-1]
+                    and not (loop_depths and loop_depths[-1] > switch_depths[-1])
                     and stripped.rstrip(";").strip() == "break"
                 ):
                     exp.add(disp, "Stop this case here and skip past the remaining cases.")
@@ -206,7 +261,7 @@ class JavaScriptTranslator(Translator):
                     continue
 
                 sentence, opens_array, is_class = self._line_sentence(
-                    line, masked, depth, class_depths
+                    line, masked, depth, class_depths, object_depths
                 )
                 if opens_array:
                     array_depth = depth
@@ -216,6 +271,19 @@ class JavaScriptTranslator(Translator):
                     stripped
                 ).rstrip().endswith("{"):
                     switch_depths.append(depth)
+                elif re.match(
+                    r"^\}?\s*(?:for|while|do)\b", _mask(stripped)
+                ) and _mask(stripped).rstrip().endswith("{"):
+                    loop_depths.append(depth)
+                # `const api = {` / `handlers: {` opens an object literal, whose
+                # `name(args) {` lines define abilities rather than call them.
+                elif not re.match(
+                    r"^\}?\s*(?:case\b|default\b)", _mask(stripped)
+                ) and re.search(
+                    r"(?:[:=]|\breturn)\s*\{$",
+                    _mask(stripped).rstrip().rstrip(";").rstrip(),
+                ):
+                    object_depths.append(depth)
                 # A case label right after an empty case label falls through:
                 # both labels share the same steps, so merge them into one
                 # sentence instead of leaving a case that seems to do nothing.
@@ -251,7 +319,7 @@ class JavaScriptTranslator(Translator):
     # one line -> one sentence
     # ------------------------------------------------------------------
 
-    def _line_sentence(self, line, masked, depth, class_depths):
+    def _line_sentence(self, line, masked, depth, class_depths, object_depths=()):
         """Return (sentence_or_None, opens_multiline_array, opened_class)."""
         stripped = line.strip().rstrip(";").strip()
         m = re.match(r"^\}?\s*else\s+if\s*\((.*)\)\s*\{?$", _mask(stripped))
@@ -292,7 +360,7 @@ class JavaScriptTranslator(Translator):
         if masked.rstrip().rstrip(";").endswith("{"):
             head = line.strip().rstrip(";").strip()
             head = head[: len(head) - 1].strip() if head.endswith("{") else head
-            return self._header(head, depth, class_depths)
+            return self._header(head, depth, class_depths, object_depths)
 
         # A declaration that opens a multi-line array literal.
         m = re.match(r"^(?:export\s+)?(?:const|let|var)\s+([\w$]+)\s*=\s*\[$", stripped)
@@ -342,7 +410,7 @@ class JavaScriptTranslator(Translator):
     # block headers
     # ------------------------------------------------------------------
 
-    def _header(self, head, depth, class_depths):
+    def _header(self, head, depth, class_depths, object_depths=()):
         """Sentence for a line that opens a `{ ... }` block."""
         exported = False
         if head.startswith("export default "):
@@ -471,9 +539,10 @@ class JavaScriptTranslator(Translator):
             r"^([\w$][\w$.]*)\.forEach\(\s*(?:\(([^)]*)\)|([\w$]+))\s*=>$", masked
         )
         if m:
-            coll, item = m.group(1), (m.group(2) or m.group(3) or "each one").strip()
+            coll = m.group(1)
+            naming = self._each_phrase(m.group(2) or m.group(3))
             return (
-                f"For each item in the list {quote(coll)} (calling it {quote(item)}), "
+                f"For each item in the list {quote(coll)} ({naming}), "
                 "do the following:" + suffix,
                 False,
                 False,
@@ -517,12 +586,18 @@ class JavaScriptTranslator(Translator):
                 sentence = f"{lead}. {sentence}"
             return (sentence + suffix, False, False)
 
-        # Inside a class body: constructor / methods (possibly static/get/set)
+        # Inside a class body (or an object literal, where the same shorthand
+        # defines an ability rather than calling one): methods, getters, setters
         inside_class = bool(class_depths) and depth == class_depths[-1] + 1
+        inside_object = bool(object_depths) and depth == object_depths[-1] + 1
         m = re.match(
             r"^((?:async\s+|static\s+|get\s+|set\s+)*)(#?[\w$]+)\s*\((.*)\)$", masked
         )
-        if m and inside_class and m.group(2).lstrip("#") not in _KEYWORDS:
+        if (
+            m
+            and (inside_class or inside_object)
+            and m.group(2).lstrip("#") not in _KEYWORDS
+        ):
             flags = set(m.group(1).split())
             name = m.group(2)
             private = " (kept private)" if name.startswith("#") else ""
@@ -534,7 +609,7 @@ class JavaScriptTranslator(Translator):
                 if "async" in flags
                 else ""
             )
-            if name == "constructor":
+            if name == "constructor" and inside_class:
                 given = (
                     f" it is given {_join_words(names)} and"
                     if names
@@ -628,6 +703,15 @@ class JavaScriptTranslator(Translator):
                 False,
             )
 
+        # `return {` hands back an object literal; without this it would read
+        # as "stop here and hand control back", followed by the object's parts.
+        if re.fullmatch(r"return", head):
+            return (
+                "Hand back a collection of named details, made up of the following:",
+                False,
+                False,
+            )
+
         # `key: value` opening a nested object, or anything else we don't know
         sentence = self._statement(head)
         if sentence.startswith("Run this instruction"):
@@ -651,6 +735,22 @@ class JavaScriptTranslator(Translator):
         if is_async:
             sentence += " It is allowed to pause and wait for slow tasks."
         return sentence + " When used, it does the following:"
+
+    def _each_phrase(self, raw: str | None, lead: str = "calling it") -> str:
+        """Name the item a list callback is handed, plus its extra values.
+
+        `items.forEach((item, i) => ...)` hands the callback two things, so
+        naming the pair 'item, i' would invent a value that does not exist.
+        """
+        names = self._param_names((raw or "").strip())
+        if not names:
+            return f"{lead} 'each one'"
+        phrase = f"{lead} {names[0]}"
+        if len(names) > 1:
+            phrase += f", and its position called {names[1]}"
+        if len(names) > 2:
+            phrase += f", and the whole list called {names[2]}"
+        return phrase
 
     def _param_names(self, params: str) -> list[str]:
         """Display-ready (already quoted) names for a parameter list."""
@@ -951,14 +1051,14 @@ class JavaScriptTranslator(Translator):
             r"^([\w$][\w$.]*)\.forEach\(\s*(?:\(([^)]*)\)|([\w$]+))\s*=>\s*(.+)\)$",
             masked,
         )
-        if m:
+        if m and self._call_ends_value(line, masked, "forEach"):
             coll = m.group(1)
-            item = (m.group(2) or m.group(3) or "each one").strip()
+            naming = self._each_phrase(m.group(2) or m.group(3))
             body = line[m.start(4):line.rfind(")")].strip()
             inner = self._statement(body)
             inner = inner[0].lower() + inner[1:] if inner else f"do `{body}`"
             return (
-                f"For each item in the list {quote(coll)} (calling it {quote(item)}), "
+                f"For each item in the list {quote(coll)} ({naming}), "
                 f"{inner}"
             )
 
@@ -1389,32 +1489,32 @@ class JavaScriptTranslator(Translator):
             r"([\w$][\w$.]*)\.map\(\s*(?:\(([^)]*)\)|([\w$]+))\s*=>\s*(.+)\)",
             vmask,
         )
-        if m:
+        if m and self._call_ends_value(value, vmask, "map"):
             coll = m.group(1)
-            item = (m.group(2) or m.group(3) or "each one").strip()
+            naming = self._each_phrase(m.group(2) or m.group(3))
             body = value[m.start(4):value.rfind(")")].strip()
             return (
                 f"Make a new list called {quote(name)} by going through each item in "
-                f"{quote(coll)} (calling it {quote(item)}) and turning it into "
+                f"{quote(coll)} ({naming}) and turning it into "
                 f"{self._value(body)}."
             )
         m = re.fullmatch(
             r"([\w$][\w$.]*)\.filter\(\s*(?:\(([^)]*)\)|([\w$]+))\s*=>\s*(.+)\)",
             vmask,
         )
-        if m:
+        if m and self._call_ends_value(value, vmask, "filter"):
             coll = m.group(1)
-            item = (m.group(2) or m.group(3) or "each one").strip()
+            naming = self._each_phrase(m.group(2) or m.group(3), "each one called")
             body = value[m.start(4):value.rfind(")")].strip()
             return (
                 f"Make a new list called {quote(name)} that keeps only the items in "
-                f"{quote(coll)} (each one called {quote(item)}) where "
+                f"{quote(coll)} ({naming}) where "
                 f"{self._condition(body)}."
             )
 
         # .reduce with a starting value: boil a list down to one value
         m = re.fullmatch(r"([\w$][\w$.]*)\.reduce\s*\((.*)\)", vmask)
-        if m:
+        if m and self._call_ends_value(value, vmask, "reduce"):
             args = self._inner(value, "(", ")")
             aparts = _split_top(args, ",")
             if len(aparts) == 2 and _find_top(aparts[0], "=>") != -1:
@@ -1541,8 +1641,23 @@ class JavaScriptTranslator(Translator):
     # expressions -> phrases
     # ------------------------------------------------------------------
 
+    _value_depth = 0  # recursion depth of _value, to cap pathological nesting
+
     def _value(self, expr: str) -> str:
         """Describe an expression that produces a value."""
+        # Past a handful of layers, quote verbatim: vague is acceptable, and
+        # the cap keeps absurdly nested code from re-scanning the whole
+        # remainder once per layer.
+        if self._value_depth > 8:
+            expr = (expr or "").strip().rstrip(";").strip()
+            return f"`{expr}`" if expr else "nothing"
+        self._value_depth += 1
+        try:
+            return self._value_described(expr)
+        finally:
+            self._value_depth -= 1
+
+    def _value_described(self, expr: str) -> str:
         expr = expr.strip().rstrip(";").strip()
         if not expr:
             return "nothing"
@@ -1934,6 +2049,21 @@ class JavaScriptTranslator(Translator):
                 if depth == 0:
                     return line[start + 1:i]
         return line[start + 1:]
+
+    def _call_ends_value(self, value: str, vmask: str, method: str) -> bool:
+        """True if `.method(...)` runs all the way to the end of `value`.
+
+        The single-call rules below use greedy `(.+)\\)` patterns, so a chained
+        expression such as `users.map(u => u.name).filter(Boolean)` would still
+        match and slice out an unbalanced fragment. Chained calls fail this
+        check and fall through to the honest verbatim description instead.
+        """
+        m = re.search(r"\." + re.escape(method) + r"\s*\(", vmask)
+        if not m:
+            return False
+        open_at = m.end() - 1
+        close = self._matching_paren(value[open_at:])
+        return close != -1 and open_at + close == len(value.rstrip()) - 1
 
     def _matching_paren(self, line: str) -> int:
         masked = _mask(line)

@@ -31,6 +31,10 @@ _NUMBER_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _STRING_LIT_RE = re.compile(r'^"(?:\\.|[^"\\])*"$|^`[^`]*`$')
 _FMT_VERB_RE = re.compile(r"%(?:[-+ #0]*\d*(?:\.\d+)?[a-zA-Z]|%)")
 
+# How many layers of wrapping parentheses we bother to peel before giving up
+# and quoting the expression verbatim (keeps pathological input fast).
+_MAX_PAREN_LAYERS = 64
+
 
 def _mask(line: str) -> str:
     """Blank out string contents but keep the line's length unchanged."""
@@ -47,8 +51,13 @@ def _flatten_block_comments(code: str) -> str:
         lines = [ln.strip().strip("*").strip() for ln in m.group(1).splitlines()]
         return "\n".join("// " + ln for ln in lines if ln)
 
+    if "*/" not in code:  # unterminated (or absent) comment: nothing to flatten
+        return code
     try:
-        return re.sub(r"/\*+(.*?)\*+/", repl, code, flags=re.S)
+        # Anchor on the exact delimiters: `/\*+(.*?)\*+/` backtracks cubically on
+        # a long unterminated run of stars. Any extra stars land in group(1) and
+        # the per-line .strip("*") above throws them away, so output is unchanged.
+        return re.sub(r"/\*(.*?)\*/", repl, code, flags=re.S)
     except re.error:  # pragma: no cover - defensive
         return code
 
@@ -138,13 +147,87 @@ def _extract_paren(s: str, i: int) -> tuple[str, int]:
 def _strip_parens(expr: str) -> str:
     """Remove one redundant layer of wrapping parentheses, if present."""
     expr = expr.strip()
+    guard = 0
     while expr.startswith("(") and expr.endswith(")"):
+        # Depth cap: pathologically nested input degrades to the verbatim
+        # backtick fallback rather than costing quadratic time.
+        guard += 1
+        if guard > _MAX_PAREN_LAYERS:
+            break
         inner, j = _extract_paren(expr, 0)
         if j == len(expr) - 1:
             expr = inner.strip()
         else:
             break
     return expr
+
+
+_TYPE_BRACE_RE = re.compile(r"\b(?:struct|interface)\s*$")
+
+
+def _body_brace(code: str) -> int:
+    """Index of the first '{' that opens a body, or -1.
+
+    Braces inside strings, inside `(`/`[`, and the ones belonging to a
+    `struct{...}` / `interface{...}` type are all stepped over.
+    """
+    masked = _mask(code)
+    depth, skip = 0, 0
+    for i, ch in enumerate(masked):
+        if skip:
+            if ch == "{":
+                skip += 1
+            elif ch == "}":
+                skip -= 1
+        elif ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        elif ch == "{":
+            j = i - 1
+            while j >= 0 and masked[j] in " \t":
+                j -= 1
+            before = masked[max(0, j - 9) : j + 1]
+            if depth == 0 and not _TYPE_BRACE_RE.search(before):
+                return i
+            skip = 1
+    return -1
+
+
+def _expand_one_line_funcs(code: str) -> str:
+    """Rewrite `func f() { a; b }` across lines so its steps get explained."""
+    out: list[str] = []
+    for line in code.split("\n"):
+        stripped = line.strip()
+        rewritten = None
+        if re.match(r"^func\b", stripped) and stripped.endswith("}"):
+            open_i = _body_brace(stripped)
+            if open_i != -1:
+                masked = _mask(stripped)
+                depth = 0
+                close_i = -1
+                for k in range(open_i, len(masked)):
+                    if masked[k] == "{":
+                        depth += 1
+                    elif masked[k] == "}":
+                        depth -= 1
+                        if depth == 0:
+                            close_i = k
+                            break
+                if close_i == len(stripped) - 1:
+                    indent = line[: len(line) - len(line.lstrip())]
+                    header = stripped[:open_i].rstrip()
+                    body = stripped[open_i + 1 : close_i].strip()
+                    rewritten = [f"{indent}{header} {{"]
+                    for part in _split_top(body, ";"):
+                        if part.strip():
+                            rewritten.append(f"{indent}\t{part.strip()}")
+                    rewritten.append(indent + "}")
+        if rewritten is None:
+            out.append(line)
+        else:
+            out.extend(rewritten)
+    return "\n".join(out)
 
 
 def _join(items: list[str]) -> str:
@@ -444,7 +527,7 @@ def _value(expr: str, d: int = 0) -> str:
             return f"a list containing {_join([_value(i, d + 1) for i in items])}"
         if head.startswith("map["):
             if not items:
-                return "an empty " + _type_words(head + "x")[2:]
+                return "an empty " + _type_words(head)[2:]
             pairs = []
             for item in items:
                 kv = _split_top(item, ":")
@@ -642,6 +725,10 @@ class GoTranslator(Translator):
             text = _flatten_block_comments(text)
         except Exception:  # pragma: no cover - defensive
             pass
+        try:
+            text = _expand_one_line_funcs(text)
+        except Exception:  # pragma: no cover - defensive
+            pass
         state = _State()
         for depth, line in iter_code_lines(text):
             try:
@@ -833,6 +920,20 @@ class GoTranslator(Translator):
         m = re.match(r"^switch\s*(.*?)\s*\{$", code)
         if m:
             subject = m.group(1).strip()
+            # `switch init; subject {` — explain the setup step first
+            lead_in = ""
+            sparts = _split_top(subject, ";")
+            if len(sparts) == 2:
+                init_sentence, _ = self._statement(sparts[0], _State(), 0)
+                inline = init_sentence[0].lower() + init_sentence[1:].rstrip(".")
+                lead_in = f"First, {inline}; then "
+                subject = sparts[1].strip()
+
+            def led(sentence: str) -> str:
+                if not lead_in:
+                    return sentence
+                return lead_in + sentence[0].lower() + sentence[1:]
+
             tm = re.match(r"^(?:(\w+)\s*:=\s*)?([\w.\[\]()]+)\.\(type\)$", subject)
             if tm:
                 alias, subj = tm.group(1), tm.group(2)
@@ -842,19 +943,25 @@ class GoTranslator(Translator):
                     else ""
                 )
                 return (
-                    f"Look at what kind of thing {quote(subj)} is{calling}, "
-                    "and pick whichever of the following cases matches:",
+                    led(
+                        f"Look at what kind of thing {quote(subj)} is{calling}, "
+                        "and pick whichever of the following cases matches:"
+                    ),
                     "switchtype",
                 )
             if subject:
                 return (
-                    f"Look at {_value_phrase(subject)} and pick whichever of "
-                    "the following cases matches:",
+                    led(
+                        f"Look at {_value_phrase(subject)} and pick whichever of "
+                        "the following cases matches:"
+                    ),
                     "switch",
                 )
             return (
-                "Check the following possibilities in order and run the first "
-                "one that fits:",
+                led(
+                    "Check the following possibilities in order and run the "
+                    "first one that fits:"
+                ),
                 "switchcond",
             )
 
@@ -987,9 +1094,11 @@ class GoTranslator(Translator):
     @staticmethod
     def _struct_field(code: str) -> str:
         code = re.sub(r"`[^`]*`\s*$", "", code).strip().rstrip(",")
-        parts = code.rsplit(None, 1)
-        if len(parts) == 2 and not parts[0].endswith(","):
-            names, typ = parts
+        # `name type` / `a, b type` — the type is everything after the names,
+        # which may itself be several words (`chan int`, `func(int) error`).
+        mnt = re.match(r"^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s+(\S.*)$", code)
+        if mnt:
+            names, typ = mnt.group(1), mnt.group(2)
         else:
             pieces = code.split()
             names, typ = " ".join(pieces[:-1]) or code, pieces[-1] if pieces else ""
@@ -1118,6 +1227,11 @@ class GoTranslator(Translator):
 
     @staticmethod
     def _parse_returns(rest: str) -> list[str]:
+        # cut anything from the body-opening '{' onwards (one-line funcs keep
+        # their whole body on the header line)
+        brace = _body_brace(rest)
+        if brace != -1:
+            rest = rest[:brace]
         rest = rest.strip().rstrip("{").strip()
         if not rest:
             return []
@@ -1461,7 +1575,10 @@ class GoTranslator(Translator):
                 "block",
             )
         tdesc = _type_words(typ)
-        if "number" in tdesc:
+        container = (typ or "").strip()
+        if container.startswith(("[]", "map[", "chan")):
+            start = "starting empty"
+        elif "number" in tdesc:
             start = "starting at 0"
         elif "text" in tdesc:
             start = "starting as empty text"

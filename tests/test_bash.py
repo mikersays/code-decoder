@@ -432,5 +432,264 @@ class TestBashRegressions(unittest.TestCase):
         self.assertIn("count how many lines its input holds", out.lower())
 
 
+class TestBashErrorRedirects(unittest.TestCase):
+    """`2> file` sends only the complaints, and the 2 is not an input."""
+
+    def test_stderr_to_file_is_not_a_phantom_argument(self):
+        out = bash("grep foo file.txt 2> errors.log")
+        self.assertIn("saving any complaints it prints into the file "
+                      "'errors.log'", out)
+        self.assertNotIn("the file '2'", out)
+        self.assertNotIn("saving whatever it prints", out)
+
+    def test_stderr_append_to_file(self):
+        out = bash("mycmd 2>> err.log")
+        self.assertIn("adding any complaints it prints onto the end of the "
+                      "file 'err.log'", out)
+        self.assertNotIn("giving it 2", out)
+
+    def test_stdout_and_stderr_to_separate_files(self):
+        out = bash("make build > out.log 2> err.log")
+        self.assertIn("saving whatever it prints into the file 'out.log'", out)
+        self.assertIn("saving any complaints it prints into the file "
+                      "'err.log'", out)
+        self.assertNotIn("Run this instruction", out)
+
+    def test_stderr_to_dev_null_hides_only_complaints(self):
+        out = bash("cmd 2>/dev/null")
+        self.assertIn("hiding any complaints it prints", out)
+        self.assertNotIn("giving it 2", out)
+
+    def test_plain_redirects_still_describe_normal_output(self):
+        self.assertIn(
+            "saving whatever it prints into the file 'out.txt'",
+            bash("cmd > out.txt"),
+        )
+        self.assertIn(
+            "adding whatever it prints onto the end of the file 'out.txt'",
+            bash("cmd >> out.txt"),
+        )
+        self.assertIn("hiding whatever it prints", bash("cmd >/dev/null"))
+        self.assertIn(
+            "hiding any messages or complaints it prints",
+            bash("cmd >/dev/null 2>&1"),
+        )
+        self.assertIn(
+            "hiding any messages or complaints it prints", bash("cmd &>/dev/null")
+        )
+        self.assertIn(
+            "sending its complaints to the same place as its normal messages",
+            bash("cmd 2>&1"),
+        )
+        self.assertIn("as an error message", bash('echo "oops" >&2'))
+
+    def test_both_streams_to_one_file(self):
+        out = bash("cmd &> all.log")
+        self.assertIn("everything it prints (complaints included)", out)
+        self.assertIn("'all.log'", out)
+
+    def test_input_redirect_names_the_file(self):
+        out = bash("sort < in.txt")
+        self.assertIn("reading its input from the file 'in.txt'", out)
+        self.assertNotIn("the file '<'", out)
+
+    def test_input_and_output_redirect_together(self):
+        out = bash("sort < in.txt > out.txt")
+        self.assertIn("reading its input from the file 'in.txt'", out)
+        self.assertIn("saving whatever it prints into the file 'out.txt'", out)
+
+
+class TestBashArithmeticBrackets(unittest.TestCase):
+    """Brackets change the order a sum happens in and must not be dropped."""
+
+    def test_bracketed_average_is_not_flattened(self):
+        out = bash("avg=$(( (first + second) / 2 ))")
+        self.assertIn("`(first + second) / 2`", out)
+        self.assertNotIn("'first' plus 'second' divided by 2", out)
+
+    def test_bracketed_sum_inside_a_message(self):
+        out = bash('echo "Average is $(( (a + b) / 2 ))"')
+        self.assertIn("`(a + b) / 2`", out)
+        self.assertNotIn("'a' plus 'b' divided by 2", out)
+
+    def test_bracketed_sum_inside_a_check(self):
+        out = bash("if (( (x + y) * 2 > 10 )); then\n  echo hi\nfi")
+        self.assertIn("`(x + y) * 2`", out)
+        self.assertNotIn("'x' plus 'y' times 2", out)
+
+    def test_bracketed_remainder_is_not_flattened(self):
+        out = bash("n=$(( (total + 1) % 3 ))")
+        self.assertIn("`(total + 1) % 3`", out)
+        self.assertNotIn("the remainder of dividing 'total'", out)
+
+    def test_plain_sums_are_still_spelled_out(self):
+        self.assertIn("'a' plus 'b'", bash("x=$(( a + b ))"))
+        self.assertIn("'a' times 'b'", bash("x=$(( a * b ))"))
+        self.assertIn(
+            "the remainder of dividing 'total' by 3", bash("n=$(( total % 3 ))")
+        )
+
+
+class TestBashEscapes(unittest.TestCase):
+    """A `\\n` is a line break, not the letter n."""
+
+    def test_printf_newline_leaves_no_stray_letter(self):
+        out = bash('printf "Total: %d items\\n" "$count"')
+        self.assertIn("items", out)
+        self.assertNotIn("itemsn", out)
+
+    def test_echo_newline_escape_does_not_glue_an_n_in(self):
+        out = bash('echo "Line1\\nLine2"')
+        self.assertNotIn("Line1nLine2", out)
+        self.assertIn("Line1 Line2", out)
+
+    def test_echo_tab_escape_does_not_leave_a_t(self):
+        out = bash('echo -e "a\\tb"')
+        self.assertNotIn('"atb"', out)
+        self.assertIn('"a b"', out)
+
+    def test_escaped_quotes_and_dollars_are_kept(self):
+        self.assertIn('say "hi"', bash('echo "say \\"hi\\""'))
+        self.assertIn("cost $5", bash('echo "cost \\$5"'))
+
+
+class TestBashEchoSeveralWords(unittest.TestCase):
+    """Raw shell syntax must never leak into the plain-English message."""
+
+    def test_quoted_value_among_several_words_is_described(self):
+        out = bash('echo "Backup of" "$src" "done"')
+        self.assertNotIn("$src", out)
+        self.assertIn('"Backup of ___ done"', out)
+        self.assertIn("filling the blank in with the value of 'src'", out)
+
+    def test_known_name_among_several_words_is_described(self):
+        out = bash('echo "User:" "$USER"')
+        self.assertNotIn("$USER", out)
+        self.assertIn("the name of the person logged in", out)
+
+    def test_command_output_among_several_words_is_described(self):
+        out = bash('echo "Done at" "$(date)"')
+        self.assertNotIn("$(date)", out)
+        self.assertIn("the current date and time", out)
+
+    def test_single_quoted_dollar_stays_literal(self):
+        out = bash("echo 'cost is $5' now")
+        self.assertIn('"cost is $5 now"', out)
+
+    def test_plain_words_still_join_into_one_message(self):
+        self.assertIn('"one two three"', bash("echo one two three"))
+
+
+class TestBashBlockRedirects(unittest.TestCase):
+    """A redirect written on `done` / `fi` / `}` covers the whole block."""
+
+    def test_loop_output_redirected_on_done(self):
+        out = bash('for i in 1 2 3; do\n  echo "$i"\ndone > numbers.txt')
+        self.assertIn(
+            "Everything the steps above print is saved into the file "
+            "'numbers.txt'",
+            out,
+        )
+
+    def test_group_output_appended_on_closing_brace(self):
+        out = bash("{ echo one; } >> combined.txt")
+        self.assertIn(
+            "Everything the steps above print is added onto the end of the "
+            "file 'combined.txt'",
+            out,
+        )
+
+    def test_if_output_redirected_on_fi(self):
+        out = bash("if true; then echo hi; fi > result.txt")
+        self.assertIn("'result.txt'", out)
+        self.assertIn("the steps above", out)
+
+    def test_loop_complaints_redirected_on_done(self):
+        out = bash('for f in a b; do\n  echo "$f"\ndone 2> err.log')
+        self.assertIn(
+            "Any complaints the steps above print are saved into the file "
+            "'err.log'",
+            out,
+        )
+
+    def test_while_read_keeps_its_source_when_output_also_redirected(self):
+        out = bash(
+            """
+            while read -r line; do
+              echo "$line"
+            done < in.txt > out.txt
+            """
+        )
+        self.assertIn("Read the file 'in.txt' one line at a time", out)
+        self.assertNotIn("incoming text", out)
+        self.assertIn(
+            "Everything the steps above print is saved into the file "
+            "'out.txt'",
+            out,
+        )
+
+    def test_block_output_thrown_away(self):
+        out = bash("for f in a b; do\n  echo x\ndone >/dev/null")
+        self.assertIn(
+            "Everything the steps above print is thrown away instead of shown",
+            out,
+        )
+
+    def test_block_piped_onwards_is_not_dropped(self):
+        out = bash("for f in a b; do\n  echo x\ndone | sort")
+        self.assertIn("Take everything the steps above print", out)
+        self.assertIn("in order", out)
+
+
+class TestBashReadOptions(unittest.TestCase):
+    """`-n 1` and `-t 5` take a setting, not a name to store the answer in."""
+
+    def test_read_single_keypress_with_prompt(self):
+        out = bash('read -n 1 -p "Continue? " answer')
+        self.assertIn('Ask the person at the keyboard: "Continue? "', out)
+        self.assertIn("save their answer as a value called 'answer'", out)
+        self.assertIn("stopping as soon as they have typed 1 letter", out)
+        self.assertNotIn("'1'", out)
+        self.assertNotIn("split their answer", out)
+
+    def test_read_with_timeout(self):
+        out = bash("read -t 5 answer")
+        self.assertIn("save their answer as a value called 'answer'", out)
+        self.assertIn("giving up if they take longer than 5 seconds", out)
+        self.assertNotIn("'5'", out)
+
+    def test_read_bundled_flags_with_setting(self):
+        out = bash("read -rn 1 key")
+        self.assertIn("save their answer as a value called 'key'", out)
+        self.assertNotIn("'1'", out)
+
+    def test_read_plain_flag_still_works(self):
+        out = bash('read -r -p "Name: " name')
+        self.assertIn('Ask the person at the keyboard: "Name: "', out)
+        self.assertIn("save their answer as a value called 'name'", out)
+
+    def test_read_array_flag_still_names_the_value(self):
+        out = bash("read -a items")
+        self.assertIn("'items'", out)
+
+    def test_read_two_names_still_splits(self):
+        out = bash("read first last")
+        self.assertIn("split their answer into values called 'first' and "
+                      "'last'", out)
+
+
+class TestBashPathologicalInput(unittest.TestCase):
+    def test_stacked_redirects_finish_quickly(self):
+        code = "cmd " + "> a.log " * 4000
+        self.assertIn("plain English", bash(code))
+
+    def test_wall_of_brackets_in_arithmetic_finishes_quickly(self):
+        code = "x=$(( " + "(" * 8000 + "1" + ")" * 8000 + " ))"
+        self.assertIn("plain English", bash(code))
+
+    def test_stacked_block_redirects_finish_quickly(self):
+        self.assertIn("plain English", bash("done " + "> a.txt " * 3000))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -533,6 +533,116 @@ class TestJavaRegressions(unittest.TestCase):
         self.assertLess(time.perf_counter() - start, 4.0)
         self.assertTrue(out.strip())
 
+    def test_self_assignment_with_mixed_signs_is_not_regrouped(self):
+        # `total - discount + shipping` is NOT "decrease total by
+        # (discount plus shipping)" — that flips the sign of shipping.
+        out = decode("total = total - discount + shipping;\n")
+        self.assertNotIn("Decrease 'total' by", out)
+        self.assertIn(
+            "Change 'total' to the value of 'total' minus the value of "
+            "'discount' plus the value of 'shipping'.",
+            out,
+        )
+        self.assertNotIn("Decrease 'count' by 1 plus 2", decode("count = count - 1 + 2;\n"))
+
+    def test_self_assignment_shortcut_still_used_when_it_is_safe(self):
+        self.assertIn("Decrease 'count' by 1.", decode("count = count - 1;\n"))
+        self.assertIn("Increase 'count' by 1.", decode("count = count + 1;\n"))
+        # A leading + can never be regrouped wrongly, so keep the nice wording.
+        self.assertIn("Increase 'total' by 'a' plus 'b'.", decode("total = total + a + b;\n"))
+        # Multiplication binds tighter than the minus, so this is safe too.
+        self.assertIn("Decrease 'total' by 'a' times 2.", decode("total = total - a * 2;\n"))
+
+    def test_scientific_notation_is_not_split_on_its_exponent_sign(self):
+        out = decode("double f = 1.5e-3 * mass;\n")
+        self.assertIn("set it to 1.5e-3 times 'mass'", out)
+        self.assertNotIn("the '5e' of '1'", out)
+        self.assertNotIn("minus 3", out)
+        out2 = decode("return 6.67e-11 * mass / (radius * radius);\n")
+        self.assertNotIn("the '67e' of '6'", out2)
+        self.assertIn("6.67e-11", out2)
+        # A real subtraction next to a scientific literal still splits.
+        self.assertIn(
+            "set it to 1e-3 plus 'y'", decode("double x = 1e-3 + y;\n")
+        )
+        # `x5e` is an ordinary name, so the minus after it is a real operator.
+        self.assertIn("'x5e' minus 3", decode("int z = x5e - 3;\n"))
+
+    def test_scientific_notation_line_finishes_fast(self):
+        code = "double d = " + " * ".join(["1.5e-3"] * 20000) + ";"
+        start = time.perf_counter()
+        out = translate(code, language="java")
+        self.assertLess(time.perf_counter() - start, 4.0)
+        self.assertTrue(out.strip())
+
+    def test_list_add_with_a_position_says_insert_not_append(self):
+        out = decode('names.add(0, "Ada");\n')
+        self.assertIn(
+            'Insert the text "Ada" into the list \'names\' at position 0',
+            out,
+        )
+        self.assertIn("pushing the later items along", out)
+        self.assertNotIn("to the end of the list", out)
+        # The single-value form is untouched.
+        self.assertIn(
+            'Add the text "Ada" to the end of the list \'names\'.',
+            decode('names.add("Ada");\n'),
+        )
+
+    def test_abstract_methods_in_a_class_are_described_not_quoted(self):
+        out = decode(
+            """
+            abstract class Shape {
+                public abstract double area();
+                protected abstract void draw(int x, String c);
+            }
+            """
+        )
+        self.assertNotIn("Run this instruction", out)
+        self.assertIn(
+            "An ability called 'area', which hands back a number with decimals.",
+            out,
+        )
+        self.assertIn(
+            "An ability called 'draw', given 'x' (a whole number) and "
+            "'c' (some text), which gives nothing back.",
+            out,
+        )
+        self.assertIn("Every blueprint built on this one must supply it.", out)
+
+    def test_generic_class_keeps_its_extends_and_implements(self):
+        out = decode("class Node<T> extends Base<T> implements Comparable<Node<T>> {\n}\n")
+        self.assertIn("building on the 'Base' blueprint", out)
+        self.assertIn("every ability listed in the 'Comparable' contract", out)
+        out2 = decode("class Stack<T> implements Iterable<T> {\n}\n")
+        self.assertIn("every ability listed in the 'Iterable' contract", out2)
+
+    def test_stacked_case_labels_on_separate_lines_merge(self):
+        out = decode(
+            """
+            switch (d) {
+            case 1:
+            case 2:
+            System.out.println("early");
+            break;
+            default:
+            System.out.println("late");
+            }
+            """
+        )
+        self.assertIn("If it is 1 or 2:", out)
+        self.assertNotIn("If it is 1:", out)
+        self.assertNotIn("If it is 2:", out)
+        self.assertIn("If none of the cases above matched:", out)
+        # The shared body belongs to the merged heading, and the default
+        # branch still gets its own body.
+        self.assertIn('Display the text "early" on the screen.', out)
+        self.assertIn('Display the text "late" on the screen.', out)
+
+    def test_trailing_bare_case_label_is_not_lost(self):
+        out = decode("switch (d) {\ncase 7:\n}\n")
+        self.assertIn("If it is 7:", out)
+
 
 if __name__ == "__main__":
     unittest.main()

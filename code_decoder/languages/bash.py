@@ -23,6 +23,9 @@ from ..core import Explanation, Translator, quote, register
 _IDENT = r"[A-Za-z_]\w*"
 _NUMBER = re.compile(r"^-?\d+(?:\.\d+)?$")
 
+# what a backslash escape actually puts on the screen
+_ESCAPE_TEXT = {"n": " ", "t": " ", "r": "", "a": "", "0": "", "e": ""}
+
 
 def _mask(line: str) -> str:
     """Length-preserving mask: the contents of '…', "…" and `…` become '~'
@@ -485,9 +488,11 @@ class _Walker:
         if m and not masked.startswith("done"):
             self._token(tok[m.start(2) :])
             return
-        if re.match(r"^fi\b", masked):
+        m = re.match(r"^fi\b\s*(.*)$", masked)
+        if m:
             if self.stack and self.stack[-1][0] == "if":
                 self.stack.pop()
+            self._close_extras(tok[m.start(1) :].strip())
             return
         m = re.match(r"^done\b\s*(.*)$", masked)
         if m:
@@ -495,7 +500,7 @@ class _Walker:
             if self.stack and self.stack[-1][0] in ("for", "while", "until"):
                 data = self.stack.pop()[1]
             rest = tok[m.start(1) :].strip()
-            rm = re.match(r"^<\s*(\S+)$", rest) if rest else None
+            rm = re.match(r"^<(?!<)\s*(\S+)\s*", rest) if rest else None
             if rm and isinstance(data, tuple) and data[0] == "read":
                 # `done < file`: the loop reads that file, not the incoming
                 # text — go back and correct the loop's opening sentence.
@@ -506,16 +511,21 @@ class _Walker:
                     depth,
                     text.replace("the incoming text", source, 1),
                 )
+                rest = rest[rm.end() :].strip()
+            self._close_extras(rest)
             return
-        if re.match(r"^esac\b", masked):
+        m = re.match(r"^esac\b\s*(.*)$", masked)
+        if m:
             if self.stack and self.stack[-1][0] == "casearm":
                 self.stack.pop()
             if self.stack and self.stack[-1][0] == "case":
                 self.stack.pop()
+            self._close_extras(tok[m.start(1) :].strip())
             return
         if masked.startswith("}"):
             if self.stack and self.stack[-1][0] in ("func", "group"):
                 self.stack.pop()
+            self._close_extras(tok[1:].strip())
             return
         if masked == "{":
             if self._swallow_brace:
@@ -1069,14 +1079,118 @@ class _Walker:
                 pieces.append(f"If that fails, {action}")
         return ". ".join(pieces) + "."
 
+    def _close_extras(self, rest: str) -> None:
+        """Anything written after a `fi` / `done` / `esac` / `}` closer.
+
+        Usually a redirection, and it applies to the whole block above, so it
+        gets its own follow-up step instead of being quietly thrown away.
+        """
+        rest = rest.strip()
+        if not rest:
+            return
+        notes: list[str] = []
+        guard = 0
+        while rest and guard < 20:
+            guard += 1
+            masked = _mask(rest)
+            m = re.match(r"^(&>|>)\s*/dev/null\s*(2>&1)?\s*", masked)
+            if m:
+                if m.group(2) or m.group(1) == "&>":
+                    notes.append(
+                        "nothing the steps above print, not even complaints, "
+                        "reaches the screen"
+                    )
+                else:
+                    notes.append(
+                        "everything the steps above print is thrown away "
+                        "instead of shown"
+                    )
+                rest = rest[m.end() :].strip()
+                continue
+            m = re.match(r"^<(?!<)\s*(\S+)\s*", masked)
+            if m:
+                target = rest[m.start(1) : m.end(1)]
+                notes.append(
+                    "the steps above take their input from the file "
+                    + self._path_desc(target)
+                )
+                rest = rest[m.end() :].strip()
+                continue
+            m = re.match(r"^(2|1|&)?(>>|>)\s*(\S+)\s*", masked)
+            if not m:
+                break
+            target = rest[m.start(3) : m.end(3)]
+            fd, arrow = m.group(1) or "1", m.group(2)
+            rest = rest[m.end() :].strip()
+            if target == "&1":
+                notes.append(
+                    "any complaints from the steps above go to the same place "
+                    "as their normal messages"
+                )
+                continue
+            if target == "&2":
+                notes.append(
+                    "everything the steps above print is shown as an error "
+                    "message"
+                )
+                continue
+            what, verb = {
+                "1": ("everything the steps above print", "is"),
+                "2": ("any complaints the steps above print", "are"),
+                "&": (
+                    "everything the steps above print, complaints included",
+                    "is",
+                ),
+            }[fd]
+            if target == "/dev/null":
+                notes.append(f"{what} {verb} thrown away instead of shown")
+            elif arrow == ">>":
+                notes.append(
+                    f"{what} {verb} added onto the end of the file "
+                    f"{self._path_desc(target)}"
+                )
+            else:
+                notes.append(
+                    f"{what} {verb} saved into the file "
+                    f"{self._path_desc(target)} "
+                    "(replacing anything already there)"
+                )
+        if notes:
+            sentence = _join(notes)
+            self._add(self.depth, sentence[0].upper() + sentence[1:] + ".")
+        if not rest:
+            return
+        # something else rode along, e.g. `fi && echo ok` or `done | sort`
+        m = re.match(r"^\|(?!\|)\s*(.+)$", rest)
+        if m:
+            self._add(
+                self.depth,
+                "Take everything the steps above print and feed it into "
+                "this: " + _lower(self._statement(m.group(1))) + ".",
+            )
+            return
+        m = re.match(r"^(&&|\|\|)\s*(.+)$", rest)
+        if m:
+            lead = "If that works, " if m.group(1) == "&&" else "If that fails, "
+            self._add(self.depth, lead + _lower(self._statement(m.group(2))) + ".")
+            return
+        self._add(self.depth, f"Run this instruction: `{rest}`")
+
     def _extract_redirects(self, tok: str) -> tuple[str, str]:
         """Peel common redirections off the end; return (command, suffix)."""
         suffix = ""
         changed = True
-        while changed:
+        rounds = 0
+        # real commands never stack more than a couple of redirections; the
+        # cap keeps absurd input from taking forever (it just falls back to
+        # quoting the line verbatim)
+        while changed and rounds < 12:
+            rounds += 1
             changed = False
             masked = _mask(tok)
-            m = re.search(r"\s*(&>|2>&1\s*>|>)\s*/dev/null\s*(2>&1)?\s*$", masked)
+            m = re.search(
+                r"(?<![0-9])\s*(&>|2>&1\s*>|>)\s*/dev/null\s*(2>&1)?\s*$", masked
+            )
             if m:
                 everything = bool(m.group(2)) or m.group(1) == "&>"
                 what = (
@@ -1103,7 +1217,29 @@ class _Walker:
                 tok = tok[: m.start()].strip()
                 changed = True
                 continue
-            m = re.search(r"\s*(>>|>)\s*(\S+)\s*$", masked)
+            # `2> file` (complaints only), `1> file`, `&> file` (both)
+            m = re.search(r"(?:^|\s)(2|1|&)(>>|>)\s*(\S+)\s*$", masked)
+            if m and m.group(3) not in ("&1", "&2"):
+                target = tok[m.start(3) : m.end(3)]
+                pd = self._path_desc(target)
+                what = {
+                    "2": "any complaints it prints",
+                    "1": "whatever it prints",
+                    "&": "everything it prints (complaints included)",
+                }[m.group(1)]
+                if m.group(2) == ">>":
+                    suffix = (
+                        f", adding {what} onto the end of the file {pd}" + suffix
+                    )
+                else:
+                    suffix = (
+                        f", saving {what} into the file {pd} "
+                        "(replacing anything already there)" + suffix
+                    )
+                tok = tok[: m.start()].strip()
+                changed = True
+                continue
+            m = re.search(r"(?<![0-9&])\s*(>>|>)\s*(\S+)\s*$", masked)
             if m and m.group(2) != "&2":
                 target = tok[m.start(2) : m.end(2)]
                 pd = self._path_desc(target)
@@ -1120,8 +1256,9 @@ class _Walker:
                 tok = tok[: m.start()].strip()
                 changed = True
                 continue
-            m = re.search(r"\s*<\s*(\S+)\s*$", masked)
-            if m and not masked[: m.start() + 2].rstrip().endswith("<"):
+            # `< file`, but never `<<` (here-document) or `<<<` (here-string)
+            m = re.search(r"(?<!<)\s*<(?!<)\s*(\S+)\s*$", masked)
+            if m:
                 target = tok[m.start(1) : m.end(1)]
                 suffix = (
                     f", reading its input from the file "
@@ -1568,7 +1705,12 @@ class _Walker:
             return self._display_one(args[0], suffix)
         # echo with several words: bash joins them with single spaces
         joined = " ".join(args)
-        if all(not _mask(a).strip("\"'").startswith("$") and "$" not in _mask(a) for a in args):
+        # look at the raw words: _mask() blanks out quoted text, so a `$name`
+        # inside quotes would otherwise be mistaken for ordinary letters.
+        # Single-quoted words are exempt — there a `$` really is just a `$`.
+        if all(
+            a.startswith("'") or ("$" not in a and "`" not in a) for a in args
+        ):
             text = " ".join(a.strip("\"'") for a in args)
             return f'Display the message "{text}" on the screen{suffix}.'
         return self._display_one('"' + " ".join(a.strip('"') for a in args) + '"', suffix)
@@ -1622,11 +1764,30 @@ class _Walker:
     def _read_sentence(self, args: list[str]) -> str:
         prompt = None
         names: list[str] = []
+        limits: list[str] = []
         i = 0
         while i < len(args):
             a = args[i]
-            if a == "-p" and i + 1 < len(args):
-                prompt = args[i + 1].strip("\"'")
+            # settings such as -n, -t and -p swallow the word right after
+            # them, which is NOT a name to store the answer in. (`-a list`
+            # is different: there the word after it IS the name, so it falls
+            # through to be recorded below.)
+            flag = re.fullmatch(r"-([A-Za-z]+)", a)
+            last = flag.group(1)[-1] if flag else ""
+            if last and last in "pnNtdui" and i + 1 < len(args):
+                setting = args[i + 1].strip("\"'")
+                if last == "p":
+                    prompt = setting
+                elif last in "nN":
+                    unit = "letter" if setting == "1" else "letters"
+                    limits.append(
+                        f"stopping as soon as they have typed {setting} {unit}"
+                    )
+                elif last == "t":
+                    unit = "second" if setting == "1" else "seconds"
+                    limits.append(
+                        f"giving up if they take longer than {setting} {unit}"
+                    )
                 i += 2
                 continue
             if a.startswith("-"):
@@ -1646,13 +1807,15 @@ class _Walker:
                 else "save their answer for later"
             )
         )
+        extra = ", " + _join(limits) if limits else ""
         if prompt:
             return (
-                f'Ask the person at the keyboard: "{prompt}" — then {stored}.'
+                f'Ask the person at the keyboard: "{prompt}" — then '
+                f"{stored}{extra}."
             )
         return (
             f"Wait for the person at the keyboard to type something and "
-            f"press Enter, then {stored}."
+            f"press Enter, then {stored}{extra}."
         )
 
     # ---- grep / tar / find --------------------------------------------
@@ -1950,7 +2113,11 @@ class _Walker:
 
     def _arith_value(self, expr: str) -> str:
         expr = expr.strip()
-        while expr.startswith("(") and expr.endswith(")"):
+        peels = 0
+        # cap the unwrapping so a wall of brackets cannot take forever; past
+        # the cap the sum is simply quoted verbatim
+        while expr.startswith("(") and expr.endswith(")") and peels < 24:
+            peels += 1
             depth = 0
             whole = True
             for i, ch in enumerate(expr):
@@ -1997,9 +2164,13 @@ class _Walker:
                     pieces.append(expr[start:i])
                     start = i + 1
                 pieces.append(expr[start:])
+                if any("(" in p for p in pieces):
+                    # a bracketed group changes the order the sums happen in;
+                    # flattening it into words would state the wrong answer
+                    break
                 return word.join(self._arith_value(p) for p in pieces)
         m = re.match(r"^(.+?)%(.+)$", expr)
-        if m:
+        if m and "(" not in expr:
             return (
                 f"the remainder of dividing {self._arith_value(m.group(1))} "
                 f"by {self._arith_value(m.group(2))}"
@@ -2131,7 +2302,9 @@ class _Walker:
         while i < len(body):
             ch = body[i]
             if ch == "\\" and i + 1 < len(body):
-                buf += body[i + 1]
+                # \n and \t stand for the line break / gap they produce, not
+                # for the letters "n" and "t"
+                buf += _ESCAPE_TEXT.get(body[i + 1], body[i + 1])
                 i += 2
                 continue
             if ch == "$" and i + 1 < len(body):

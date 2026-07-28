@@ -437,5 +437,263 @@ class TestCFamilyRegressions(unittest.TestCase):
         self.assertNotIn("loop", out.lower())
 
 
+class TestRegressions(unittest.TestCase):
+    """Cases that used to produce confidently wrong English."""
+
+    # -- comparisons used as a value ------------------------------------
+
+    def test_returned_comparison_is_not_read_as_arithmetic(self):
+        out = c("int is_even(int n) { return n % 2 == 0; }").lower()
+        self.assertIn("whether the remainder of dividing 'n' by 2 is equal to 0", out)
+        self.assertNotIn("by `2 == 0`", out)
+
+    def test_returned_comparison_after_addition_keeps_its_grouping(self):
+        out = c("int f(int a, int b) { return a + 1 > b; }").lower()
+        self.assertIn("whether 'a' plus 1 is more than 'b'", out)
+        self.assertNotIn("`1 > b`", out)
+
+    def test_comparison_stored_in_a_variable(self):
+        out = c("int g(int n) { int ok = n % 3 == 0; return ok; }").lower()
+        self.assertIn("whether the remainder of dividing 'n' by 3 is equal to 0", out)
+
+    def test_plain_returned_comparison(self):
+        out = c("int h(int a, int b) { return a == b; }").lower()
+        self.assertIn("whether 'a' is equal to 'b'", out)
+
+    def test_chained_comparison_stays_a_verbatim_quote(self):
+        # `a == b == c` really means `(a == b) == c`; rather than guess, the
+        # translator quotes it.
+        out = c("int h(int a, int b, int c) { return a == b == c; }")
+        self.assertIn("`a == b == c`", out)
+
+    def test_bit_shift_is_not_mistaken_for_a_comparison(self):
+        out = c("int k(int x) { return x << 2; }").lower()
+        self.assertIn("'x' doubled 2 times", out)
+        self.assertNotIn("whether", out)
+
+    # -- brace-less bodies on the next line ------------------------------
+
+    def test_braceless_while_body_is_nested_under_the_loop(self):
+        out = c(
+            "int main(void) {\n"
+            "    int y = 0;\n"
+            "    while (y < 3)\n"
+            "        y++;\n"
+            "    return 0;\n"
+            "}"
+        )
+        self.assertIn("As long as 'y' is less than 3, keep repeating", out)
+        self.assertNotIn("doing nothing over and over", out)
+        # the body must be indented one level deeper than the header
+        lines = out.splitlines()
+        header = next(i for i, ln in enumerate(lines) if "keep repeating" in ln)
+        body = next(i for i, ln in enumerate(lines) if "Increase 'y' by 1" in ln)
+        self.assertEqual(body, header + 1)
+        self.assertGreater(
+            len(lines[body]) - len(lines[body].lstrip()),
+            len(lines[header]) - len(lines[header].lstrip()),
+        )
+
+    def test_braceless_for_body_is_not_reported_as_missing(self):
+        out = c(
+            "int main(void) {\n"
+            "    int z = 0;\n"
+            "    for (int i = 0; i < 3; i++)\n"
+            "        z += i;\n"
+            "    return 0;\n"
+            "}"
+        )
+        self.assertIn("Repeat the following 3 times, counting 'i' up from 0:", out)
+        self.assertNotIn("no separate steps to repeat", out)
+
+    def test_braceless_if_else_body_is_not_unconditional(self):
+        out = c(
+            "void f(int a) {\n"
+            "    if (a == 1)\n"
+            "        a = 2;\n"
+            "    else if (a == 2)\n"
+            "        a = 3;\n"
+            "    else\n"
+            "        a = 4;\n"
+            "}"
+        )
+        lines = out.splitlines()
+        for cond, action in (
+            ("If 'a' is equal to 1", "Change 'a' to 2"),
+            ("Otherwise, if 'a' is equal to 2", "Change 'a' to 3"),
+            ("Otherwise:", "Change 'a' to 4"),
+        ):
+            h = next(i for i, ln in enumerate(lines) if cond in ln)
+            b = next(i for i, ln in enumerate(lines) if action in ln)
+            self.assertEqual(b, h + 1, cond)
+            self.assertGreater(
+                len(lines[b]) - len(lines[b].lstrip()),
+                len(lines[h]) - len(lines[h].lstrip()),
+                cond,
+            )
+
+    def test_semicolon_body_still_reads_as_an_empty_loop(self):
+        out = c("int main(void) {\n    while (busy);\n    return 0;\n}")
+        self.assertIn("doing nothing over and over", out)
+
+    def test_allman_braces_do_not_double_indent(self):
+        out = c(
+            "void f(int y)\n"
+            "{\n"
+            "    if (y > 1)\n"
+            "    {\n"
+            "        y = 2;\n"
+            "    }\n"
+            "}"
+        )
+        lines = out.splitlines()
+        h = next(i for i, ln in enumerate(lines) if "If 'y' is more than 1" in ln)
+        b = next(i for i, ln in enumerate(lines) if "Change 'y' to 2" in ln)
+        self.assertEqual(b, h + 1)
+
+    # -- x = x - a + b ---------------------------------------------------
+
+    def test_subtracting_then_adding_keeps_the_right_grouping(self):
+        out = c(
+            "int main(void) {\n"
+            "    int total = 100, discount = 20, tax = 5;\n"
+            "    total = total - discount + tax;\n"
+            "    return 0;\n"
+            "}"
+        ).lower()
+        self.assertIn("minus the value of 'discount' plus the value of 'tax'", out)
+        self.assertNotIn("decrease 'total' by 'discount' plus 'tax'", out)
+
+    def test_simple_subtraction_keeps_the_short_wording(self):
+        out = c(
+            "int main(void) {\n"
+            "    int total = 100, discount = 20;\n"
+            "    total = total - discount;\n"
+            "    return 0;\n"
+            "}"
+        ).lower()
+        self.assertIn("decrease 'total' by the value of 'discount'", out)
+
+    def test_adding_then_subtracting_keeps_the_short_wording(self):
+        # t + (d - x) really is (t + d) - x, so this shortcut stays correct.
+        out = c(
+            "int main(void) {\n"
+            "    int t = 1, d = 2, x = 3;\n"
+            "    t = t + d - x;\n"
+            "    return 0;\n"
+            "}"
+        ).lower()
+        self.assertIn("increase 't' by 'd' minus 'x'", out)
+
+
+class TestCppRegressions(unittest.TestCase):
+    def test_prototype_returning_an_object_creates_nothing(self):
+        out = cpp("Point make_point(int x, int y);")
+        self.assertIn("Announce ahead of time", out)
+        self.assertIn("'make_point'", out)
+        self.assertIn("'Point' blueprint", out)
+        self.assertNotIn("Create a new object called 'make_point'", out)
+
+    def test_object_creation_is_still_recognised(self):
+        out = cpp("int main() { Point p(x, y); Rect r(3.0, 4.0); }").lower()
+        self.assertIn("create a new object called 'p' from the 'point' blueprint", out)
+        self.assertIn("create a new object called 'r' from the 'rect' blueprint", out)
+
+    def test_object_creation_with_arithmetic_argument(self):
+        out = cpp("int main() { Matrix m(rows * cols, 0); }").lower()
+        self.assertIn("create a new object called 'm' from the 'matrix' blueprint", out)
+
+    def test_declared_constructor_inside_a_class_does_not_run(self):
+        out = cpp(
+            "class Logger {\n"
+            "public:\n"
+            "    Logger(const string &prefix);\n"
+            "    ~Logger();\n"
+            "    void write(const string &m);\n"
+            "};"
+        )
+        self.assertIn("Whenever a new logger is created", out)
+        self.assertIn("'prefix' (a piece of text)", out)
+        self.assertIn("set-up steps are written elsewhere", out)
+        self.assertIn("thrown away", out)
+        self.assertNotIn("Run the set of instructions called 'Logger'", out)
+        self.assertNotIn("Run this instruction: `~Logger()`", out)
+
+    def test_out_of_class_method_definition_is_explained(self):
+        out = cpp("void Logger::write(const string &m) {\n    n_ = n_ + 1;\n}")
+        self.assertIn("'Logger' blueprint's ability called 'write'", out)
+        self.assertIn("'m' (a piece of text)", out)
+        self.assertNotIn("Under the instruction", out)
+
+    def test_out_of_class_constructor_and_destructor(self):
+        out = cpp(
+            "Logger::Logger(int n) : n_(n) {\n"
+            "    n_ = 0;\n"
+            "}\n"
+            "Logger::~Logger() {\n"
+            "    n_ = 0;\n"
+            "}"
+        )
+        self.assertIn("Whenever a new logger is created", out)
+        self.assertIn("stores the value of 'n' as its 'n_'", out)
+        self.assertIn("When a logger is thrown away", out)
+        self.assertNotIn("Under the instruction", out)
+
+    def test_const_override_method_is_explained(self):
+        out = cpp(
+            "class Rect {\n"
+            "public:\n"
+            "    double area() const override {\n"
+            "        return w * h;\n"
+            "    }\n"
+            "};"
+        )
+        self.assertIn("Give each one an ability called 'area'", out)
+        self.assertIn("hands back a decimal number", out)
+        self.assertNotIn("Under the instruction", out)
+        self.assertNotIn("verride", out)
+
+    def test_one_line_constructor_with_a_starting_list(self):
+        out = cpp("class A {\npublic:\n    A(int a) : x(a) {}\n    A() {}\n};")
+        self.assertIn("stores the value of 'a' as its 'x'", out)
+        self.assertIn("Whenever a new a is created, nothing else happens.", out)
+        self.assertNotIn("Run this instruction: `A(int a)", out)
+
+
+class TestNeverHangs(unittest.TestCase):
+    """The invariant that no input can make translate() crawl or raise."""
+
+    def _under_a_second(self, code, language):
+        import time
+
+        start = time.time()
+        translate(code, language=language)
+        elapsed = time.time() - start
+        self.assertLess(elapsed, 1.0, f"{language} took {elapsed:.2f}s")
+
+    def test_unterminated_block_comment_is_fast(self):
+        for language in ("c", "cpp"):
+            self._under_a_second("/*" + "*" * 20000 + "\nint x = 1;", language)
+
+    def test_deeply_nested_parentheses_are_fast(self):
+        code = "int x = " + "(" * 20000 + "1" + ")" * 20000 + ";"
+        for language in ("c", "cpp"):
+            self._under_a_second(code, language)
+
+    def test_long_comparison_chain_is_fast(self):
+        code = "int f(void) { return " + " == ".join(["a"] * 5000) + "; }"
+        for language in ("c", "cpp"):
+            self._under_a_second(code, language)
+
+    def test_many_braceless_headers_are_fast(self):
+        code = "\n".join(["if (a)"] * 3000 + ["x = 1;"])
+        for language in ("c", "cpp"):
+            self._under_a_second(code, language)
+
+    def test_block_comment_still_becomes_a_note(self):
+        out = c("/****\n * Adds two numbers.\n ****/\nint x = 1;")
+        self.assertIn('Note from the programmer: "Adds two numbers."', out)
+
+
 if __name__ == "__main__":
     unittest.main()

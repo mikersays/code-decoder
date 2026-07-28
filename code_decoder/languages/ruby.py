@@ -162,6 +162,37 @@ def _bracket_balance(masked: str) -> int:
     return balance
 
 
+def _self_contained(masked: str) -> bool:
+    """True if brackets in an already-masked chunk open and close within it.
+
+    A chunk that dips below zero — like `"apple").add("pear"` sliced out of
+    `cart.add("apple").add("pear")` — is a mis-slice, not a real argument
+    list, so callers fall back to quoting the line verbatim."""
+    depth = 0
+    for ch in masked:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
+def _close_brace(masked: str, open_at: int) -> int:
+    """Position of the '}' matching the '{' at open_at, or -1."""
+    depth = 0
+    for i in range(open_at, len(masked)):
+        ch = masked[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
 def _whole_wrapped(masked: str, open_ch: str, close_ch: str) -> bool:
     """True if the first open_ch closes exactly at the final character."""
     masked = masked.strip()
@@ -320,7 +351,11 @@ class RubyTranslator(Translator):
         try:
             text = code if isinstance(code, str) else str(code)
             walker = _Walker(exp)
-            pending = ""  # joins lines while a (, [ or { literal is still open
+            # Lines collected while a (, [ or { literal is still open. The
+            # balance is carried along rather than recomputed over the whole
+            # buffer each line, which would be quadratic on a long list; the
+            # line cap stops one unclosed bracket swallowing a whole file.
+            pending, pending_bal = [], 0
             for raw in text.splitlines():
                 try:
                     if walker.heredoc is not None:
@@ -330,27 +365,31 @@ class RubyTranslator(Translator):
                     line = raw.strip()
                     if pending:
                         piece, _ = _strip_comment(line)
-                        pending = (pending + " " + piece).strip()
-                        if _bracket_balance(_mask(pending)) > 0:
+                        pending.append(piece.strip())
+                        pending_bal += _bracket_balance(_mask(piece))
+                        if pending_bal > 0 and len(pending) < 5000:
                             continue
-                        line, pending = pending, ""
-                        walker.feed(line)
+                        joined = " ".join(p for p in pending if p)
+                        pending, pending_bal = [], 0
+                        walker.feed(joined)
                         continue
                     piece, comment = _strip_comment(line)
-                    if comment is None and _bracket_balance(_mask(piece)) > 0:
-                        pending = piece.strip()
+                    balance = _bracket_balance(_mask(piece))
+                    if comment is None and balance > 0:
+                        pending, pending_bal = [piece.strip()], balance
                         continue
                     walker.feed(raw)
                 except Exception:
                     stripped = raw.strip()
-                    pending = ""
+                    pending, pending_bal = [], 0
                     if stripped:
                         exp.add(walker.depth, f"Run this instruction: `{stripped}`.")
             if pending:
+                joined = " ".join(p for p in pending if p)
                 try:
-                    walker.feed(pending)
+                    walker.feed(joined)
                 except Exception:
-                    exp.add(walker.depth, f"Run this instruction: `{pending}`.")
+                    exp.add(walker.depth, f"Run this instruction: `{joined}`.")
         except Exception:
             pass
         return exp
@@ -364,6 +403,10 @@ class _Walker:
         self.stack = []  # frames: (kind, data) — kind in def/class/if/do/case/when/…
         self.known = set()  # variable names already introduced
         self.heredoc = None  # closing word of an open <<~/<<- text block
+        # open `x = if …` / `x = case …` value blocks: (stack length, described
+        # target). Lets bodies say "use this as the value for 'x'" instead of
+        # mistaking them for the surrounding method's answer.
+        self.value_blocks = []
 
     @property
     def depth(self):
@@ -377,6 +420,10 @@ class _Walker:
 
     def _in_def(self):
         return any(kind == "def" for kind, _ in self.stack)
+
+    def _value_block_target(self):
+        """Description of the value a `x = if …` block is being worked out for."""
+        return self.value_blocks[-1][1] if self.value_blocks else None
 
     # ------------------------------------------------------------------
 
@@ -429,6 +476,8 @@ class _Walker:
                 kind, _ = self.stack.pop()
                 if kind == "when" and self.stack:
                     self.stack.pop()  # the enclosing 'case' closes with this same end
+            while self.value_blocks and self.value_blocks[-1][0] >= len(self.stack):
+                self.value_blocks.pop()
             return
 
         if re.match(r"^elsif\b", masked):
@@ -439,13 +488,19 @@ class _Walker:
             )
             return
 
-        if masked == "else":
+        if re.match(r"^else\b", masked):
+            body = code[len("else") :].strip()  # one-line `else <value>` form
             if self.stack and self.stack[-1][0] == "when":
                 self.stack.pop()
                 self.exp.add(self.depth, f"If it is none of those:{note}")
                 self.stack.append(("when", None))
             else:
                 self.exp.add(max(self.depth - 1, 0), f"Otherwise:{note}")
+            if body:
+                self.exp.add(
+                    self.depth,
+                    self._sentence(body) or f"Run this instruction: `{body}`.",
+                )
             return
 
         if re.match(r"^when\b", masked):
@@ -485,6 +540,33 @@ class _Walker:
                 max(self.depth - 1, 0),
                 f"Finally, no matter what happened above:{note}",
             )
+            return
+
+        # ---- `x = if …` / `x = case …`: a whole block used as one value --
+        vb = re.match(
+            r"^(?P<t>@{0,2}[\w.\[\]]+)\s*(?P<op>\|\|=|=)\s*(?P<kw>if|unless|case|begin)\b",
+            masked,
+        )
+        if vb and not re.search(r"\bend\s*$", masked):
+            target = re.sub(
+                r"\s*(?:\|\|)?=\s*$", "", code[: vb.start("kw")].rstrip()
+            ).strip()
+            if re.fullmatch(_IDENT, target):
+                self.known.add(target)
+            described = self._target(target)
+            if vb.group("op") == "||=":
+                lead = (
+                    f"If {described} has no value yet, work one out and store "
+                    f"it there, as follows:"
+                )
+            else:
+                lead = f"Work out a value and store it as {described}, as follows:"
+            self.exp.add(self.depth, lead + note)
+            before = len(self.stack)
+            self.value_blocks.append((before, described))
+            self.feed(code[vb.start("kw") :])
+            if len(self.stack) <= before:
+                self.value_blocks.pop()  # nothing was opened after all
             return
 
         # ---- one-line modifier forms: `puts x if y` --------------------
@@ -868,26 +950,40 @@ class _Walker:
         self.stack.append(("do", None))
 
     _INLINE_BLOCK = re.compile(
-        r"^(?P<recv>[^={]+?)\.(?P<meth>each_with_index|each|times|map|collect"
+        r"\.(?P<meth>each_with_index|each|times|map|collect"
         r"|select|filter|reject|upto|downto|find|detect|sort_by)"
-        r"\s*(?:\(\s*(?P<marg>[^()]*?)\s*\))?\s*\{\s*"
-        r"(?:\|(?P<vars>[^|]*)\|)?\s*(?P<body>.+?)\s*\}\s*$"
+        r"\s*(?:\(\s*(?P<marg>[^()]*?)\s*\))?\s*(?P<brace>\{)\s*"
+        r"(?:\|(?P<vars>[^|]*)\|)?"
     )
 
     def _emit_inline_block_stmt(self, code, note) -> bool:
-        m = self._INLINE_BLOCK.match(code)
-        if not m:
-            return False
-        sentence = self._block_header_sentence(
-            m.group("recv"), m.group("meth"), m.group("vars"), m.group("marg")
-        )
-        if not sentence:
-            return False
-        self.exp.add(self.depth, sentence + note)
-        body = m.group("body").strip()
-        body_sentence = self._sentence(body) or f"Run this instruction: `{body}`."
-        self.exp.add(self.depth + 1, body_sentence)
-        return True
+        code = code.strip()
+        masked = _mask(code)
+        # Pick the block whose '}' closes the whole line. In a chain such as
+        # `nums.select { … }.each { … }` the earlier block belongs to the
+        # receiver; matching the first '{' would swallow the rest of the line
+        # into its body and quietly drop the last step.
+        for tries, m in enumerate(self._INLINE_BLOCK.finditer(masked)):
+            if tries >= 12:  # a pathological line must not cost a scan each
+                break
+            if m.start() == 0 or _close_brace(masked, m.start("brace")) != len(code) - 1:
+                continue
+            recv = code[: m.start()]
+            if not recv.strip() or _find_top(_mask(recv), "=") >= 0:
+                continue
+            body = code[m.end() : -1].strip()
+            if not body:
+                continue
+            sentence = self._block_header_sentence(
+                recv, m.group("meth"), m.group("vars"), m.group("marg")
+            )
+            if not sentence:
+                return False
+            self.exp.add(self.depth, sentence + note)
+            body_sentence = self._sentence(body) or f"Run this instruction: `{body}`."
+            self.exp.add(self.depth + 1, body_sentence)
+            return True
+        return False
 
     # ------------------------------------------------------------------
     # plain statements -> one sentence (or None for the caller's fallback)
@@ -990,18 +1086,23 @@ class _Walker:
             if left and right:
                 return f"Add {self._expr(right)} to the end of {self._expr(left)}."
 
-        # implicit return of a simple value at the end of a method
-        if self._in_def() and (
+        simple_value = (
             re.fullmatch(_IDENT, code)
             or re.fullmatch(r"@\w+", code)
             or _STR_LIT.match(masked)
             or _NUMBER.match(code)
-        ):
+        )
+        # a lone value inside `x = if …`: that branch's answer becomes x
+        held = self._value_block_target()
+        if held is not None and simple_value:
+            return f"Use {self._expr(code)} as the value for {held}."
+        # implicit return of a simple value at the end of a method
+        if self._in_def() and held is None and simple_value:
             return (
                 f"The answer these instructions hand back is {self._expr(code)}."
             )
         # implicit return of a yes/no check: `@salary >= 100_000` in a method
-        if self._in_def() and any(
+        if self._in_def() and held is None and any(
             _find_top(masked, op) > 0 for op in ("==", "!=", ">=", "<=", ">", "<")
         ):
             described = self._cond(code)
@@ -1320,7 +1421,7 @@ class _Walker:
             % _IDENT,
             code,
         )
-        if m:
+        if m and _self_contained(_mask(m.group("args") or "")):
             args = _split_top(m.group("args")) if m.group("args") else []
             base = self._recv_call(m.group("recv"), m.group("meth"), args)
             base = base.rstrip(".")
@@ -1334,7 +1435,7 @@ class _Walker:
             % _IDENT,
             code,
         )
-        if m:
+        if m and _self_contained(_mask(m.group("args") or "")):
             args = _split_top(m.group("args")) if m.group("args") else []
             return self._recv_call(m.group("recv"), m.group("meth"), args)
         # receiver.method arg1, arg2 — the same call without parentheses
@@ -1359,9 +1460,13 @@ class _Walker:
                     f"report {self._expr(parts[1])}."
                 )
             return f"Stop everything with an error and report {self._expr(rest)}."
-        skip = ("puts", "print", "p", "pp", "return", "yield", "require")
+        skip = (
+            "puts", "print", "p", "pp", "return", "yield", "require",
+            "if", "unless", "else", "elsif", "then", "end", "when", "case",
+            "while", "until", "do", "begin", "rescue", "ensure",
+        )
         m = re.match(r"^(%s)\s*\((.*)\)$" % _IDENT, code)
-        if m and m.group(1) not in skip:
+        if m and m.group(1) not in skip and _self_contained(_mask(m.group(2))):
             args = _split_top(m.group(2)) if m.group(2).strip() else []
             text = f"Run the set of instructions called {quote(m.group(1))}"
             if args:
@@ -1519,17 +1624,36 @@ class _Walker:
                 f"{self._expr(body.strip())}"
             )
 
-        # inline map/select as a value
-        m = re.match(
-            r"^(.+?)\.(map|collect|select|filter|reject|find|detect|sort_by|sum)"
-            r"\s*\{\s*\|(\w+)\|\s*(.+)\}\s*$",
-            t,
-        )
+        # inline map/select as a value. Take the block whose '}' closes the
+        # whole expression, so in a chain like `nums.select { … }.map { … }`
+        # the earlier block stays part of the receiver instead of being
+        # swallowed into this one's body.
+        m = None
+        for tries, hm in enumerate(
+            re.finditer(
+                r"\.(map|collect|select|filter|reject|find|detect|sort_by|sum)"
+                r"\s*(\{)\s*\|(\w+)\|",
+                masked,
+            )
+        ):
+            if tries >= 12:  # keep a pathological line from costing a scan each
+                break
+            if hm.start() > 0 and _close_brace(masked, hm.start(2)) == len(t) - 1:
+                m = hm
+                break
         if m:
-            recv, meth, var, body = m.groups()
+            recv, meth, var = t[: m.start()], m.group(1), m.group(3)
             self.known.add(var)
-            body = body.strip()
+            body = t[m.end() : -1].strip()
+            # a block earlier in the chain: read the steps in order rather than
+            # burying the first one inside the second's description
+            chained = "{" in _mask(recv)
             if meth in ("map", "collect"):
+                if chained:
+                    return (
+                        f"{self._expr(recv)}, and then with each of those items "
+                        f"(call it {quote(var)}) replaced by {self._expr(body)}"
+                    )
                 return (
                     f"a new list made by taking each item of {self._expr(recv)} "
                     f"(call it {quote(var)}) and replacing it with {self._expr(body)}"
@@ -1550,6 +1674,11 @@ class _Walker:
                     f"(calling each one {quote(var)}) and adding up {self._expr(body)}"
                 )
             keep = "keeping only" if meth in ("select", "filter") else "leaving out"
+            if chained:
+                return (
+                    f"{self._expr(recv)}, and then {keep} the items "
+                    f"(each called {quote(var)}) where {self._cond(body)}"
+                )
             return (
                 f"a new list made from {self._expr(recv)}, {keep} the items "
                 f"(each called {quote(var)}) where {self._cond(body)}"

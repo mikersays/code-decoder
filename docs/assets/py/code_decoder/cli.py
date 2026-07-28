@@ -46,7 +46,13 @@ def main(argv: list[str] | None = None) -> int:
     else:
         if sys.stdin.isatty():
             parser.error("give me a source file, or pipe code on standard input")
-        code = sys.stdin.read()
+        # Read bytes where we can: piped input is often not valid UTF-8, and a
+        # decoding crash would be a worse answer than a few replacement marks.
+        stream = getattr(sys.stdin, "buffer", None)
+        if stream is None:
+            code = sys.stdin.read()
+        else:
+            code = stream.read().decode("utf-8", errors="replace")
 
     try:
         print(core.translate(code, language=args.language, filename=filename), end="")
