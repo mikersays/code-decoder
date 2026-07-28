@@ -44,6 +44,21 @@ def _humanize_class(name: str) -> str:
     return " ".join(w.lower() for w in words) or name.lower()
 
 
+# Built-in classes whose bare name is jargon ("string", "array", "hash").
+# (phrase for an empty one, phrase for a filled-in one).
+_BUILTIN_NEW = {
+    "String": ("empty piece of text", "piece of text"),
+    "Hash": ("empty lookup table", "lookup table"),
+    "Array": ("empty list", "list"),
+    "Set": ("empty collection that ignores duplicates",
+            "collection that ignores duplicates"),
+    "Integer": ("number", "number"),
+    "Float": ("number", "number"),
+    "Struct": ("group of named details", "group of named details"),
+    "Time": ("moment in time", "moment in time"),
+}
+
+
 def _pluralize(noun: str) -> str:
     if re.search(r"(s|x|z|ch|sh)$", noun):
         return noun + "es"
@@ -312,6 +327,10 @@ _PREDICATES = {
     "none?": "{0} has no items",
 }
 
+# `things.reject(&:done)` — Ruby's everyday shorthand for "check each item's
+# 'done'". One variable-length run only, so it stays cheap on long lines.
+_AMP_CALL = re.compile(r"^(.+)\.(\w+[?!]?)\(\s*&:(\w+[?!]?)\s*\)$")
+
 _COMPARES = (
     ("==", "is equal to"),
     ("!=", "is not"),
@@ -402,6 +421,9 @@ class _Walker:
         self.exp = exp
         self.stack = []  # frames: (kind, data) — kind in def/class/if/do/case/when/…
         self.known = set()  # variable names already introduced
+        # names we have already described as a list / a lookup table, so
+        # `thing.each do |a, b|` can tell pairs-in-a-list from real entries
+        self.kinds = {}
         self.heredoc = None  # closing word of an open <<~/<<- text block
         # open `x = if …` / `x = case …` value blocks: (stack length, described
         # target). Lets bodies say "use this as the value for 'x'" instead of
@@ -424,6 +446,20 @@ class _Walker:
     def _value_block_target(self):
         """Description of the value a `x = if …` block is being worked out for."""
         return self.value_blocks[-1][1] if self.value_blocks else None
+
+    def _emit_handler(self, sentence) -> None:
+        """Place a `rescue`/`ensure` clause. After a `begin` it is a sibling of
+        'Try the following steps:'. Written straight inside a `def` (or a
+        `do` block) there is no `begin` frame to be a sibling of, so it has to
+        stay a step *of that method* — otherwise it escapes to the level above
+        and reads as a rule about the whole program."""
+        if self.stack and self.stack[-1][0] != "begin":
+            if self.stack[-1][0] == "rescue":
+                self.stack.pop()  # a second clause replaces the first
+            self.exp.add(self.depth, sentence)
+            self.stack.append(("rescue", None))
+            return
+        self.exp.add(max(self.depth - 1, 0), sentence)
 
     # ------------------------------------------------------------------
 
@@ -474,8 +510,9 @@ class _Walker:
         if re.match(r"^end(\b|$)", masked) and not masked.startswith("end_"):
             if self.stack:
                 kind, _ = self.stack.pop()
-                if kind == "when" and self.stack:
-                    self.stack.pop()  # the enclosing 'case' closes with this same end
+                if kind in ("when", "rescue") and self.stack:
+                    # the enclosing 'case' / 'def' closes with this same end
+                    self.stack.pop()
             while self.value_blocks and self.value_blocks[-1][0] >= len(self.stack):
                 self.value_blocks.pop()
             return
@@ -528,18 +565,28 @@ class _Walker:
         if re.match(r"^rescue\b", masked):
             rest = code[len("rescue") :].strip()
             m = re.search(r"=>\s*(\w+)\s*$", rest)
-            saved = f", remembering the problem as {quote(m.group(1))}" if m else ""
-            self.exp.add(
-                max(self.depth - 1, 0),
-                f"If anything goes wrong in the part above{saved}, do this instead:{note}",
-            )
+            saved = ""
+            if m:
+                saved = f", remembering the problem as {quote(m.group(1))}"
+                rest = rest[: m.start()].strip().rstrip(",").strip()
+            rest = re.sub(r"\s+then$", "", rest).strip()
+            names = _split_top(rest) if rest else []
+            kinds = [quote(n) for n in names if re.fullmatch(r"[A-Z][\w:]*", n)]
+            if names and len(kinds) == len(names):
+                lead = (
+                    f"If the part above runs into a problem of the kind "
+                    f"{_join_or(kinds)}{saved}, do this instead:"
+                )
+            else:
+                lead = (
+                    f"If anything goes wrong in the part above{saved}, "
+                    f"do this instead:"
+                )
+            self._emit_handler(lead + note)
             return
 
         if masked == "ensure":
-            self.exp.add(
-                max(self.depth - 1, 0),
-                f"Finally, no matter what happened above:{note}",
-            )
+            self._emit_handler(f"Finally, no matter what happened above:{note}")
             return
 
         # ---- `x = if …` / `x = case …`: a whole block used as one value --
@@ -592,6 +639,23 @@ class _Walker:
                     self.depth, f"{base}, over and over, until {phrase}.{note}"
                 )
             return
+
+        # ---- visibility markers: `private`, `private :pay`, `private def …` --
+        vis = re.match(r"^(private|protected|public|module_function)\b\s*(.*)$", code)
+        if vis and self._emit_visibility(vis.group(1), vis.group(2).strip(), note):
+            return
+
+        # ---- a whole block written on one line: `class E < X; end` -------
+        # Without this the header opens a frame that the `end` on the very
+        # same line never closes, so the rest of the file nests inside it.
+        if _OPENER_RE.match(masked) and re.search(r";\s*end\s*$", masked):
+            pieces = _split_top(code, ";")
+            if len(pieces) >= 2 and pieces[-1] == "end":
+                if len(pieces) == 2 and self._emit_empty_class(pieces[0], note):
+                    return
+                for piece in pieces:
+                    self.feed(piece)
+                return
 
         # ---- block openers ---------------------------------------------
         opener = _OPENER_RE.match(masked)
@@ -778,6 +842,91 @@ class _Walker:
             return False
         return False
 
+    def _emit_visibility(self, kw, rest, note) -> bool:
+        """`private` on a line of its own is a section marker, not a call: it
+        says everything below is off-limits from outside. Returns False for
+        anything that only *looks* like one (`private_key = 1`)."""
+        noun = self._class_noun()
+        outside = f"outside {_a(noun)}" if noun else "outside"
+
+        def clause(it):
+            if kw == "private":
+                return f"for internal use only — nothing {outside} can ask for {it}"
+            if kw == "protected":
+                plural = _pluralize(noun) if noun else "these"
+                return (
+                    f"for use between {plural} themselves — nothing {outside} "
+                    f"can ask for {it}"
+                )
+            if kw == "public":
+                return f"available to anything that wants to use {it}"
+            return (
+                "available on this group of code directly, without making "
+                "anything first"
+            )
+
+        if not rest:
+            self.exp.add(
+                self.depth,
+                f"From here on, the sets of instructions below are "
+                f"{clause('them')}.{note}",
+            )
+            return True
+        if rest.startswith("def "):
+            self.exp.add(
+                self.depth,
+                f"The next set of instructions is {clause('it')}.{note}",
+            )
+            self.feed(rest)
+            return True
+        names = _split_top(rest)
+        if names and all(re.fullmatch(r":%s" % _IDENT, n) for n in names):
+            listed = _join([quote(n[1:]) for n in names])
+            many = len(names) > 1
+            verb, it = ("these are", "them") if many else ("this one is", "it")
+            if kw == "private":
+                self.exp.add(self.depth, f"Keep {listed} {clause(it)}.{note}")
+            else:
+                self.exp.add(self.depth, f"{listed}: {verb} {clause(it)}.{note}")
+            return True
+        return False
+
+    def _emit_empty_class(self, header, note) -> bool:
+        """`class InsufficientFunds < StandardError; end` — a blueprint with no
+        body of its own. Almost always a custom kind of error, so say that
+        rather than opening (and never closing) a block."""
+        m = re.match(
+            r"^(class|module)\s+([A-Z][\w:]*)(?:\s*<\s*([\w:]+))?\s*$", header.strip()
+        )
+        if not m:
+            return False
+        kw, name, parent = m.group(1), m.group(2), m.group(3)
+        if kw == "module":
+            self.exp.add(
+                self.depth,
+                f"Set up a group of related code called {quote(name)}, "
+                f"empty for now.{note}",
+            )
+            return True
+        if parent and re.search(r"(Error|Exception)$", parent):
+            self.exp.add(
+                self.depth,
+                f"Give a name to one kind of problem that can go wrong: "
+                f"{quote(name)}. It counts as a special kind of {quote(parent)}, "
+                f"and it has no details of its own.{note}",
+            )
+            return True
+        text = f"Define a blueprint called {quote(name)} for making " + _pluralize(
+            _humanize_class(name)
+        )
+        if parent:
+            text += (
+                f" (each one is a special kind of {quote(parent)} and can do "
+                f"everything {_a(_humanize_class(parent))} can)"
+            )
+        self.exp.add(self.depth, text + f". It adds no steps of its own.{note}")
+        return True
+
     def _emit_def(self, code, note) -> bool:
         # endless method: def double(n) = n * 2
         m = re.match(
@@ -841,6 +990,15 @@ class _Walker:
         r"\s*(?:\(\s*(?P<marg>[^()]*?)\s*\))?\s+do\s*(?:\|(?P<vars>[^|]*)\|)?\s*$"
     )
 
+    def _is_list(self, recv):
+        """True when we have already described `recv` as a list (or it is a
+        list written out right here). Unknown names stay unknown."""
+        recv = recv.strip()
+        masked = _mask(recv)
+        if _whole_wrapped(masked, "[", "]"):
+            return True
+        return self.kinds.get(recv) == "list"
+
     def _block_header_sentence(self, recv, meth, vars_src, marg=None):
         vars_ = [v.strip() for v in (vars_src or "").split(",") if v.strip()]
         for v in vars_:
@@ -882,6 +1040,15 @@ class _Walker:
                 f"and its position number {quote(vars_[1])} (counting from 0), then:"
             )
         if meth in ("each", "each_pair") and len(vars_) == 2:
+            if meth == "each" and self._is_list(recv):
+                # a list of pairs, not a lookup table: 'label'/'matched value'
+                # would tell the reader these are named entries, which they
+                # are not — they are just items that come two parts at a time
+                return (
+                    f"Go through {subject} one item at a time; each item is a pair "
+                    f"— call its first part {quote(vars_[0])} and its second part "
+                    f"{quote(vars_[1])}, then:"
+                )
             return (
                 f"Go through {subject} one entry at a time; for each one, call the label "
                 f"{quote(vars_[0])} and its matched value {quote(vars_[1])}, then:"
@@ -1112,6 +1279,32 @@ class _Walker:
                     f"whether {described}."
                 )
 
+        # A worked-out sum on a line of its own changes nothing, so it can only
+        # be the answer the surrounding method (or `x = if …` block) hands back.
+        # Saying "run this instruction" would tell the reader it is thrown away.
+        arith = self._arithmetic(code, masked)
+        if arith:
+            if held is not None:
+                return f"Use {arith} as the value for {held}."
+            if self._in_def():
+                return f"The answer these instructions hand back is {arith}."
+
+        # `[alice, bob].each(&:statement)` — the &:name shorthand on its own
+        m = _AMP_CALL.match(code)
+        if m:
+            recv, meth, sym = m.group(1), m.group(2), m.group(3)
+            if meth in ("each", "each_entry"):
+                return (
+                    f"Go through {self._expr(recv)} one item at a time and tell "
+                    f"each one to carry out its {quote(sym)} instructions."
+                )
+            phrase = self._amp_phrase(recv, meth, sym)
+            if phrase:
+                if held is not None:
+                    return f"Use {phrase} as the value for {held}."
+                if self._in_def():
+                    return f"The answer these instructions hand back is {phrase}."
+
         # a bare lowercase name on its own line is a call to those instructions
         if re.fullmatch(_IDENT, code) and code not in self.known and code[0].islower():
             return f"Run the set of instructions called {quote(code)}."
@@ -1309,8 +1502,15 @@ class _Walker:
         # Klass.new(...)
         m = re.match(r"^([A-Z][\w:]*)\.new\s*(?:\((.*)\))?$", value)
         if m:
-            noun = _humanize_class(m.group(1))
             args = _split_top(m.group(2)) if m.group(2) else []
+            builtin = self._builtin_new_phrase(m.group(1), args)
+            if builtin:
+                base = m.group(1).rsplit("::", 1)[-1]
+                if base in ("Array", "Hash"):
+                    self.kinds[target] = "list" if base == "Array" else "table"
+                sep = ", and call it" if "," in builtin else " and call it"
+                return f"Create {builtin}{sep} {quote(target)}."
+            noun = _humanize_class(m.group(1))
             using = (
                 f", using {_join([self._expr(a) for a in args])}," if args else ""
             )
@@ -1318,6 +1518,7 @@ class _Walker:
         # array literal
         if masked_v.startswith("[") and masked_v.endswith("]"):
             inner = value[1:-1].strip()
+            self.kinds[target] = "list"
             if not inner:
                 return (
                     f"Create an empty list called {quote(target)} "
@@ -1333,6 +1534,7 @@ class _Walker:
         if masked_v.startswith("{") and masked_v.endswith("}"):
             described = self._hash_body(value[1:-1].strip())
             if described is not None:
+                self.kinds[target] = "table"
                 if not described:
                     return (
                         f"Create an empty lookup table called {quote(target)} "
@@ -1360,6 +1562,33 @@ class _Walker:
         if is_new:
             return f"Create a value called {quote(target)} and set it to {self._expr(value)}."
         return f"Change {self._target(target)} to {self._expr(value)}."
+
+    def _builtin_new_phrase(self, cls, args):
+        """`Hash.new(0)` -> 'a new empty lookup table, where …'. None when the
+        class is not one of Ruby's built-ins, so user blueprints keep their
+        own wording."""
+        entry = _BUILTIN_NEW.get(cls.rsplit("::", 1)[-1])
+        if entry is None:
+            return None
+        empty, general = entry
+        if not args:
+            return f"a new {empty}"
+        if cls == "Hash" and len(args) == 1:
+            return (
+                f"a new {empty}, where any label that has not been set yet "
+                f"answers with {self._expr(args[0])}"
+            )
+        if cls == "Array" and len(args) == 2:
+            return (
+                f"a new list holding {self._expr(args[0])} copies of "
+                f"{self._expr(args[1])}"
+            )
+        if cls == "Array" and len(args) == 1:
+            return f"a new list with room for {self._expr(args[0])} items"
+        return (
+            f"a new {general}, set up using "
+            + _join([self._expr(a) for a in args])
+        )
 
     def _hash_body(self, inner):
         """Describe 'a => 1, b: 2' pairs, or None if it doesn't look like a hash."""
@@ -1683,24 +1912,19 @@ class _Walker:
                 f"a new list made from {self._expr(recv)}, {keep} the items "
                 f"(each called {quote(var)}) where {self._cond(body)}"
             )
-        # symbol shorthand: names.map(&:upcase)
-        m = re.match(r"^(.+)\.(map|collect)\(\s*&:(\w+[?!]?)\s*\)$", t)
+        # symbol shorthand: names.map(&:upcase), tasks.reject(&:done), …
+        m = _AMP_CALL.match(t)
         if m:
-            recv, _, sym = m.groups()
-            if sym in _SUFFIXES:
-                each = _SUFFIXES[sym].format("it")
-                return (
-                    f"a new list made by taking each item of {self._expr(recv)} "
-                    f"and replacing it with {each}"
-                )
-            return (
-                f"a new list made by taking each item of {self._expr(recv)} and "
-                f"replacing it with the answer from its {quote(sym)} instructions"
-            )
+            phrase = self._amp_phrase(m.group(1), m.group(2), m.group(3))
+            if phrase:
+                return phrase
         # Klass.new(...)
         m = re.match(r"^([A-Z][\w:]*)\.new\s*(?:\((.*)\))?$", t)
         if m:
             args = _split_top(m.group(2)) if m.group(2) else []
+            builtin = self._builtin_new_phrase(m.group(1), args)
+            if builtin:
+                return builtin
             using = (
                 f" (set up using {_join([self._expr(a) for a in args])})"
                 if args
@@ -1828,6 +2052,57 @@ class _Walker:
             if "the check `" not in described:
                 return f"the true-or-false answer to whether {described}"
         return f"the result of `{t}`"
+
+    def _amp_phrase(self, recv, meth, sym):
+        """Describe `list.meth(&:sym)`. None when we have no wording for the
+        method, so the caller can fall back to quoting the code."""
+        subject = self._expr(recv)
+        if sym in _SUFFIXES:
+            value = _SUFFIXES[sym].format("it")
+        else:
+            value = f"the answer from its {quote(sym)} instructions"
+        if sym in _PREDICATES:
+            test = _PREDICATES[sym].format("it")
+        elif sym.endswith("?"):
+            test = f"it answers yes to {quote(sym)}"
+        else:
+            test = f"its {quote(sym)} is true"
+        if meth in ("map", "collect", "flat_map"):
+            return (
+                f"a new list made by taking each item of {subject} and "
+                f"replacing it with {value}"
+            )
+        if meth in ("select", "filter"):
+            return f"a new list of only the items of {subject} where {test}"
+        if meth == "reject":
+            return (
+                f"a new list of the items of {subject}, leaving out every one "
+                f"where {test}"
+            )
+        if meth == "count":
+            return f"how many items of {subject} there are where {test}"
+        if meth == "sum":
+            return (
+                f"the total made by adding up the {quote(sym)} of every item "
+                f"of {subject}"
+            )
+        if meth == "sort_by":
+            return f"the items of {subject} arranged in order of their {quote(sym)}"
+        if meth == "min_by":
+            return f"the item of {subject} with the smallest {quote(sym)}"
+        if meth == "max_by":
+            return f"the item of {subject} with the largest {quote(sym)}"
+        if meth == "group_by":
+            return f"the items of {subject} sorted into groups by their {quote(sym)}"
+        if meth in ("all?", "all"):
+            return f"whether every item of {subject} is one where {test}"
+        if meth in ("any?", "any"):
+            return f"whether at least one item of {subject} is one where {test}"
+        if meth in ("none?", "none"):
+            return f"whether no item of {subject} is one where {test}"
+        if meth in ("find", "detect"):
+            return f"the first item of {subject} where {test}"
+        return None
 
     _ARITH_WORDS = (
         ("**", "raised to the power of"),

@@ -46,6 +46,25 @@ _STRING_RE = re.compile(
 _NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
 _IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*")
 
+# Arithmetic spelled out as steps: how each operator reads, and which ones
+# are worked out first (so a left-to-right retelling stays truthful).
+_ARITH_WORDS = {
+    "+": "adding",
+    "-": "subtracting",
+    "*": "multiplying by",
+    "/": "dividing by",
+}
+_ARITH_ORDER = {"+": 1, "-": 1, "*": 2, "/": 2}
+# A value plain enough to name in the middle of such a sequence.
+_SIMPLE_OPERAND_RE = re.compile(r"[\w$]+(?:\.[\w$]+)*")
+
+# Names we have watched being set to a list, so "the list X" is a fact and
+# not a guess: `text.includes("=")` searches text, not a list.
+_LIST_DECL_RE = re.compile(
+    r"(?:const|let|var)\s+([\w$]+)\s*=\s*(?:\[|new\s+Array\b)"
+    r"|(this\.[\w$]+)\s*=\s*(?:\[|new\s+Array\b)"
+)
+
 _KEYWORDS = {
     "if", "else", "for", "while", "do", "switch", "case", "default",
     "return", "function", "class", "new", "try", "catch", "finally",
@@ -186,6 +205,12 @@ class JavaScriptTranslator(Translator):
             source = join_wrapped_lines(source)
         except Exception:  # pragma: no cover - defensive
             pass
+        try:
+            self._list_names = frozenset(
+                m.group(1) or m.group(2) for m in _LIST_DECL_RE.finditer(source)
+            )
+        except Exception:  # pragma: no cover - defensive
+            self._list_names = frozenset()
         class_depths: list[int] = []
         switch_depths: list[int] = []
         loop_depths: list[int] = []  # so `break` knows what it actually leaves
@@ -610,11 +635,9 @@ class JavaScriptTranslator(Translator):
                 else ""
             )
             if name == "constructor" and inside_class:
-                given = (
-                    f" it is given {_join_words(names)} and"
-                    if names
-                    else ""
-                )
+                required, optional = self._param_groups(params)
+                handed = _join_words(required + optional)
+                given = f" it is given {handed} and" if handed else ""
                 return (
                     f"Whenever a new one is created,{given} it does the following:",
                     False,
@@ -639,11 +662,8 @@ class JavaScriptTranslator(Translator):
                     False,
                     False,
                 )
-            given = (
-                f" It needs to be given {_join_words(names)}."
-                if names
-                else ""
-            )
+            clause = self._given_clause(params)
+            given = f" {clause}" if clause else ""
             if "static" in flags:
                 return (
                     f"Give the blueprint itself an ability called {quote(name)}"
@@ -723,13 +743,13 @@ class JavaScriptTranslator(Translator):
         return (sentence + " In detail:" + suffix, False, False)
 
     def _function_sentence(self, name, params, is_async):
-        names = self._param_names(params)
+        clause = self._given_clause(params)
         if name:
             sentence = f"Define a set of instructions called {quote(name)}."
         else:
             sentence = "Define a set of instructions (this one has no name)."
-        if names:
-            sentence += f" It needs to be given {_join_words(names)}."
+        if clause:
+            sentence += f" {clause}"
         else:
             sentence += " It needs nothing to start."
         if is_async:
@@ -759,17 +779,54 @@ class JavaScriptTranslator(Translator):
             part = part.strip()
             if not part:
                 continue
-            part = _split_top(part, "=")[0].strip()  # drop default values
-            if part.startswith("..."):
-                rest = part[3:].strip()
-                if _IDENT_RE.fullmatch(rest):
-                    names.append(
-                        f"{quote(rest)} (gathering up all the values handed in)"
-                    )
-                    continue
-            m = _IDENT_RE.match(part)
-            names.append(quote(part) if m and m.group(0) == part else f"`{part}`")
+            eq = self._find_assignment(_mask(part))
+            if eq != -1:
+                part = part[:eq].strip()  # drop the fallback value
+            names.append(self._param_display(part))
         return names
+
+    def _param_display(self, part: str) -> str:
+        """Quote one input's name the way the reader will see it."""
+        part = part.strip()
+        if part.startswith("..."):
+            rest = part[3:].strip()
+            if _IDENT_RE.fullmatch(rest):
+                return f"{quote(rest)} (gathering up all the values handed in)"
+        m = _IDENT_RE.match(part)
+        return quote(part) if m and m.group(0) == part else f"`{part}`"
+
+    def _param_groups(self, params: str) -> tuple[list[str], list[str]]:
+        """Split an input list into the required names and the optional ones.
+
+        An input written as `priority = "normal"` may be left out at the call
+        site, so listing it as needed would contradict the very next step the
+        reader meets. The optional ones carry their fallback value with them.
+        """
+        required: list[str] = []
+        optional: list[str] = []
+        for part in _split_top(params, ","):
+            part = part.strip()
+            if not part:
+                continue
+            eq = self._find_assignment(_mask(part))
+            if eq == -1:
+                required.append(self._param_display(part))
+                continue
+            name = self._param_display(part[:eq].strip())
+            fallback = self._value(part[eq + 1:].strip())
+            optional.append(f"{name} (if left out, {fallback} is used)")
+        return required, optional
+
+    def _given_clause(self, params: str) -> str:
+        """Sentences naming what a set of instructions is handed, if anything."""
+        required, optional = self._param_groups(params)
+        parts = []
+        if required:
+            parts.append(f"It needs to be given {_join_words(required)}.")
+        if optional:
+            lead = "It can also be given" if required else "It can be given"
+            parts.append(f"{lead} {_join_words(optional)}.")
+        return " ".join(parts)
 
     # ------------------------------------------------------------------
     # for-loop headers
@@ -1642,6 +1699,7 @@ class JavaScriptTranslator(Translator):
     # ------------------------------------------------------------------
 
     _value_depth = 0  # recursion depth of _value, to cap pathological nesting
+    _list_names: frozenset = frozenset()  # names seen holding a list
 
     def _value(self, expr: str) -> str:
         """Describe an expression that produces a value."""
@@ -1819,6 +1877,15 @@ class JavaScriptTranslator(Translator):
                 if op != "%":
                     return f" {word} ".join(self._operand(p) for p in parts)
 
+        # arithmetic that mixes operators, e.g. `celsius * 9 / 5 + 32`
+        steps = self._arith_steps(expr, masked)
+        if steps:
+            if len(steps) > 2:
+                text = ", ".join(steps[:-1]) + ", then " + steps[-1]
+            else:
+                text = " and ".join(steps)
+            return f"the result of {text}"
+
         m = re.fullmatch(r"([\w$][\w$.]*)\.([\w$]+)\((.*)\)", masked)
         if m and self._matching_paren(expr) == len(expr) - 1:
             obj, method = m.group(1), m.group(2)
@@ -1895,6 +1962,13 @@ class JavaScriptTranslator(Translator):
             )
         return self._value(expr)
 
+    def _holder(self, name: str) -> str:
+        """Name something that holds other things, calling it a list only when
+        the program was actually seen putting a list in it."""
+        if name in self._list_names:
+            return f"the list {quote(name)}"
+        return quote(name)
+
     def _condition(self, cond: str) -> str:
         """Turn a true/false test into words. Vague is OK; wrong is not."""
         cond = cond.strip()
@@ -1918,23 +1992,33 @@ class JavaScriptTranslator(Translator):
 
         if cond.startswith("!") and not cond.startswith("!="):
             inner = cond[1:].strip()
-            if _IDENT_RE.fullmatch(inner):
-                return f"{quote(inner)} is not true"
             m = re.fullmatch(
                 r"([\w$][\w$.]*)\.includes\((.+)\)", _mask(inner)
             )
             if m:
                 arg = inner[m.start(2):inner.rfind(")")]
                 return (
-                    f"the list {quote(m.group(1))} does not contain "
+                    f"{self._holder(m.group(1))} does not contain "
                     f"{self._value(arg)}"
                 )
+            # `!items.length` says the list is empty; saying "NOT the case
+            # that it is not empty" makes the reader unpick two negatives.
+            m = re.fullmatch(r"([\w$][\w$.]*)\.length", inner)
+            if m:
+                return f"{self._holder(m.group(1))} is empty"
+            # A plain name here is hardly ever a yes/no thing — `!title` asks
+            # whether there is a title at all, so say that instead of the
+            # meaningless "'title' is not true".
+            if _IDENT_RE.fullmatch(inner) or re.fullmatch(
+                r"[\w$]+(?:\.[\w$]+)+", inner
+            ):
+                return f"{self._operand(inner)} is missing or empty"
             return f"it is NOT the case that {self._condition(inner)}"
 
         m = re.fullmatch(r"([\w$][\w$.]*)\.includes\((.+)\)", masked)
         if m:
             arg = cond[m.start(2):cond.rfind(")")]
-            return f"the list {quote(m.group(1))} contains {self._value(arg)}"
+            return f"{self._holder(m.group(1))} contains {self._value(arg)}"
 
         # comparison operators, longest first
         for op, phrase in (
@@ -1978,7 +2062,7 @@ class JavaScriptTranslator(Translator):
             return f"{quote(cond)} is true"
         m = re.fullmatch(r"([\w$][\w$.]*)\.length", cond)
         if m:
-            return f"the list {quote(m.group(1))} is not empty"
+            return f"{self._holder(m.group(1))} is not empty"
         m = re.fullmatch(r"([\w$][\w$.]*)\.([\w$]+)", cond)
         if m:
             return f"the {quote(m.group(2))} of {quote(m.group(1))} is true"
@@ -2165,6 +2249,79 @@ class JavaScriptTranslator(Translator):
                     continue
                 return i
         return -1
+
+    def _arith_split(self, expr: str, masked: str):
+        """Split a sum/product into its operands and the operators between them.
+
+        Anything that is not plain `+ - * /` arithmetic — a minus sign in
+        front of a value, `+=`, `=>` and friends — gives up, so the caller
+        falls back to quoting the code as it stands.
+        """
+        depth = 0
+        positions = []
+        for i, ch in enumerate(masked):
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            elif depth == 0 and ch in "+-*/%":
+                before = masked[i - 1] if i > 0 else ""
+                after = masked[i + 1] if i + 1 < len(masked) else ""
+                if ch == "%" or before in "+-*/%=<>!&|(" or before == "":
+                    return None
+                if after in "+-=":
+                    return None
+                positions.append(i)
+        if not positions:
+            return None
+        ops = [masked[p] for p in positions]
+        operands, start = [], 0
+        for p in positions:
+            operands.append(expr[start:p].strip())
+            start = p + 1
+        operands.append(expr[start:].strip())
+        if not all(operands):
+            return None
+        return operands, ops
+
+    def _arith_steps(self, expr: str, masked: str, depth: int = 0):
+        """Spell out mixed arithmetic as the steps a person would follow.
+
+        `celsius * 9 / 5 + 32` really is worked out left to right, so it can
+        honestly be read as "take 'celsius', multiply by 9...". `a + b * c`
+        is not (the multiplying happens first), so it gets no sequence and
+        stays a verbatim quote: vague beats confidently wrong.
+        """
+        if depth > 3:
+            return None
+        split = self._arith_split(expr, masked)
+        if not split:
+            return None
+        operands, ops = split
+        if any(_ARITH_ORDER[b] > _ARITH_ORDER[a] for a, b in zip(ops, ops[1:])):
+            return None
+        steps: list[str] = []
+        for i, operand in enumerate(operands):
+            if i == 0:
+                head = None
+                if (
+                    operand.startswith("(")
+                    and operand.endswith(")")
+                    and self._matching_paren(operand) == len(operand) - 1
+                ):
+                    inner = operand[1:-1].strip()
+                    head = self._arith_steps(inner, _mask(inner), depth + 1)
+                if head:
+                    steps.extend(head)
+                    continue
+                if not _SIMPLE_OPERAND_RE.fullmatch(operand):
+                    return None
+                steps.append(f"taking {self._operand(operand)}")
+                continue
+            if not _SIMPLE_OPERAND_RE.fullmatch(operand):
+                return None
+            steps.append(f"{_ARITH_WORDS[ops[i - 1]]} {self._operand(operand)}")
+        return steps
 
     def _binary_parts(self, expr: str, masked: str, op: str):
         """Split a value expression on one arithmetic operator, if that is the

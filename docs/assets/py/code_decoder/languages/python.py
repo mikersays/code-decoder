@@ -37,6 +37,13 @@ def _plural(name: str) -> str:
     return word + "s"
 
 
+def _class_noun(name: str) -> str:
+    """The everyday word for one thing built from a blueprint: Dog -> dog."""
+    if len(name) >= 3 and name.isalpha():
+        return name.lower()
+    return f"{quote(name)} object"
+
+
 def _ordinal(n: int) -> str:
     """Say a small count as an English ordinal: 2 -> 'second', 7 -> '7th'."""
     words = {2: "second", 3: "third", 4: "fourth", 5: "fifth"}
@@ -113,9 +120,18 @@ def _extract_comments(code: str) -> list[tuple[int, str]]:
 class _Walker:
     """Walks a parsed Python tree and adds plain-English steps."""
 
-    def __init__(self, exp: Explanation, comments: list[tuple[int, str]]):
+    def __init__(
+        self,
+        exp: Explanation,
+        comments: list[tuple[int, str]],
+        classes: dict[str, str] | None = None,
+    ):
         self.exp = exp
         self.known: set[str] = set()
+        # Blueprint name -> the everyday word for one of them ("account").
+        self.classes: dict[str, str] = dict(classes or {})
+        # Stand-in wording for a name, e.g. a sort key's 't' -> "each one".
+        self.aliases: dict[str, str] = {}
         self.comments = comments
         self._ci = 0  # position in the comments list
 
@@ -140,23 +156,76 @@ class _Walker:
             pass
         return self.verbatim(node)
 
+    # Calls that hand back a value (text, a list, a lookup) rather than a
+    # yes/no answer. A test on one of these is really "is there anything
+    # there?", so it deserves the same wording as a plain name.
+    _VALUE_METHODS = frozenset(
+        {
+            "strip", "lstrip", "rstrip", "lower", "upper", "title",
+            "split", "splitlines", "join", "replace", "format",
+            "get", "keys", "values", "items", "copy", "read", "readlines",
+        }
+    )
+
+    # Built-in helpers that hand back a plain count or amount.
+    _NUMBER_CALLS = frozenset({"len", "sum", "abs", "round", "int", "float"})
+
+    # Built-in helpers that hand back a container or some text.
+    _VALUE_CALLS = frozenset({"str", "list", "dict", "set", "tuple", "sorted"})
+
+    def _is_number_expr(self, node) -> bool:
+        """True for expressions that work out to a plain number."""
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in self._NUMBER_CALLS
+        )
+
+    def _is_value_expr(self, node) -> bool:
+        """True for expressions that hold a value rather than a yes/no answer."""
+        if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+            return True
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute):
+                return node.func.attr in self._VALUE_METHODS
+            if isinstance(node.func, ast.Name):
+                return node.func.id in self._VALUE_CALLS
+        return False
+
+    def _needs_grouping(self, node) -> bool:
+        """True for pieces of an "and"/"or" that would otherwise run together.
+
+        Without the brackets a leading "not" swallows the rest of the test,
+        so "not A or B" would read exactly like "not (A or B)".
+        """
+        if isinstance(node, ast.BoolOp):
+            return True
+        return isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)
+
+    def _grouped_condition(self, node) -> str:
+        """One piece of an "and"/"or" test, kept visibly separate."""
+        text = self._condition(node)
+        return f"({text})" if self._needs_grouping(node) else text
+
     def _condition(self, node) -> str:
         """Describe an expression used as a yes/no test."""
-        if isinstance(node, ast.Name):
-            return f"{quote(node.id)} is not empty or zero"
-        if (
-            isinstance(node, ast.UnaryOp)
-            and isinstance(node.op, ast.Not)
-            and isinstance(node.operand, ast.Name)
-        ):
-            return f"{quote(node.operand.id)} is empty or zero"
+        if self._is_number_expr(node):
+            return f"{self.describe(node)} is not zero"
+        if self._is_value_expr(node):
+            return f"{self.describe(node)} is not empty or zero"
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            if self._is_number_expr(node.operand):
+                return f"{self.describe(node.operand)} is zero"
+            if self._is_value_expr(node.operand):
+                return f"{self.describe(node.operand)} is empty or zero"
+            if isinstance(node.operand, ast.BoolOp):
+                return (
+                    "it is not the case that "
+                    f"({self._condition(node.operand)})"
+                )
         if isinstance(node, ast.BoolOp):
             word = " and " if isinstance(node.op, ast.And) else " or "
-            return word.join(
-                f"({self._condition(v)})" if isinstance(v, ast.BoolOp)
-                else self._condition(v)
-                for v in node.values
-            )
+            return word.join(self._grouped_condition(v) for v in node.values)
         return self.describe(node)
 
     def verbatim(self, node) -> str:
@@ -197,6 +266,10 @@ class _Walker:
             return str(v)
 
         if isinstance(node, ast.Name):
+            if node.id in self.aliases:
+                return self.aliases[node.id]
+            if node.id == "self":
+                return "this object"
             return quote(node.id)
 
         if isinstance(node, ast.Attribute):
@@ -213,14 +286,18 @@ class _Walker:
         if isinstance(node, ast.BoolOp):
             word = " and " if isinstance(node.op, ast.And) else " or "
             return word.join(
-                f"({self.describe(v)})" if isinstance(v, ast.BoolOp)
+                f"({self.describe(v)})" if self._needs_grouping(v)
                 else self.describe(v)
                 for v in node.values
             )
 
         if isinstance(node, ast.UnaryOp):
             if isinstance(node.op, ast.Not):
-                return f"it is not the case that {self.describe(node.operand)}"
+                inner = self.describe(node.operand)
+                if isinstance(node.operand, ast.BoolOp):
+                    # Keep "not (A or B)" apart from "not A, or B".
+                    inner = f"({inner})"
+                return f"it is not the case that {inner}"
             if isinstance(node.op, ast.USub):
                 if isinstance(node.operand, ast.Constant) and isinstance(
                     node.operand.value, (int, float)
@@ -312,7 +389,7 @@ class _Walker:
 
         if isinstance(node, ast.IfExp):
             return (
-                f"{self.describe(node.body)} if {self.describe(node.test)}, "
+                f"{self.describe(node.body)} if {self._condition(node.test)}, "
                 f"and otherwise {self.describe(node.orelse)}"
             )
 
@@ -588,31 +665,18 @@ class _Walker:
             if name == "sorted" and len(args) == 1:
                 reverse = kwargs.get("reverse")
                 key = kwargs.get("key")
-                reversed_ = (
-                    isinstance(reverse, ast.Constant) and reverse.value is True
+                unclear_reverse = reverse is not None and not isinstance(
+                    reverse, ast.Constant
                 )
-                if key is not None:
-                    order = (
-                        "from largest to smallest" if reversed_ else "in order"
-                    )
-                    text = (
-                        f"the items of {args[0]} arranged {order}, ranked by "
-                        f"{self.describe(key)}"
-                    )
-                    return text + self._keyword_tail(node, {"reverse", "key"})
-                if reverse is not None and not isinstance(reverse, ast.Constant):
+                if key is None and unclear_reverse:
                     return (
                         f"the items of {args[0]} arranged in order (backwards "
                         f"if {self.describe(reverse)} is true)"
                     ) + self._keyword_tail(node, {"reverse"})
-                if reversed_:
-                    return (
-                        f"the items of {args[0]} arranged from largest to "
-                        "smallest"
-                    ) + self._keyword_tail(node, {"reverse"})
-                return f"the items of {args[0]} arranged in order" + self._keyword_tail(
-                    node, {"reverse"}
-                )
+                skip = {"key"} if unclear_reverse else {"key", "reverse"}
+                return (
+                    f"the items of {args[0]} arranged {self._sorted_order(node)}"
+                ) + self._keyword_tail(node, skip)
             if name in ("max", "min") and args:
                 word = "largest" if name == "max" else "smallest"
                 key = kwargs.get("key")
@@ -685,6 +749,11 @@ class _Walker:
                 )
             if name == "range":
                 return self._describe_range_values(node)
+            if name in self.classes:
+                made = f"a new {self.classes[name]}"
+                if args:
+                    made += ", giving it " + _join(args)
+                return made + self._keyword_tail(node)
             base = f"the result of running the instructions called {quote(name)}"
             if args:
                 base += ", giving them " + _join(args)
@@ -693,6 +762,12 @@ class _Walker:
         if isinstance(fn, ast.Attribute):
             owner = self.describe(fn.value)
             method = fn.attr
+            if isinstance(fn.value, ast.Name) and fn.value.id == "self":
+                # Stay with the "its own ..." wording used for attributes.
+                base = f"the result of using its own {quote(method)} ability"
+                if args:
+                    base += ", giving it " + _join(args)
+                return base + self._keyword_tail(node)
             if method == "items" and not node.args:
                 return f"every label-and-value pair stored in {owner}"
             if method == "keys" and not node.args:
@@ -712,6 +787,10 @@ class _Walker:
                 if len(args) > 1:
                     text += f" (or {args[1]} if that label is missing)"
                 return text
+            if method == "startswith" and len(args) == 1:
+                return f"{owner} starts with {args[0]}"
+            if method == "endswith" and len(args) == 1:
+                return f"{owner} ends with {args[0]}"
             if method == "join" and len(args) == 1:
                 return f"all the pieces of {args[0]} glued together using {owner}"
             if method == "replace" and len(args) == 2:
@@ -795,7 +874,41 @@ class _Walker:
             return names
         return []
 
+    _SELF_ADD_OPS = (ast.Add, ast.Sub, ast.Mult, ast.Div)
+
+    def _same_place(self, a, b) -> bool:
+        """True when two expressions point at the very same stored value."""
+        if isinstance(a, ast.Name) and isinstance(b, ast.Name):
+            return a.id == b.id
+        if isinstance(a, ast.Attribute) and isinstance(b, ast.Attribute):
+            return a.attr == b.attr and self._same_place(a.value, b.value)
+        if isinstance(a, ast.Subscript) and isinstance(b, ast.Subscript):
+            return self._same_place(a.value, b.value) and ast.dump(
+                a.slice
+            ) == ast.dump(b.slice)
+        return False
+
     def _stmt_assign(self, stmt: ast.Assign, depth: int) -> None:
+        # `total = total + price` is a running total, not a circular
+        # restatement — say it the same way as `total += price`.
+        if (
+            len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], (ast.Name, ast.Attribute, ast.Subscript))
+            and isinstance(stmt.value, ast.BinOp)
+            and isinstance(stmt.value.op, self._SELF_ADD_OPS)
+            and self._same_place(stmt.targets[0], stmt.value.left)
+        ):
+            if isinstance(stmt.targets[0], ast.Name):
+                self.known.add(stmt.targets[0].id)
+            self._stmt_augassign(
+                ast.AugAssign(
+                    target=stmt.targets[0],
+                    op=stmt.value.op,
+                    value=stmt.value.right,
+                ),
+                depth,
+            )
+            return
         value_desc = self.describe(stmt.value)
         is_input = isinstance(stmt.value, ast.Call) and (
             isinstance(stmt.value.func, ast.Name) and stmt.value.func.id == "input"
@@ -956,6 +1069,13 @@ class _Walker:
             if isinstance(fn, ast.Attribute):
                 owner = self.describe(fn.value)
                 args = [self.describe(a) for a in value.args]
+                if isinstance(fn.value, ast.Name) and fn.value.id == "self":
+                    text = f"Use its own {quote(fn.attr)} ability"
+                    if args:
+                        text += ", giving it " + _join(args)
+                    text += self._keyword_tail(value)
+                    self.exp.add(depth, text + ".")
+                    return
                 if fn.attr == "append" and len(args) == 1:
                     self.exp.add(depth, f"Add {args[0]} to the end of {owner}.")
                     return
@@ -969,23 +1089,12 @@ class _Walker:
                     )
                     return
                 if fn.attr == "sort" and not args:
-                    kwargs = self._keyword_map(value)
-                    reverse = kwargs.get("reverse")
-                    if (
-                        isinstance(reverse, ast.Constant)
-                        and reverse.value is True
-                    ):
-                        self.exp.add(
-                            depth,
-                            f"Arrange the items of {owner} from largest to "
-                            f"smallest{self._keyword_tail(value, {'reverse'})}.",
-                        )
-                    else:
-                        self.exp.add(
-                            depth,
-                            f"Arrange the items of {owner} in order"
-                            f"{self._keyword_tail(value)}.",
-                        )
+                    self.exp.add(
+                        depth,
+                        f"Arrange the items of {owner} "
+                        f"{self._sorted_order(value)}"
+                        f"{self._keyword_tail(value, {'reverse', 'key'})}.",
+                    )
                     return
                 if fn.attr == "update" and len(args) == 1:
                     self.exp.add(depth, f"Update {owner} using {args[0]}.")
@@ -998,6 +1107,12 @@ class _Walker:
                 return
             if isinstance(fn, ast.Name):
                 args = [self.describe(a) for a in value.args]
+                if fn.id in self.classes:
+                    text = f"Make a new {self.classes[fn.id]}"
+                    if args:
+                        text += ", giving it " + _join(args)
+                    self.exp.add(depth, text + self._keyword_tail(value) + ".")
+                    return
                 text = f"Run the set of instructions called {quote(fn.id)}"
                 if args:
                     text += ", giving it " + _join(args)
@@ -1113,9 +1228,14 @@ class _Walker:
         else:
             word = "Otherwise, if" if lead == "Otherwise, if" else "If"
             self.exp.add(depth, f"{word} {self._condition(test)}, then:")
+        before = set(self.known)
         self.emit_body(stmt.body, depth + 1)
         if not stmt.orelse:
             return
+        # Each branch starts from what was known before the choice, so the
+        # same first assignment reads "Create" in every arm.
+        from_body = self.known
+        self.known = before
         if len(stmt.orelse) == 1 and isinstance(stmt.orelse[0], ast.If):
             elif_stmt = stmt.orelse[0]
             self.flush_comments(elif_stmt.lineno, depth)
@@ -1126,6 +1246,7 @@ class _Walker:
         else:
             self.exp.add(depth, "Otherwise:")
             self.emit_body(stmt.orelse, depth + 1)
+        self.known |= from_body
 
     def _stmt_for(self, stmt: ast.For, depth: int) -> None:
         target_names = self._target_names(stmt.target)
@@ -1180,11 +1301,28 @@ class _Walker:
                 f"time; for each pair, call the label {label} and the value {val}, "
                 f"and then:",
             )
-        else:
+        elif (
+            isinstance(it, ast.Call)
+            and isinstance(it.func, ast.Name)
+            and it.func.id == "sorted"
+            and len(it.args) == 1
+        ):
             target = _join([quote(n) for n in target_names]) or self.describe(stmt.target)
             self.exp.add(
                 depth,
-                f"Go through the items in {self.describe(it)} one at a time; "
+                f"Go through the items in {self.describe(it.args[0])}, "
+                f"arranged {self._sorted_order(it)}, one at a time; "
+                f"call each one {target} and do the following:",
+            )
+        else:
+            target = _join([quote(n) for n in target_names]) or self.describe(stmt.target)
+            source = self.describe(it)
+            # A long source description needs a comma, or "one at a time"
+            # runs straight into it.
+            pause = ", one at a time" if "," in source else " one at a time"
+            self.exp.add(
+                depth,
+                f"Go through the items in {source}{pause}; "
                 f"call each one {target} and do the following:",
             )
         self.emit_body(stmt.body, depth + 1)
@@ -1193,6 +1331,39 @@ class _Walker:
             self.emit_body(stmt.orelse, depth + 1)
 
     _stmt_asyncfor = _stmt_for
+
+    def _sorted_order(self, call: ast.Call) -> str:
+        """Say how a sort orders things: "in order by the price of each one"."""
+        kwargs = self._keyword_map(call)
+        reverse = kwargs.get("reverse")
+        backwards = isinstance(reverse, ast.Constant) and reverse.value is True
+        order = "from largest to smallest" if backwards else "in order"
+        key = kwargs.get("key")
+        if key is None:
+            return order
+        return f"{order} by {self._key_phrase(key)}"
+
+    def _key_phrase(self, key) -> str:
+        """Describe what a sort key looks at, in terms of "each one"."""
+        if (
+            isinstance(key, ast.Lambda)
+            and len(key.args.args) == 1
+            and not key.args.posonlyargs
+            and not key.args.kwonlyargs
+            and key.args.vararg is None
+            and key.args.kwarg is None
+        ):
+            name = key.args.args[0].arg
+            saved = self.aliases.get(name)
+            self.aliases[name] = "each one"
+            try:
+                return self.describe(key.body)
+            finally:
+                if saved is None:
+                    self.aliases.pop(name, None)
+                else:
+                    self.aliases[name] = saved
+        return f"what {self.describe(key)} gives back for each one"
 
     def _range_loop_sentence(self, target, call: ast.Call) -> str:
         t = self.describe(target)
@@ -1320,12 +1491,14 @@ class _Walker:
             self.emit_body(case.body, depth + 2)
 
     def _stmt_break(self, stmt, depth: int) -> None:
-        self.exp.add(depth, "Stop the repetition right here and move on past it.")
+        self.exp.add(
+            depth,
+            "Stop repeating right here and move on to whatever comes after "
+            "this repeating block.",
+        )
 
     def _stmt_continue(self, stmt, depth: int) -> None:
-        self.exp.add(
-            depth, "Skip the rest of this round and start the next repetition."
-        )
+        self.exp.add(depth, "Skip the rest of this round and start the next round.")
 
     def _stmt_pass(self, stmt, depth: int) -> None:
         self.exp.add(depth, "Do nothing here.")
@@ -1377,8 +1550,20 @@ class _Walker:
                 pass
         return names
 
+    def _new_scope(self) -> set:
+        """Start a fresh set of known names for a function body.
+
+        Values made inside one set of instructions are not the same values as
+        those made inside another, so a first assignment there really is a
+        "Create", not a "Change".
+        """
+        outer = self.known
+        self.known = set()
+        return outer
+
     def _stmt_functiondef(self, stmt: ast.FunctionDef, depth: int) -> None:
         self.known.add(stmt.name)
+        outer = self._new_scope()
         params = self._params(stmt.args)
         text = f"Define a set of instructions called {quote(stmt.name)}"
         decs = self._decorator_names(stmt)
@@ -1393,7 +1578,10 @@ class _Walker:
             text += ". It needs nothing handed to it"
         text += ". Here is what it does:"
         self.exp.add(depth, text)
-        self.emit_body(stmt.body, depth + 1)
+        try:
+            self.emit_body(stmt.body, depth + 1)
+        finally:
+            self.known = outer
 
     _stmt_asyncfunctiondef = _stmt_functiondef
 
@@ -1411,10 +1599,8 @@ class _Walker:
 
     def _stmt_classdef(self, stmt: ast.ClassDef, depth: int) -> None:
         self.known.add(stmt.name)
-        if len(stmt.name) >= 3 and stmt.name.isalpha():
-            each = stmt.name.lower()
-        else:
-            each = f"{quote(stmt.name)} object"
+        each = _class_noun(stmt.name)
+        self.classes[stmt.name] = each
         text = (
             f"Define a blueprint called {quote(stmt.name)} "
             f"for making {_plural(stmt.name)}"
@@ -1434,35 +1620,45 @@ class _Walker:
             self.flush_comments(getattr(item, "lineno", 0), depth + 1)
             try:
                 if isinstance(item, ast.FunctionDef) and item.name == "__init__":
-                    params = self._params(item.args, skip_self=True)
-                    if params:
-                        sentence = (
-                            f"When a new {each} is created, it must be given "
-                            f"{_join(params)}. Setting one up goes like this:"
-                        )
-                    else:
-                        sentence = f"When a new {each} is created, this happens:"
-                    self.exp.add(depth + 1, sentence)
-                    self.emit_body(item.body, depth + 2)
+                    outer = self._new_scope()
+                    try:
+                        params = self._params(item.args, skip_self=True)
+                        if params:
+                            sentence = (
+                                f"When a new {each} is created, it must be given "
+                                f"{_join(params)}. Setting one up goes like this:"
+                            )
+                        else:
+                            sentence = f"When a new {each} is created, this happens:"
+                        self.exp.add(depth + 1, sentence)
+                        self.emit_body(item.body, depth + 2)
+                    finally:
+                        self.known = outer
                 elif isinstance(item, ast.FunctionDef):
                     dec_ids = {
                         d.id for d in item.decorator_list if isinstance(d, ast.Name)
                     }
-                    if "property" in dec_ids:
-                        self.exp.add(
-                            depth + 1,
-                            f"Every {each} has a value called {quote(item.name)}, "
-                            "worked out on the spot like this:",
+                    outer = self._new_scope()
+                    try:
+                        if "property" in dec_ids:
+                            self.exp.add(
+                                depth + 1,
+                                f"Every {each} has a value called {quote(item.name)}, "
+                                "worked out on the spot like this:",
+                            )
+                            self.emit_body(item.body, depth + 2)
+                            continue
+                        params = self._params(item.args, skip_self=True)
+                        sentence = (
+                            f"Give every {each} an ability called {quote(item.name)}"
                         )
+                        if params:
+                            sentence += f", which needs {_join(params)}"
+                        sentence += ". When someone uses it, it does the following:"
+                        self.exp.add(depth + 1, sentence)
                         self.emit_body(item.body, depth + 2)
-                        continue
-                    params = self._params(item.args, skip_self=True)
-                    sentence = f"Every {each} can perform an action called {quote(item.name)}"
-                    if params:
-                        sentence += f", which needs {_join(params)}"
-                    sentence += ". It works like this:"
-                    self.exp.add(depth + 1, sentence)
-                    self.emit_body(item.body, depth + 2)
+                    finally:
+                        self.known = outer
                 elif isinstance(item, ast.Assign):
                     named = False
                     for t in item.targets:
@@ -1581,7 +1777,10 @@ class _Walker:
             )
 
     def _stmt_assert(self, stmt: ast.Assert, depth: int) -> None:
-        text = f"Double-check that {self.describe(stmt.test)}; if that is not so, stop with an error"
+        text = (
+            f"Double-check that {self._condition(stmt.test)}; "
+            "if that is not so, stop with an error"
+        )
         if stmt.msg is not None:
             text += f" saying {self.describe(stmt.msg)}"
         self.exp.add(depth, text + ".")
@@ -1591,6 +1790,8 @@ class _Walker:
         self.exp.add(depth, f"Forget about {targets} entirely.")
 
     def _stmt_global(self, stmt, depth: int) -> None:
+        # These already exist outside, so assigning to them changes them.
+        self.known.update(stmt.names)
         names = _join([quote(n) for n in stmt.names])
         self.exp.add(
             depth,
@@ -1638,7 +1839,11 @@ class PythonTranslator(Translator):
             self._line_fallback(code, exp)
             return exp
         try:
-            walker = _Walker(exp, _extract_comments(code))
+            classes = {}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ClassDef):
+                    classes[node.name] = _class_noun(node.name)
+            walker = _Walker(exp, _extract_comments(code), classes)
             walker.emit_body(tree.body, 0)
             walker.flush_comments(10 ** 9, 0)
         except Exception:

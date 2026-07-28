@@ -98,7 +98,7 @@ class TestPythonTranslator(unittest.TestCase):
         self.assertIn("a blueprint called 'dog' for making dogs", low)
         self.assertIn("when a new dog is created", low)
         self.assertIn("'name'", out)
-        self.assertIn("action called 'bark'", low)
+        self.assertIn("ability called 'bark'", low)
 
     def test_try_except_finally(self):
         out = decode(
@@ -438,6 +438,187 @@ class TestPythonTranslator(unittest.TestCase):
         self.assertIn("block of text spanning several lines", low)
         self.assertNotIn("note from the programmer", low)
         self.assertIn("`for r in rows`", low)
+
+    def test_not_before_or_does_not_swallow_the_rest_of_the_test(self):
+        loose = decode('if not a.strip() or b.startswith("#"):\n    pass')
+        tight = decode('if not (a.strip() or b.startswith("#")):\n    pass')
+        self.assertIn(
+            "if ('a' with any extra spaces trimmed off the ends is empty or zero) "
+            'or \'b\' starts with the text "#", then:',
+            loose.lower(),
+        )
+        self.assertIn("it is not the case that (", tight.lower())
+        # The two programs mean opposite things and must not read the same.
+        self.assertNotEqual(loose, tight)
+
+    def test_truthiness_test_on_an_expression_says_what_is_checked(self):
+        out = decode(
+            """
+            if not self.tasks:
+                pass
+            if not title.strip():
+                pass
+            if not len(rows):
+                pass
+            n = sum(1 for t in tasks if t["done"])
+            """
+        )
+        low = out.lower()
+        self.assertIn("if its own 'tasks' is empty or zero, then:", low)
+        self.assertIn(
+            "if 'title' with any extra spaces trimmed off the ends is empty or zero",
+            low,
+        )
+        self.assertIn("if how many items are in 'rows' is zero, then:", low)
+        self.assertIn(
+            'but only when the value stored under the label "done" in \'t\' '
+            "is not empty or zero",
+            low,
+        )
+        self.assertNotIn("it is not the case that", low)
+
+    def test_each_set_of_instructions_creates_its_own_values(self):
+        out = decode(
+            """
+            def one():
+                total = 5
+                return total
+
+            def two():
+                total = 9
+                return total
+            """
+        )
+        self.assertEqual(out.lower().count("create a value called 'total'"), 2)
+        self.assertNotIn("change 'total'", out.lower())
+
+    def test_both_arms_of_a_choice_word_a_new_value_the_same_way(self):
+        out = decode(
+            """
+            if unit == "F":
+                result = 1
+            elif unit == "C":
+                result = 2
+            result = 3
+            """
+        )
+        low = out.lower()
+        self.assertEqual(low.count("create a value called 'result'"), 2)
+        # After the choice, the value does exist, so this one is a change.
+        self.assertIn("change 'result' so it is now 3", low)
+
+    def test_a_value_named_after_the_shared_one_still_changes_it(self):
+        out = decode(
+            """
+            count = 0
+
+            def bump():
+                global count
+                count = count + 1
+            """
+        )
+        self.assertIn("increase 'count' by 1", out.lower())
+
+    def test_making_an_object_keeps_the_blueprint_wording(self):
+        out = decode(
+            """
+            class Account:
+                def __init__(self, owner):
+                    self.owner = owner
+
+            a = Account("Alice")
+            Account("Bob")
+            """
+        )
+        low = out.lower()
+        self.assertIn('a new account, giving it the text "alice"', low)
+        self.assertIn('make a new account, giving it the text "bob"', low)
+        self.assertNotIn("instructions called 'account'", low)
+
+    def test_self_is_never_shown_as_a_value_name(self):
+        out = decode(
+            """
+            class Account:
+                def deposit(self, amount):
+                    self.balance += amount
+                    self._record("deposit", amount)
+                    total = self._total()
+                    return self
+            """
+        )
+        low = out.lower()
+        self.assertIn("use its own '_record' ability, giving it", low)
+        self.assertIn("the result of using its own '_total' ability", low)
+        self.assertIn("hand back this object as the answer", low)
+        self.assertNotIn("'self'", low)
+
+    def test_sorted_loop_is_not_doubled_up(self):
+        out = decode(
+            """
+            for x in sorted(names):
+                pass
+            for task in sorted(self.tasks, key=lambda t: t["priority"]):
+                pass
+            """
+        )
+        low = out.lower()
+        self.assertNotIn("the items in the items of", low)
+        self.assertIn(
+            "go through the items in 'names', arranged in order, one at a time", low
+        )
+        self.assertIn(
+            "arranged in order by the value stored under the label \"priority\" "
+            "in each one, one at a time",
+            low,
+        )
+        self.assertNotIn("unnamed set of instructions", low)
+
+    def test_self_addition_reads_as_an_increase(self):
+        out = decode(
+            """
+            total = 0
+            total = total + price
+            count = count - 1
+            self.balance = self.balance + earned
+            """
+        )
+        low = out.lower()
+        self.assertIn("increase 'total' by 'price'", low)
+        self.assertIn("decrease 'count' by 1", low)
+        self.assertIn("increase its own 'balance' by 'earned'", low)
+        self.assertNotIn("'total' plus 'price'", low)
+
+    def test_break_and_continue_wording_matches_the_other_languages(self):
+        out = decode(
+            """
+            for x in items:
+                if x:
+                    continue
+                break
+            """
+        )
+        low = out.lower()
+        self.assertIn(
+            "stop repeating right here and move on to whatever comes after "
+            "this repeating block.",
+            low,
+        )
+        self.assertIn("skip the rest of this round and start the next round.", low)
+
+    def test_a_method_is_called_an_ability(self):
+        out = decode(
+            """
+            class Cart:
+                def label(self, tag):
+                    return tag
+            """
+        )
+        low = out.lower()
+        self.assertIn(
+            "give every cart an ability called 'label', which needs 'tag'. "
+            "when someone uses it, it does the following:",
+            low,
+        )
 
     def test_autodetection_picks_python(self):
         snippet = textwrap.dedent(

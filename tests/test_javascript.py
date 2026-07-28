@@ -548,6 +548,109 @@ class TestJavaScriptRegressions(unittest.TestCase):
         out = js("items.forEach(item => console.log(item));")
         self.assertIn("(calling it 'item')", out)
 
+    def test_optional_inputs_are_not_called_required(self):
+        out = js(
+            'function greet(name, greeting = "Hello", loud = false) {\n'
+            "  console.log(greeting);\n"
+            "}\n"
+        )
+        self.assertIn("It needs to be given 'name'.", out)
+        self.assertIn(
+            "It can also be given 'greeting' (if left out, the text \"Hello\" "
+            "is used) and 'loud' (if left out, false is used).",
+            out,
+        )
+        self.assertNotIn("given 'name', 'greeting' and 'loud'", out)
+
+    def test_method_and_constructor_show_their_fallback_values(self):
+        out = js(
+            "class TodoList {\n"
+            "  constructor(tasks = []) {\n"
+            "    this.tasks = tasks;\n"
+            "  }\n"
+            '  add(title, priority = "normal") {\n'
+            "    this.tasks.push(title);\n"
+            "  }\n"
+            "}\n"
+        )
+        self.assertIn("it is given 'tasks' (if left out, an empty list is used)", out)
+        self.assertIn("It needs to be given 'title'.", out)
+        self.assertIn(
+            "It can also be given 'priority' (if left out, the text \"normal\" "
+            "is used).",
+            out,
+        )
+
+    def test_only_an_input_with_a_fallback_reads_as_optional(self):
+        out = js("function opts(o = {}) {\n  return o;\n}\n")
+        self.assertIn("It can be given 'o' (if left out,", out)
+        self.assertNotIn("It needs to be given", out)
+
+    def test_includes_does_not_call_a_piece_of_text_a_list(self):
+        out = js('const line = "a=b";\nif (line.includes("=")) {\n  f();\n}\n')
+        self.assertIn("If 'line' contains the text \"=\"", out)
+        self.assertNotIn("the list 'line'", out)
+
+    def test_includes_still_says_list_for_a_known_list(self):
+        out = js(
+            'const SCALES = ["c", "f"];\n'
+            "if (!SCALES.includes(scale)) {\n"
+            "  f();\n"
+            "}\n"
+        )
+        self.assertIn("the list 'SCALES' does not contain the value of 'scale'", out)
+
+    def test_length_only_claims_a_list_when_one_was_seen(self):
+        out = js(
+            "const items = [];\n"
+            "if (items.length) {\n  a();\n}\n"
+            "if (name.length) {\n  b();\n}\n"
+        )
+        self.assertIn("the list 'items' is not empty", out)
+        self.assertIn("'name' is not empty", out)
+        self.assertNotIn("the list 'name'", out)
+
+    def test_not_length_reads_as_empty_without_a_double_negative(self):
+        out = js("const items = [];\nif (!items.length) {\n  f();\n}\n")
+        self.assertIn("the list 'items' is empty", out)
+        self.assertNotIn("NOT the case", out)
+
+    def test_not_a_plain_name_asks_whether_there_is_a_value(self):
+        out = js(
+            'if (!title || title.trim() === "") {\n  f();\n}\n'
+            "if (!user.name) {\n  g();\n}\n"
+        )
+        self.assertIn("'title' is missing or empty", out)
+        self.assertIn("the 'name' of 'user' is missing or empty", out)
+        self.assertNotIn("is not true", out)
+
+    def test_mixed_arithmetic_is_spelled_out_as_steps(self):
+        out = js(
+            "function f(value) {\n  return (value - 32) * 5 / 9;\n}\n"
+            "function g(celsius) {\n  return celsius * 9 / 5 + 32;\n}\n"
+        )
+        self.assertIn(
+            "taking 'value', subtracting 32, multiplying by 5, then dividing by 9",
+            out,
+        )
+        self.assertIn(
+            "taking 'celsius', multiplying by 9, dividing by 5, then adding 32",
+            out,
+        )
+        self.assertNotIn("`(value - 32) * 5 / 9`", out)
+
+    def test_arithmetic_worked_out_in_another_order_stays_quoted(self):
+        # `a + b * c` multiplies first, so a left-to-right retelling would be
+        # a confident wrong answer; an honest quote is better.
+        out = js("function k(a, b, c) {\n  return a + b * c;\n}\n")
+        self.assertIn("`a + b * c`", out)
+        self.assertNotIn("taking 'a', adding 'b'", out)
+
+    def test_single_operator_arithmetic_keeps_its_plain_wording(self):
+        out = js("function h(value) {\n  return value - 273.15;\n}\n")
+        self.assertIn("'value' minus 273.15", out)
+        self.assertNotIn("the result of taking", out)
+
     def test_deeply_nested_brackets_finish_quickly(self):
         import time
 

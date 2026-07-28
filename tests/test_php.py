@@ -43,7 +43,8 @@ class TestPhpBasics(unittest.TestCase):
         out = php('<?php\n$msg = "Hello" . " there";\n$msg .= " friend";')
         low = out.lower()
         self.assertIn('"hello there"', low)
-        self.assertIn("add \"friend\" onto the end of the text in 'msg'", low)
+        # the literal's own leading space is part of what gets added on
+        self.assertIn("add \" friend\" onto the end of the text in 'msg'", low)
 
     def test_function_with_default_parameter_value(self):
         out = php(
@@ -609,6 +610,149 @@ class TestPhpRegressions(unittest.TestCase):
         out = translate(code, language="php")
         self.assertLess(time.time() - start, 1.0)
         self.assertIn("'x'", out)
+
+
+class TestPhpReadabilityRound2(unittest.TestCase):
+    def test_quoted_text_keeps_its_spaces_and_blank_ones_are_named(self):
+        out = php(
+            """
+            <?php
+            $a = rtrim($line, "\\n");
+            $c = implode(", ", $parts);
+            $sep = "\\t";
+            $pad = "   ";
+            """
+        )
+        self.assertIn('with ", " between them', out)
+        self.assertIn("a line break", out)
+        self.assertIn("a tab space", out)
+        self.assertIn("3 spaces in a row", out)
+        # a text that holds something must never be shown as empty quotes
+        self.assertNotIn('and "".', out)
+        self.assertNotIn('set it to "".', out)
+
+    def test_two_level_table_entries_name_every_layer(self):
+        out = php(
+            """
+            <?php
+            $board[$r][$c] = "X";
+            $scores["alice"]["wins"] = 3;
+            echo $board[$r][$c];
+            $this->tasks[$i]["done"] = true;
+            """
+        )
+        # the old split on the first ']' invented labels like `$r][$c`
+        self.assertNotIn("][", out)
+        self.assertIn("the entry that 'c' picks out of", out)
+        self.assertIn('the entry labeled "wins" in the entry labeled "alice"', out)
+        self.assertIn('the entry labeled "done" in the entry that \'i\' picks out '
+                      "of this object's own 'tasks'", out)
+        self.assertNotIn("run this instruction", out.lower())
+
+    def test_each_set_of_instructions_has_its_own_names(self):
+        out = php(
+            """
+            <?php
+            function one($path) {
+                $lines = 5;
+                return $lines;
+            }
+            $path = "top-level";
+            $lines = 3;
+            $lines = 4;
+            """
+        ).lower()
+        # 'path' and 'lines' are brand new out here, whatever happened inside
+        self.assertIn("create a value called 'path' and set it to \"top-level\"", out)
+        self.assertIn("create a value called 'lines' and set it to 3", out)
+        # a genuine second assignment still reads as a change
+        self.assertIn("change 'lines' to 4", out)
+
+    def test_brace_on_its_own_line_still_nests_the_body(self):
+        out = php(
+            """
+            <?php
+            class Foo
+            {
+                public function bar()
+                {
+                    return 1;
+                }
+            }
+            """
+        )
+        self.assertNotIn("`{`", out)
+        self.assertNotIn("run this instruction", out.lower())
+        lines = [l for l in out.splitlines() if l.strip()]
+        blueprint = next(l for l in lines if "blueprint called 'Foo'" in l)
+        method = next(l for l in lines if "'bar'" in l)
+        body = next(l for l in lines if "Hand back 1" in l)
+        indent = lambda l: len(l) - len(l.lstrip())  # noqa: E731
+        self.assertLess(indent(blueprint), indent(method))
+        self.assertLess(indent(method), indent(body))
+
+    def test_one_line_function_shows_its_body_and_keeps_its_inputs(self):
+        out = php(
+            """
+            <?php
+            function f($x) { return $x; }
+            function g() {}
+            $x = 1;
+            """
+        )
+        # the heading promised steps, so the steps have to appear
+        self.assertIn("Hand back the value of 'x' as the answer", out)
+        self.assertIn("no steps inside", out)
+        # 'x' inside f is f's own; the top-level 'x' is brand new
+        self.assertIn("Create a value called 'x' and set it to 1", out)
+
+    def test_substr_says_which_piece_it_cuts(self):
+        out = php(
+            """
+            <?php
+            $unit = substr($text, -1);
+            $number = substr($text, 0, -1);
+            $head = substr($text, 0, 3);
+            $tail = substr($text, 3);
+            $odd = substr($text, $i, $n);
+            """
+        )
+        self.assertIn("the last character of 'text'", out)
+        self.assertIn("all of 'text' except its last character", out)
+        self.assertIn("the first 3 characters of 'text'", out)
+        self.assertIn("all of 'text' after its first 3 characters", out)
+        # an unrecognized shape keeps the cut positions instead of hiding them
+        self.assertIn("a piece cut out of 'text' (the part marked by `$i, $n`)", out)
+
+    def test_command_line_words_are_counted_from_the_first_one_typed(self):
+        out = php(
+            """
+            <?php
+            $me = $argv[0];
+            $first = $argv[1];
+            $second = $argv[2];
+            """
+        )
+        self.assertIn("the name the program was started with", out)
+        self.assertIn("the first word typed after the program's name", out)
+        self.assertIn("the second word typed after the program's name", out)
+        self.assertNotIn("the first item in the words typed after", out)
+
+    def test_chained_calls_are_quoted_not_handed_invented_inputs(self):
+        out = php(
+            """
+            <?php
+            $n = $obj->first()->second();
+            echo Slugger::instance()->format("Hi");
+            $k = A::b();
+            """
+        )
+        self.assertNotIn(")->", out.replace("`$obj->first()->second()`", "")
+                         .replace('`Slugger::instance()->format("Hi")`', ""))
+        self.assertIn("the result of `$obj->first()->second()`", out)
+        self.assertIn('`Slugger::instance()->format("Hi")`', out)
+        # a call that really does end where it looks like it ends still reads
+        self.assertIn("the answer from running the 'b' instructions kept by 'A'", out)
 
 
 if __name__ == "__main__":

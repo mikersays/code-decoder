@@ -10,7 +10,13 @@ from __future__ import annotations
 
 import re
 
-from ..core import Translator, register, iter_code_lines, quote
+from ..core import (
+    Translator,
+    register,
+    iter_code_lines,
+    join_wrapped_lines,
+    quote,
+)
 
 # ---------------------------------------------------------------------------
 # low-level text helpers
@@ -230,6 +236,42 @@ def _expand_one_line_funcs(code: str) -> str:
     return "\n".join(out)
 
 
+_PAREN_DECL_OPEN = re.compile(r"^\s*(?:import|var|const|type)\s*\(\s*$")
+_PAREN_DECL_CLOSE = re.compile(r"^\s*\)\s*$")
+
+
+def _join_wrapped(code: str) -> str:
+    """:func:`join_wrapped_lines`, but leaving ``import ( ... )`` blocks alone.
+
+    gofmt splits a long call or signature across lines and each half then reads
+    as its own instruction, so those want rejoining. An ``import``/``var``/
+    ``const`` block spans lines on purpose — every entry is a step of its own —
+    so those stretches are passed through untouched.
+    """
+    lines = code.splitlines()
+    out: list[str] = []
+    buf: list[str] = []
+    i = 0
+    while i < len(lines):
+        if _PAREN_DECL_OPEN.match(lines[i]):
+            if buf:
+                out.append(join_wrapped_lines("\n".join(buf)))
+                buf = []
+            out.append(lines[i])
+            i += 1
+            while i < len(lines):
+                out.append(lines[i])
+                i += 1
+                if _PAREN_DECL_CLOSE.match(out[-1]):
+                    break
+            continue
+        buf.append(lines[i])
+        i += 1
+    if buf:
+        out.append(join_wrapped_lines("\n".join(buf)))
+    return "\n".join(out)
+
+
 def _join(items: list[str]) -> str:
     """Join descriptions like prose: a, b and c."""
     items = [i for i in items if i]
@@ -391,6 +433,8 @@ def _arith(expr: str, d: int) -> str | None:
                 pass  # += or ++ etc., not arithmetic
             elif ch == "-" and (prev == "" or prev in "+-*/%(,[{<>=&|:"):
                 pass  # unary minus
+            elif ch == "*" and (prev == "" or prev in "+-*/%(,[{<>=&|:!"):
+                pass  # `*p` reaches through a pointer; it is not multiplying
             else:
                 ops.append((i, ch))
         if not ch.isspace():
@@ -424,7 +468,64 @@ def _position_phrase(idx: str, base: str, d: int) -> str:
     ordinal = {"0": "first", "1": "second", "2": "third"}.get(idx)
     if ordinal:
         return f"the {ordinal} item in {quote(base)}"
+    # `xs[len(xs)-1]` otherwise reads "at position the number of items in 'xs'
+    # minus 1 in 'xs'", which nobody can follow.
+    m = _LAST_ITEM_RE.fullmatch(idx)
+    if m and m.group(1).strip() == base.strip():
+        return f"the last item in {quote(base)}"
     return f"the item at position {_value(idx, d + 1)} in {quote(base)}"
+
+
+_LAST_ITEM_RE = re.compile(r"len\(\s*([^()]*?)\s*\)\s*-\s*1")
+
+
+_BASE_NAME_RE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$")
+_FIELD_TAIL_RE = re.compile(r"(?:\.[A-Za-z_]\w*)+$")
+
+
+def _index_parts(expr: str) -> tuple[str, str, str] | None:
+    """Split a lookup into (name, what is in the brackets, trailing fields).
+
+    ``xs[i]`` gives ``("xs", "i", "")`` and ``l.tasks[i].Title`` gives
+    ``("l.tasks", "i", ".Title")``. The opening ``[`` is found by counting
+    brackets back from the closing one, so an expression that merely *ends*
+    in ``]`` — ``names[i] < names[j]`` — is rejected here instead of being
+    mis-read as one lookup with a nonsense position.
+    """
+    text = expr.strip()
+    masked = _mask(text)  # same length as text, so positions line up
+    tail = ""
+    m = _FIELD_TAIL_RE.search(masked)
+    if m:
+        tail = text[m.start() : m.end()]
+        if tail.count(".") > 4:
+            # "the 'e' of the 'd' of the 'c' of ..." stops being English long
+            # before this; let the caller fall back to quoting the code.
+            return None
+        masked = masked[: m.start()]
+    if not masked.endswith("]"):
+        return None
+    depth = 0
+    for i in range(len(masked) - 1, -1, -1):
+        ch = masked[i]
+        if ch == "]":
+            depth += 1
+        elif ch == "[":
+            depth -= 1
+            if depth == 0:
+                base = masked[:i]
+                if not base or not _BASE_NAME_RE.fullmatch(base):
+                    return None
+                return text[:i], text[i + 1 : len(masked) - 1], tail
+    return None
+
+
+def _fields_of(base_phrase: str, tail: str) -> str:
+    """Wrap ``the 'Title' of ...`` around a described value, one field at a time."""
+    phrase = base_phrase
+    for field in [f for f in tail.split(".") if f]:
+        phrase = f"the {quote(field)} of {phrase}"
+    return phrase
 
 
 def _call_value(target: str, argstr: str, d: int) -> str:
@@ -509,6 +610,12 @@ def _value(expr: str, d: int = 0) -> str:
         return "nothing"
     if expr.startswith("&"):
         return _value(expr[1:], d + 1)
+    if expr.startswith("*") and not expr.startswith("**"):
+        # `*p` is the thing 'p' points at — same value, said the short way, and
+        # never "nothing times 'p'".
+        inner = expr[1:].strip()
+        if _IDENT_RE.match(inner) or _SELECTOR_RE.match(inner) or _index_parts(inner):
+            return _value(inner, d + 1)
     if expr.startswith("<-"):
         return f"the next message received through the channel {_value(expr[2:], d + 1)}"
     if _IDENT_RE.match(expr) or _SELECTOR_RE.match(expr):
@@ -564,16 +671,18 @@ def _value(expr: str, d: int = 0) -> str:
     fn = _func_literal(expr, d)
     if fn:
         return fn
-    # indexing and slicing: xs[i], xs[a:b]
-    m = re.match(r"^([\w.]+)\[(.+)\]$", expr, re.S)
-    if m and _mask(expr).endswith("]"):
-        base, idx = m.group(1), m.group(2)
+    # indexing and slicing: xs[i], xs[a:b], l.tasks[i].Title
+    parts = _index_parts(expr)
+    if parts:
+        base, idx, tail = parts
         if _find_top(idx, ":") != -1:
-            a, b = _split_top(idx, ":")[:2]
-            frm = f"from position {_value(a, d + 1)} " if a else "from the start "
-            to = f"up to position {_value(b, d + 1)}" if b else "through the end"
-            return f"the part of {quote(base)} {frm}{to}"
-        return _position_phrase(idx, base, d)
+            if not tail:
+                a, b = _split_top(idx, ":")[:2]
+                frm = f"from position {_value(a, d + 1)} " if a else "from the start "
+                to = f"up to position {_value(b, d + 1)}" if b else "through the end"
+                return f"the part of {quote(base)} {frm}{to}"
+        else:
+            return _fields_of(_position_phrase(idx, base, d), tail)
     call = _call_parts(expr)
     if call:
         return _call_value(call[0], call[1], d)
@@ -605,6 +714,11 @@ _COMPARE_WORDS = {
     ">": "is more than",
     "<": "is less than",
 }
+
+
+def _is_empty_text(expr: str) -> bool:
+    """True for the empty text value, written `""` or an empty backtick block."""
+    return expr.strip() in ('""', "``")
 
 
 def _find_comparison(cond: str) -> tuple[int, str] | None:
@@ -640,9 +754,14 @@ def _cond(cond: str, d: int = 0) -> str:
     if len(ands) > 1:
         return " and ".join(_cond(p, d + 1) for p in ands)
     if cond.startswith("!") and not cond.startswith("!="):
-        inner = cond[1:].strip()
-        if _IDENT_RE.match(inner):
+        inner = _strip_parens(cond[1:].strip())
+        # A plain thing being negated — a name, a field, a stored item, the
+        # answer from one call — reads far better as "... is not true" than as
+        # the double negative "it is NOT true that ... is true".
+        if _IDENT_RE.match(inner) or _SELECTOR_RE.match(inner):
             return f"{quote(inner)} is not true"
+        if _index_parts(inner) or _call_parts(inner):
+            return f"{_value(inner, d + 1)} is not true"
         return f"it is NOT true that {_cond(inner, d + 1)}"
     m = re.match(r"^([\w.\[\]()]+)\s*(!=|==)\s*nil$", cond)
     if m:
@@ -663,6 +782,12 @@ def _cond(cond: str, d: int = 0) -> str:
                 return f"{what} is empty"
             if (right == "0" and op in (">", "!=")) or (right == "1" and op == ">="):
                 return f"{what} has at least one item"
+        # `x == ""` renders as a bare pair of quote marks, which looks like a
+        # missing word. Say it the way the len(x) == 0 case already does.
+        if op in ("==", "!=") and (_is_empty_text(right) or _is_empty_text(left)):
+            other = left if _is_empty_text(right) else right
+            not_ = "" if op == "==" else "not "
+            return f"{_value(other, d + 1)} is {not_}empty"
         return f"{_value(left, d + 1)} {_COMPARE_WORDS[op]} {_value(right, d + 1)}"
     if _IDENT_RE.match(cond) or _SELECTOR_RE.match(cond):
         return f"{quote(cond)} is true"
@@ -670,6 +795,45 @@ def _cond(cond: str, d: int = 0) -> str:
     if call:
         return f"{_call_value(call[0], call[1], d)} is true"
     return f"the check `{cond}` passes"
+
+
+#: `sort.Slice(xs, func(i, j int) bool {` and its stable twin.
+_SORT_SLICE_RE = re.compile(
+    r"^(sort\.Slice(?:Stable)?)\(\s*([^,]+?)\s*,\s*"
+    r"func\s*\(\s*(\w+)\s*,\s*(\w+)\s+\w+\s*\)\s*bool\s*\{$"
+)
+
+
+def _order_rule_answer(rest: str, first: str) -> str:
+    """A `return` inside a sort comparison rule, said as an ordering decision."""
+    rest = (rest or "").strip()
+    if rest == "true":
+        return f"Then the one at position {quote(first)} comes first."
+    if rest == "false":
+        return f"Then the one at position {quote(first)} does not come first."
+    if not rest:
+        return "Stop comparing here."
+    return f"The one at position {quote(first)} comes first if {_cond(rest)}."
+
+
+def _bool_phrase(expr: str) -> str | None:
+    """Describe a yes/no test used as a value: "true if ..., and false if not".
+
+    Only fires when the expression really is a test — a comparison, an "and"/
+    "or" of tests, or a negation — so ordinary values are left to _value.
+    """
+    e = _strip_parens((expr or "").strip())
+    if not e:
+        return None
+    is_test = (
+        len(_split_top2(e, "||")) > 1
+        or len(_split_top2(e, "&&")) > 1
+        or _find_comparison(e) is not None
+        or (e.startswith("!") and not e.startswith("!="))
+    )
+    if not is_test:
+        return None
+    return f"true if {_cond(e)}, and false if not"
 
 
 # ---------------------------------------------------------------------------
@@ -682,6 +846,9 @@ class _State:
     def __init__(self) -> None:
         self.kinds: dict[int, str] = {}   # depth of a block's body -> its kind
         self.bonus: dict[int, int] = {}   # extra display indent (switch bodies)
+        # body depth and the two names of an open sort comparison rule, so the
+        # answers it hands back aren't read as the enclosing function's answer
+        self.order_rule: tuple[int, str, str] | None = None
         self.paren_block: tuple[str, int] | None = None  # ("import"/"var"/"const", depth)
 
 
@@ -726,6 +893,12 @@ class GoTranslator(Translator):
         except Exception:  # pragma: no cover - defensive
             pass
         try:
+            # gofmt splits long call and signature bracket lists across lines;
+            # put them back together so each statement gets one sentence.
+            text = _join_wrapped(text)
+        except Exception:  # pragma: no cover - defensive
+            pass
+        try:
             text = _expand_one_line_funcs(text)
         except Exception:  # pragma: no cover - defensive
             pass
@@ -750,6 +923,10 @@ class GoTranslator(Translator):
             line = line[:ci].rstrip()
             masked = masked[:ci].rstrip()
         code = line.strip()
+
+        # left the body of a sort comparison rule
+        if state.order_rule is not None and depth < state.order_rule[0]:
+            state.order_rule = None
 
         # inside a multi-line import ( ... ) / var ( ... ) / const ( ... )
         if state.paren_block is not None:
@@ -902,6 +1079,24 @@ class GoTranslator(Translator):
             if got:
                 return got
 
+        # sort.Slice(xs, func(i, j int) bool {  — the sorting itself is the
+        # point, so lead with it and mark the body as a comparison rule.
+        m = _SORT_SLICE_RE.match(code)
+        if m:
+            what, first, second = m.group(2), m.group(3), m.group(4)
+            steady = (
+                " Items that tie keep the order they were already in."
+                if m.group(1).endswith("Stable")
+                else ""
+            )
+            state.order_rule = (depth + 1, first, second)
+            return (
+                f"Put the items in {_value(what)} into order.{steady} To compare "
+                f"any two of them — the one at position {quote(first)} and the "
+                f"one at position {quote(second)} — work through these steps:",
+                "orderrule",
+            )
+
         m = re.match(r"^if\s+(.+?)\s*\{$", code)
         if m:
             return self._if_header(m.group(1))
@@ -1005,6 +1200,9 @@ class GoTranslator(Translator):
 
         m = re.match(r"^return\b\s*(.*)$", code)
         if m:
+            rule = state.order_rule
+            if rule and depth >= rule[0]:
+                return _order_rule_answer(m.group(1), rule[1]), "block"
             return self._return_stmt(m.group(1)), "block"
 
         m = re.match(r"^defer\s+(.+)$", code)
@@ -1429,10 +1627,10 @@ class GoTranslator(Translator):
 
         if len(names) > 1:
             # v, ok := m[key]
-            m = re.match(r"^([\w.]+)\[(.+)\]$", right)
-            if m and len(names) == 2 and names[1] in ("ok", "found", "exists"):
+            m = _index_parts(right)
+            if m and not m[2] and len(names) == 2 and names[1] in ("ok", "found", "exists"):
                 return (
-                    f"Look up {_value(m.group(2))} in {quote(m.group(1))}: store "
+                    f"Look up {_value(m[1])} in {quote(m[0])}: store "
                     f"whatever is found in a new value called {quote(names[0])}, "
                     f"and store in {quote(names[1])} whether it was found at all.",
                     "block",
@@ -1476,6 +1674,12 @@ class GoTranslator(Translator):
         special = self._creation_phrase(name, right)
         if special:
             return special, "block"
+        yesno = _bool_phrase(right)
+        if yesno:
+            return (
+                f"Create a value called {quote(name)} and set it to {yesno}.",
+                "block",
+            )
         return (
             f"Create a value called {quote(name)} and set it to "
             f"{_value_phrase(right)}.",
@@ -1633,27 +1837,29 @@ class GoTranslator(Translator):
             if args and args[0].strip() == left:
                 vals = _join([_value_phrase(a) for a in args[1:]])
                 return f"Add {vals} to the end of the list {quote(left)}.", "block"
-        # m[key] = value
-        m = re.match(r"^([\w.]+)\[(.+)\]$", left)
-        if m:
-            base, idx = m.group(1), m.group(2)
-            if _STRING_LIT_RE.match(idx.strip()) or (
-                _IDENT_RE.match(idx.strip()) and not _NUMBER_RE.match(idx.strip())
+        # m[key] = value, xs[i] = value, l.tasks[i].Done = value
+        parts = _index_parts(left)
+        if parts:
+            base, idx, tail = parts
+            if not tail and (
+                _STRING_LIT_RE.match(idx.strip())
+                or (_IDENT_RE.match(idx.strip()) and not _NUMBER_RE.match(idx.strip()))
             ):
                 return (
                     f"In {quote(base)}, store {_value_phrase(right)} under the "
                     f"entry {_value(idx)}.",
                     "block",
                 )
-            return (
-                f"Change {_position_phrase(idx, base, 0)} to {_value_phrase(right)}.",
-                "block",
-            )
+            spot = _fields_of(_position_phrase(idx, base, 0), tail)
+            return (f"Change {spot} to {_value_phrase(right)}.", "block")
         if left == "_":
             return (
                 f"Work out {_value_phrase(right)} but deliberately ignore it.",
                 "block",
             )
+        yesno = _bool_phrase(right)
+        if yesno:
+            return f"Change {_value(left)} to {yesno}.", "block"
         return f"Change {_value(left)} to {_value_phrase(right)}.", "block"
 
     # ------------------------------------------------------------------
@@ -1675,6 +1881,11 @@ class GoTranslator(Translator):
                     "Hand the error report back to whoever asked, so they "
                     "know something went wrong."
                 )
+            # `return a < b` is a yes/no test, not a lookup: say so plainly
+            # rather than letting the expression describer guess at it.
+            yesno = _bool_phrase(v)
+            if yesno:
+                return f"Hand back {yesno}."
             return f"Hand back {_value_phrase(vals[0])} as the answer."
         if len(vals) == 2:
             first, second = vals

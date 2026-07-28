@@ -660,6 +660,217 @@ class TestCppRegressions(unittest.TestCase):
         self.assertNotIn("Run this instruction: `A(int a)", out)
 
 
+class TestReadabilityRegressions(unittest.TestCase):
+    """Defects found by reading real programs as a non-programmer would."""
+
+    # -- error handling ------------------------------------------------
+
+    def test_try_and_catch_are_explained_not_dumped(self):
+        out = cpp(
+            "void f() {\n"
+            "  try {\n"
+            "    g();\n"
+            "  } catch (const std::exception &e) {\n"
+            "    h();\n"
+            "  }\n"
+            "}"
+        )
+        self.assertIn(
+            "Try the following steps, keeping watch in case something goes wrong:",
+            out,
+        )
+        self.assertIn(
+            "If anything went wrong above, do the following instead "
+            "(the problem is called 'e'):",
+            out,
+        )
+        self.assertNotIn("Under the instruction", out)
+        self.assertNotIn("`} catch", out)
+
+    def test_catch_everything_has_its_own_wording(self):
+        out = cpp("void f() {\n  try {\n    g();\n  } catch (...) {\n    h();\n  }\n}")
+        self.assertIn("If anything at all went wrong above", out)
+
+    def test_catch_without_a_name_still_reads_as_error_handling(self):
+        out = cpp("void f() {\n  try {\n    g();\n  } catch (int) {\n    h();\n  }\n}")
+        self.assertIn("If anything went wrong above, do the following instead:", out)
+
+    def test_throw_reports_a_problem(self):
+        out = cpp('void f() {\n    throw std::runtime_error("bad");\n}')
+        self.assertIn(
+            'Stop everything here and report a problem, saying: the text "bad"', out
+        )
+        self.assertNotIn("Run this instruction: `throw", out)
+
+    def test_bare_throw_passes_the_problem_on(self):
+        out = cpp("void f() {\n  throw;\n}")
+        self.assertIn("Pass this problem on to whoever used these instructions.", out)
+
+    # -- stream settings -----------------------------------------------
+
+    def test_stream_settings_do_not_claim_to_print_anything(self):
+        out = cpp("int main() {\n    cout << fixed << setprecision(2);\n}")
+        self.assertIn("Set up how values are printed:", out)
+        self.assertIn("show 2 digits after the decimal point", out)
+        self.assertNotIn("the value of 'fixed'", out)
+        self.assertNotIn("called 'setprecision'", out)
+
+    def test_stream_settings_mixed_with_real_output(self):
+        out = cpp('int main() {\n    cout << setw(8) << name << endl;\n}')
+        self.assertIn("make the next value at least 8 characters wide", out)
+        self.assertIn("display the value of 'name' on the screen", out)
+        self.assertIn("move to a new line", out)
+
+    def test_variables_named_left_and_right_are_still_printed(self):
+        out = cpp('int main() {\n    cout << left << " vs " << right << endl;\n}')
+        self.assertIn("the value of 'left'", out)
+        self.assertIn("the value of 'right'", out)
+        self.assertNotIn("Set up how values are printed", out)
+
+    def test_std_qualified_left_is_a_setting(self):
+        out = cpp("int main() {\n    cout << std::left << name << endl;\n}")
+        self.assertIn("line values up on the left", out)
+        self.assertNotIn("the value of 'left'", out)
+
+    def test_setprecision_of_one_says_digit(self):
+        out = cpp("int main() {\n    cout << setprecision(1);\n}")
+        self.assertIn("show 1 digit after the decimal point", out)
+
+    # -- wrapped stream chains -----------------------------------------
+
+    def test_wrapped_cout_chain_is_one_sentence(self):
+        out = cpp(
+            "int main() {\n"
+            '    cout << "Total: " << a\n'
+            '         << " and " << b << endl;\n'
+            "}"
+        )
+        self.assertIn('the text "Total: "', out)
+        self.assertIn('the text " and "', out)
+        self.assertIn("the value of 'b'", out)
+        self.assertNotIn("Run this instruction: `<<", out)
+
+    def test_wrapped_cout_chain_keeps_a_note_in_the_middle(self):
+        out = cpp(
+            "int main() {\n"
+            '    cout << "a"   // greeting\n'
+            '         << "b" << endl;\n'
+            "}"
+        )
+        self.assertIn('the text "b"', out)
+        self.assertIn('Note from the programmer: "greeting"', out)
+        self.assertNotIn("Run this instruction: `<<", out)
+
+    def test_wrapped_cin_chain_is_one_sentence(self):
+        out = cpp("int main() {\n    cin >> a\n        >> b;\n}")
+        self.assertIn("'a' and 'b'", out)
+        self.assertNotIn("Run this instruction: `>>", out)
+
+    # -- singular nouns for class names --------------------------------
+
+    def test_class_name_ending_in_y_is_not_mangled(self):
+        out = cpp("class Inventory {\npublic:\n    Inventory() : x_(0) {}\n};")
+        self.assertIn("Whenever a new inventory is created", out)
+        self.assertNotIn("a new inventorie", out)
+
+    def test_class_name_ending_in_x_is_not_mangled(self):
+        out = cpp("class Box {\npublic:\n    Box() : n_(1) {}\n};")
+        self.assertIn("Whenever a new box is created", out)
+        self.assertNotIn("a new boxe", out)
+
+    def test_constructor_with_only_a_starting_list_uses_a_comma(self):
+        out = cpp("class Bus {\npublic:\n    Bus() : n_(0) {}\n};")
+        self.assertIn("Whenever a new bus is created, it stores 0 as its 'n_'", out)
+        self.assertNotIn("is created;", out)
+
+    # -- struct fields -------------------------------------------------
+
+    def test_text_field_in_a_struct_is_a_piece_not_an_action(self):
+        out = cpp("struct Task {\n    string title;\n    bool done;\n};")
+        self.assertIn("One piece: a piece of text called 'title'.", out)
+        self.assertNotIn("Create an empty piece of text", out)
+
+    def test_list_field_in_a_struct_is_a_piece_not_an_action(self):
+        out = cpp("struct Bag {\n    vector<int> items;\n};")
+        self.assertIn("One piece: a growable list called 'items'", out)
+        self.assertNotIn("Create an empty growable list", out)
+
+    # -- conditions ----------------------------------------------------
+
+    def test_negated_field_is_spelled_out(self):
+        out = cpp("void f() {\n    if (!item.ready) { h(); }\n}")
+        self.assertIn("If the 'ready' of 'item' is not true", out)
+        self.assertNotIn("NOT the case", out)
+        self.assertNotIn("`item.ready`", out)
+
+    def test_negated_field_of_a_list_item_is_spelled_out(self):
+        out = cpp("void f() {\n    if (!tasks[i].done) { h(); }\n}")
+        self.assertIn(
+            "If the 'done' of the item at position 'i' in 'tasks' is not true", out
+        )
+        self.assertNotIn("`tasks[i].done`", out)
+
+    def test_plain_field_condition_is_spelled_out(self):
+        out = cpp("void f() {\n    if (item.ready) { h(); }\n}")
+        self.assertIn("If the 'ready' of 'item' is true", out)
+        self.assertNotIn("`item.ready`", out)
+
+    def test_break_in_a_loop_does_not_hedge_about_cases(self):
+        out = c("int main() { while (1) { break; } }")
+        self.assertIn("leave this repeating block right away", out)
+        self.assertNotIn("or this set of cases", out)
+
+    def test_break_inside_a_switch_still_mentions_the_cases(self):
+        out = c(
+            "int main() {\n"
+            "    switch (n) {\n"
+            "        case 1:\n"
+            "            break;\n"
+            "    }\n"
+            "}"
+        )
+        self.assertIn("cases", out)
+
+    # -- long pushed values --------------------------------------------
+
+    def test_long_push_back_names_the_list_first(self):
+        out = cpp('void f() {\n    history.push_back("Opened with " + to_string(x));\n}')
+        self.assertIn("Add this to the end of the list 'history':", out)
+        self.assertTrue(out.rstrip().endswith("the value of 'x'.\n".rstrip()))
+
+    def test_short_push_back_keeps_the_plain_wording(self):
+        out = cpp("void f() {\n    v.push_back(x);\n}")
+        self.assertIn("Add the value of 'x' to the end of the list 'v'.", out)
+
+    # -- standard-toolbox objects --------------------------------------
+
+    def test_input_file_stream_is_explained(self):
+        out = cpp("void f() {\n    std::ifstream in(path);\n}")
+        self.assertIn(
+            "Open the file named by the value of 'path' to read from, calling it 'in'.",
+            out,
+        )
+        self.assertNotIn("Run this instruction", out)
+
+    def test_output_file_stream_is_explained(self):
+        out = cpp('void f() {\n    std::ofstream out("log.txt");\n}')
+        self.assertIn('Open the file named by the text "log.txt" to write to', out)
+
+    def test_string_stream_is_explained(self):
+        out = cpp("void f() {\n    std::stringstream ss;\n}")
+        self.assertIn("Create a text workspace called 'ss'", out)
+        self.assertNotIn("Run this instruction", out)
+
+    def test_unknown_std_type_still_names_the_value(self):
+        out = cpp("void f() {\n    std::pair<int, int> p;\n}")
+        self.assertIn("Create a value called 'p' of the 'pair' kind", out)
+        self.assertNotIn("Run this instruction", out)
+
+    def test_std_sort_is_still_a_call_not_a_declaration(self):
+        out = cpp("void f() {\n    std::sort(v.begin(), v.end());\n}")
+        self.assertIn("Sort the list 'v' from smallest to largest.", out)
+
+
 class TestNeverHangs(unittest.TestCase):
     """The invariant that no input can make translate() crawl or raise."""
 

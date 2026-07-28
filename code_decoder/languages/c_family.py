@@ -101,6 +101,45 @@ _HEADER_HINTS = {
     "fstream": "tools for reading and writing files",
 }
 
+# C++ stream settings. These change how later values look; they print nothing
+# of their own, so `cout << fixed` must never read as "display 'fixed'".
+_MANIPULATORS = {
+    "fixed": "show decimal numbers in plain form rather than scientific shorthand",
+    "scientific": "show decimal numbers in scientific shorthand",
+    "defaultfloat": "go back to the usual way of showing decimal numbers",
+    "boolalpha": "show true/false values as the words true and false",
+    "noboolalpha": "show true/false values as 1 and 0",
+    "showpoint": "always show the decimal point",
+    "noshowpoint": "leave off the decimal point when there is nothing after it",
+    "showpos": "put a plus sign in front of positive numbers",
+    "noshowpos": "leave the plus sign off positive numbers",
+}
+
+# Settings whose bare names are also perfectly ordinary variable names, so
+# guessing wrong would put words in the program's mouth. Only read as a setting
+# when written `std::left`, or when the same chain already holds a real setting.
+_AMBIGUOUS_MANIPULATORS = {
+    "left": "line values up on the left",
+    "right": "line values up on the right",
+    "internal": "pad between the sign and the digits",
+    "uppercase": "use capital letters in number shorthand",
+    "nouppercase": "use small letters in number shorthand",
+}
+
+# Standard-toolbox kinds that deserve better than a raw code dump, as
+# (short noun, trailing explanation).
+_STD_OBJECT_WORDS = {
+    "ifstream": ("a file to read from", ""),
+    "ofstream": ("a file to write to", ""),
+    "fstream": ("a file to read from and write to", ""),
+    "stringstream": (
+        "a text workspace",
+        "text can be written into it and read back out",
+    ),
+    "ostringstream": ("a text workspace", "a piece of text is built up in it"),
+    "istringstream": ("a text workspace", "a piece of text is read apart from it"),
+}
+
 # printf/scanf conversion letters -> plain words.
 _FMT_RE = re.compile(
     r"%[-+ #0]*\*?\d*(?:\.\d+|\.\*)?(?:hh|h|ll|l|L|z|j|t)?([diouxXeEfFgGaAcspn%])"
@@ -142,6 +181,51 @@ def _flatten_block_comments(code: str) -> str:
         return code
 
 
+_STREAM_CONT_RE = re.compile(r"^\s*(?:<<|>>)")
+
+
+def _join_stream_continuations(code: str) -> str:
+    """Fold a `cout << … << …` chain wrapped over several lines onto one line.
+
+    Splitting one print across two lines is ordinary formatting; left alone it
+    would read as two steps, the first claiming the message ends early and the
+    second a dump of raw punctuation. Linear in the size of the input.
+    """
+    if "<<" not in code and ">>" not in code:
+        return code
+    out: list[str] = []
+    for raw in code.splitlines():
+        if out and _STREAM_CONT_RE.match(raw):
+            prev = out[-1]
+            pm = _mask(prev)
+            # A `//` note on the previous line is lifted off and re-attached at
+            # the end, so joining never swallows the rest of the chain.
+            ci = pm.find("//")
+            head = prev[:ci].rstrip() if ci != -1 else prev
+            note = prev[ci + 2:].strip() if ci != -1 else ""
+            hm = _mask(head)
+            if (
+                head.strip()
+                and "/*" not in hm
+                and not hm.rstrip().endswith((";", "{", "}", ",", ":"))
+                and ("<<" in hm or ">>" in hm)
+            ):
+                joined = head + " " + raw.strip()
+                if note:
+                    ji = _mask(joined).find("//")
+                    if ji == -1:
+                        joined = f"{joined}  // {note}"
+                    else:
+                        joined = (
+                            f"{joined[:ji].rstrip()}  // {note}; "
+                            f"{joined[ji + 2:].strip()}"
+                        )
+                out[-1] = joined
+                continue
+        out.append(raw)
+    return "\n".join(out)
+
+
 def _split_top(expr: str, sep: str) -> list[str]:
     """Split on a single character at nesting depth 0, ignoring strings."""
     masked = _mask(expr)
@@ -172,10 +256,17 @@ def _a_an(word: str) -> str:
     return ("an " if word[:1].lower() in "aeiou" else "a ") + word
 
 
+def _lower_first(name: str) -> str:
+    """'Circle' -> 'circle', but leave an all-caps run alone ('HTTPServer')."""
+    word = name.strip()
+    if not word or (len(word) > 1 and word[0].isupper() and word[1].isupper()):
+        return word
+    return word[0].lower() + word[1:]
+
+
 def _plural(name: str) -> str:
     """Naive plural of a class name, for 'a blueprint for making circles'."""
-    word = name.strip()
-    lowered = word[0].lower() + word[1:] if word else word
+    lowered = _lower_first(name)
     if re.search(r"[^aeiou]y$", lowered):
         return lowered[:-1] + "ies"
     if lowered.endswith(("s", "x", "z", "ch", "sh")):
@@ -184,9 +275,12 @@ def _plural(name: str) -> str:
 
 
 def _one_of(class_name: str) -> str:
-    """Everyday word for a single object of a class: 'Circle' -> 'circle'."""
-    plural = _plural(class_name)
-    return plural[:-1] if plural.endswith("s") else "one"
+    """Everyday word for a single object of a class: 'Circle' -> 'circle'.
+
+    Never round-trip through :func:`_plural`: chopping one "s" off "inventories"
+    or "boxes" invents the non-words "inventorie" and "boxe".
+    """
+    return _lower_first(class_name) or "one"
 
 
 def _type_word(type_str: str) -> str | None:
@@ -255,6 +349,10 @@ class CTranslator(Translator):
             # Put wrapped signatures and Allman braces back on one line, so a
             # formatting choice never changes what the program appears to do.
             source = join_wrapped_lines(source)
+        except Exception:  # pragma: no cover - defensive
+            pass
+        try:
+            source = _join_stream_continuations(source)
         except Exception:  # pragma: no cover - defensive
             pass
         # Per-run parsing state (translators are singletons, calls sequential).
@@ -885,10 +983,13 @@ class CTranslator(Translator):
         masked = _mask(line)
 
         if line == "break":
-            return (
-                "Stop here and leave this repeating block (or this set of "
-                "cases) right away."
-            )
+            if self._switches:
+                return (
+                    "Stop here and leave this repeating block (or this set of "
+                    "cases) right away."
+                )
+            # No switch is open, so this can only be a loop: no need to hedge.
+            return "Stop here and leave this repeating block right away."
         if line == "continue":
             return "Skip the rest of this round and start the next one."
         if line == "return":
@@ -1889,6 +1990,9 @@ class CTranslator(Translator):
             inner = cond[1:].strip()
             if _IDENT_RE.fullmatch(inner):
                 return f"{quote(inner)} is zero or empty (nothing there)"
+            spelled = self._spelled_out_target(inner)
+            if spelled:
+                return f"{spelled} is not true"
             return f"it is NOT the case that {self._condition(inner)}"
 
         # a bitwise test: flags & (1 << 3)
@@ -1941,7 +2045,22 @@ class CTranslator(Translator):
 
         if _IDENT_RE.fullmatch(cond):
             return f"{quote(cond)} is not 0"
+        spelled = self._spelled_out_target(cond)
+        if spelled:
+            return f"{spelled} is true"
         return f"`{cond}` is true"
+
+    def _spelled_out_target(self, expr: str) -> str | None:
+        """`tasks[i].done` -> "the 'done' of the item at position 'i' in
+        'tasks'", or None when there is no plain-English wording for it. Keeps
+        a plain field or list test out of raw code punctuation."""
+        expr = expr.strip()
+        if not expr or _IDENT_RE.fullmatch(expr):
+            return None
+        if not re.fullmatch(r"[\w.\[\]>-]+", _mask(expr)):
+            return None
+        described = self._target(expr)
+        return None if described.startswith("`") else described
 
     # ------------------------------------------------------------------
     # small utilities
@@ -2261,6 +2380,13 @@ class CppTranslator(CTranslator):
     def _header(self, head: str, depth: int):
         masked = _mask(head)
 
+        # error handling ---------------------------------------------------
+        if re.fullmatch(r"try", head.strip()):
+            return "Try the following steps, keeping watch in case something goes wrong:"
+        m = re.fullmatch(r"\}?\s*catch\s*\((.*)\)", masked)
+        if m:
+            return self._catch_sentence(head[m.start(1):m.end(1)])
+
         m = re.match(
             r"^class\s+(\w+)(?:\s*:\s*(?:public|protected|private)?\s*(\w+))?$", head
         )
@@ -2310,6 +2436,20 @@ class CppTranslator(CTranslator):
         # Function definitions inside a class are handled by _function_header.
         return super()._header(head, depth)
 
+    def _catch_sentence(self, caught: str) -> str:
+        """Wording for a `catch (…)` clause; `caught` is the text in the ()."""
+        caught = caught.strip()
+        if not caught or caught == "...":
+            return "If anything at all went wrong above, do the following instead:"
+        cleaned = re.sub(r"\b(?:const|volatile)\b", " ", caught)
+        names = cleaned.replace("&", " ").replace("*", " ").split()
+        if len(names) > 1 and _IDENT_RE.fullmatch(names[-1]) and names[-1] not in _KEYWORDS:
+            return (
+                "If anything went wrong above, do the following instead "
+                f"(the problem is called {quote(names[-1])}):"
+            )
+        return "If anything went wrong above, do the following instead:"
+
     def _constructor_sentence(self, cls_name: str, params: str, tail: str) -> str:
         """Wording for the set-up steps that run when an object is created."""
         described = self._describe_params(params)
@@ -2318,7 +2458,9 @@ class CppTranslator(CTranslator):
             sentence += f", it is given {_join_words(described)}"
         inits = self._member_inits(tail)
         if inits:
-            sentence += f"; it {_join_words(inits)}"
+            # A semicolon only earns its keep once the "it is given …" clause
+            # above has already used up the commas.
+            sentence += f"; it {_join_words(inits)}" if described else f", it {_join_words(inits)}"
         if not described and not inits:
             return sentence + ", it does the following:"
         return sentence + ". Then it does the following:"
@@ -2469,6 +2611,40 @@ class CppTranslator(CTranslator):
                 "blueprints built on it may touch them:"
             )
 
+        # error handling -------------------------------------------------
+        if line == "throw":
+            return "Pass this problem on to whoever used these instructions."
+        m = re.match(r"^throw\s+(.+)$", masked)
+        if m:
+            value = line[m.start(1):].strip()
+            if re.fullmatch(r"(?:new\s+)?[\w:]+\s*\(.*\)", _mask(value), re.S):
+                msg = self._inner(value, "(", ")")
+                if msg.strip():
+                    return (
+                        "Stop everything here and report a problem, saying: "
+                        f"{self._value(msg)}."
+                    )
+                return "Stop everything here and report a problem."
+            return f"Stop everything here and report a problem: {self._value(value)}."
+        m = re.match(r"^try\s*\{", masked)
+        if m:
+            close = self._matching_brace(line)
+            sentence = (
+                "Try the following steps, keeping watch in case something goes "
+                f"wrong: {self._inline_actions(self._inner(line, '{', '}'), depth)}"
+            )
+            rest = line[close + 1:].strip() if close != -1 else ""
+            tail = self._statement(rest, depth) if rest else ""
+            return f"{sentence} {tail}".strip()
+        m = re.match(r"^\}?\s*catch\s*\(", masked)
+        if m:
+            close = self._matching_paren(line)
+            sentence = self._catch_sentence(self._inner(line, "(", ")"))
+            rest = line[close + 1:].strip() if close != -1 else ""
+            if rest.startswith("{") and rest.endswith("}"):
+                return f"{sentence} {self._inline_actions(rest[1:-1].strip(), depth)}"
+            return sentence
+
         # cout / cerr chains -------------------------------------------------
         m = re.match(r"^(?:std::)?(cout|cerr)\s*<<", masked)
         if m:
@@ -2501,7 +2677,12 @@ class CppTranslator(CTranslator):
                     f"text, and store it in {quote(args[1].strip())}."
                 )
 
-        member = bool(self._classes) and depth == self._classes[-1][0] + 1
+        in_class = bool(self._classes) and depth == self._classes[-1][0] + 1
+        # A `struct` body lists pieces just like a class body does, so both
+        # count as member context — otherwise `string title;` inside a struct
+        # reads as an action ("Create an empty piece of text") in the middle of
+        # a list of what the bundle holds.
+        member = in_class or (bool(self._structs) and depth == self._structs[-1] + 1)
 
         # std::string / std::vector declarations ------------------------------
         m = re.match(
@@ -2585,10 +2766,13 @@ class CppTranslator(CTranslator):
         # push_back ------------------------------------------------------------
         m = re.match(r"^([\w.]+)\.push_back\s*\(", masked)
         if m:
-            arg = self._inner(line, "(", ")")
-            return (
-                f"Add {self._value(arg)} to the end of the list {quote(m.group(1))}."
-            )
+            what = self._value(self._inner(line, "(", ")"))
+            # A long description would push "to the end of the list …" so far
+            # from "Add" that the sentence reads as a garden path, so name the
+            # destination first instead.
+            if "giving it" in what or len(what.split()) > 8:
+                return f"Add this to the end of the list {quote(m.group(1))}: {what}."
+            return f"Add {what} to the end of the list {quote(m.group(1))}."
         m = re.fullmatch(r"([\w.]+)\.pop_back\s*\(\s*\)", masked)
         if m:
             return f"Remove the last item from the list {quote(m.group(1))}."
@@ -2628,9 +2812,9 @@ class CppTranslator(CTranslator):
             )
 
         # empty constructor/destructor bodies written inline -------------------
-        if member:
+        if in_class:
             cls_name = self._classes[-1][1]
-            one = _plural(cls_name)[:-1] if _plural(cls_name).endswith("s") else "one"
+            one = _one_of(cls_name)
             m = re.fullmatch(r"(?:virtual\s+)?~(\w+)\s*\(\s*\)\s*\{\s*\}", line)
             if m:
                 return (
@@ -2654,7 +2838,7 @@ class CppTranslator(CTranslator):
 
         # A tidy-up step announced inside its own class body: `~Logger();`
         m = re.fullmatch(r"(?:virtual\s+)?~\s*(\w+)\s*\(\s*\)", masked)
-        if m and member and m.group(1) == self._classes[-1][1]:
+        if m and in_class and m.group(1) == self._classes[-1][1]:
             return (
                 f"When {_a_an(_one_of(m.group(1)))} is thrown away, some "
                 "tidying-up happens — the steps for it are written elsewhere."
@@ -2663,7 +2847,7 @@ class CppTranslator(CTranslator):
         # A set-up step announced inside its own class body, with the steps
         # themselves written elsewhere: `class Logger { Logger(int n); };`
         m = re.fullmatch(r"(?:explicit\s+)?(\w+)\s*\((.*)\)", masked)
-        if m and member and m.group(1) == self._classes[-1][1]:
+        if m and in_class and m.group(1) == self._classes[-1][1]:
             args = self._inner(line, "(", ")")
             # At class scope its own name can only be the set-up step, so an
             # empty list is safe here (unlike `Point p();` inside a function).
@@ -2719,13 +2903,88 @@ class CppTranslator(CTranslator):
                 f"{self._giving(args)}."
             )
 
+        # something built from a standard toolbox kind: std::ifstream in(path)
+        m = re.fullmatch(r"(?:std::)?(\w+)(?:\s*<[^<>]*>)?\s+(\w+)\s*(?:\((.*)\))?", masked)
+        if m and (line.startswith("std::") or m.group(1) in _STD_OBJECT_WORDS):
+            kind, name = m.group(1), m.group(2)
+            args = self._inner(line, "(", ")") if m.group(3) is not None else ""
+            known = _STD_OBJECT_WORDS.get(kind)
+            if known:
+                noun, extra = known
+                if member:
+                    return f"One piece: {noun}, called {quote(name)}."
+                if kind.endswith("fstream"):
+                    doing = noun[len("a file "):]
+                    if args.strip():
+                        return (
+                            f"Open the file named by {self._value(args.strip())} "
+                            f"{doing}, calling it {quote(name)}."
+                        )
+                    return f"Get ready {doing} a file, calling it {quote(name)}."
+                started = (
+                    f", starting with {self._value(args.strip())}"
+                    if args.strip()
+                    else ""
+                )
+                tail = f" — {extra}" if extra else ""
+                return f"Create {noun} called {quote(name)}{started}{tail}."
+            if member:
+                return (
+                    f"One piece: a value called {quote(name)} of the "
+                    f"{quote(kind)} kind from the standard toolbox."
+                )
+            return (
+                f"Create a value called {quote(name)} of the {quote(kind)} kind "
+                f"from the standard toolbox{self._giving(args)}."
+            )
+
         return super()._statement(line, depth)
+
+    def _setting(self, part: str, loose: bool = False) -> str | None:
+        """Plain wording for a stream setting like `fixed` or `setprecision(2)`,
+        or None when this part of the chain really is something to display.
+
+        `loose` allows the names that double as everyday variable names.
+        """
+        qualified = part.startswith("std::")
+        bare = part[5:] if qualified else part
+        word = _MANIPULATORS.get(bare)
+        if word:
+            return word
+        if qualified or loose:
+            word = _AMBIGUOUS_MANIPULATORS.get(bare)
+            if word:
+                return word
+        m = re.fullmatch(r"(setprecision|setw|setfill|setbase)\s*\((.*)\)", _mask(bare))
+        if not m:
+            return None
+        arg = bare[m.start(2):m.end(2)].strip()
+        kind = m.group(1)
+        if kind == "setprecision":
+            digit = "digit" if arg.strip() == "1" else "digits"
+            return f"show {self._operand(arg)} {digit} after the decimal point"
+        if kind == "setw":
+            return f"make the next value at least {self._operand(arg)} characters wide"
+        if kind == "setbase":
+            return f"write numbers in base {self._operand(arg)}"
+        return f"pad short values with {self._value(arg)}"
 
     def _cout(self, rest: str, is_error: bool) -> str:
         pieces = []
+        settings: list[str] = []
+        flushed = False
         trailing_newline = False
         parts = [p.strip() for p in self._split_token(rest, _mask(rest), "<<") if p.strip()]
+        # `cout << setw(8) << left` settles what that bare `left` means.
+        loose = any(self._setting(p) for p in parts)
         for i, part in enumerate(parts):
+            if part in ("flush", "std::flush"):
+                flushed = True
+                continue
+            setting = self._setting(part, loose)
+            if setting:
+                settings.append(setting)
+                continue
             if part in ("endl", "std::endl") or part == '"\\n"':
                 if i == len(parts) - 1:
                     trailing_newline = True
@@ -2744,17 +3003,32 @@ class CppTranslator(CTranslator):
         pieces = [p for p in pieces if p]
         verb = "Show this error message" if is_error else "Display the following"
         tail = ", then move to a new line" if trailing_newline else ""
+        if flushed:
+            tail += ", making sure it appears right away"
+        setup = (
+            f"Set up how values are printed: {_join_words(settings)}."
+            if settings
+            else ""
+        )
         if not pieces:
             if trailing_newline:
-                return "Move to a new line on the screen."
-            return "Display nothing on the screen."
-        if len(pieces) == 1:
+                body = "Move to a new line on the screen."
+            elif setup:
+                return setup
+            else:
+                body = "Display nothing on the screen."
+        elif len(pieces) == 1:
             single = pieces[0]
             if is_error:
-                return f"Show this error message on the screen: {single}{tail}."
-            return f"Display {single} on the screen{tail}."
-        listed = ", then ".join(pieces)
-        return f"{verb} on the screen, one after another: {listed}{tail}."
+                body = f"Show this error message on the screen: {single}{tail}."
+            else:
+                body = f"Display {single} on the screen{tail}."
+        else:
+            listed = ", then ".join(pieces)
+            body = f"{verb} on the screen, one after another: {listed}{tail}."
+        if setup:
+            return f"{setup} Then {body[0].lower()}{body[1:]}"
+        return body
 
     # ------------------------------------------------------------------
     # expressions

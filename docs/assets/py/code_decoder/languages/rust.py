@@ -10,7 +10,13 @@ from __future__ import annotations
 
 import re
 
-from ..core import Translator, register, iter_code_lines, quote
+from ..core import (
+    Translator,
+    register,
+    iter_code_lines,
+    join_wrapped_lines,
+    quote,
+)
 
 # ---------------------------------------------------------------------------
 # low-level text helpers
@@ -67,6 +73,12 @@ def _flatten_block_comments(code: str) -> str:
     return "".join(out)
 
 
+def _open_parens(line: str) -> int:
+    """How many '(' / '[' on this line are still waiting to be closed."""
+    masked = _mask(line)
+    return sum(masked.count(c) for c in "([") - sum(masked.count(c) for c in ")]")
+
+
 def _split_top(expr: str, sep: str) -> list[str]:
     """Split on a single character at nesting depth 0, ignoring strings."""
     masked = _mask(expr)
@@ -119,6 +131,180 @@ def _split_top2(expr: str, token: str) -> list[str]:
         i += 1
     parts.append(expr[start:])
     return [p.strip() for p in parts]
+
+
+# ---------------------------------------------------------------------------
+# pre-passes: put one logical construct back onto one line, and unpack a whole
+# block that the programmer squeezed onto a single line
+# ---------------------------------------------------------------------------
+
+#: A line whose '{' opens a body of steps rather than a value.
+_BLOCK_HEAD_RE = re.compile(
+    r"^\}?\s*(?:pub(?:\s*\([^)]*\))?\s+)?"
+    r"(?:(?:async|unsafe|const|default|extern)\s+)*"
+    r"(fn|struct|enum|trait|impl|mod|if|else|for|while|loop|match)\b"
+)
+
+#: `... Foo {` / `... some::Path {` — a struct or enum-variant value opening.
+_LITERAL_OPEN_RE = re.compile(r"(?:^|[^\w:])([A-Z]\w*(?:::\w+)*)\s*\{$")
+
+#: A whole line that is nothing but a struct value opening: `Config {`.
+_BARE_LITERAL_LINE_RE = re.compile(r"^(?:return\s+)?[A-Z]\w*(?:::\w+)*\s*\{$")
+
+
+def _first_brace(line: str) -> int:
+    """Index of the first '{' that is not inside () or [], or -1."""
+    masked = _mask(line)
+    depth = 0
+    for i, ch in enumerate(masked):
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        elif ch == "{" and depth <= 0:
+            return i
+    return -1
+
+
+def _matching_brace(line: str, i: int) -> int:
+    """Index of the '}' that closes the '{' at *i*, or -1."""
+    masked = _mask(line)
+    depth = 0
+    for j in range(i, len(masked)):
+        if masked[j] == "{":
+            depth += 1
+        elif masked[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return j
+    return -1
+
+
+def _split_keeping(inner: str, sep: str) -> list[str]:
+    """Split at top-level *sep*, putting the separator back on each piece."""
+    parts = _split_top(inner, sep)
+    if parts and not parts[-1].strip():
+        parts = parts[:-1]
+        return [p.strip() + sep for p in parts if p.strip()]
+    out = [p.strip() + sep for p in parts[:-1] if p.strip()]
+    if parts[-1].strip():
+        out.append(parts[-1].strip())
+    return out
+
+
+def _unpack_one_line_block(line: str, depth: int = 0) -> list[str]:
+    """`fn get(&self) -> u32 { self.hits }` -> header, body, closing brace.
+
+    Only fires on lines whose '{' really opens a block of steps (a function,
+    a struct, an `if`, …) — a struct *value* like `let p = Point { x: 1 };`
+    is left exactly as it was.
+    """
+    if depth > 6 or "{" not in line:
+        return [line]
+    stripped = line.strip()
+    # a leading '}' belongs to the block before this one
+    check = stripped[1:] if stripped.startswith("}") else stripped
+    masked = _mask(check)
+    if masked.count("{") != masked.count("}"):
+        return [line]
+    head_match = _BLOCK_HEAD_RE.match(stripped)
+    if not head_match:
+        return [line]
+    keyword = head_match.group(1)
+    open_i = _first_brace(stripped)
+    if open_i == -1:
+        return [line]
+    close_i = _matching_brace(stripped, open_i)
+    if close_i == -1:
+        return [line]
+    rest = stripped[close_i + 1 :].strip().strip(";,").strip()
+    if rest and not re.match(r"^else\b", rest):
+        return [line]
+    inner = stripped[open_i + 1 : close_i].strip()
+    if not inner:
+        return [line]
+    head = stripped[:open_i].rstrip() + " {"
+    if keyword in ("struct", "enum", "match"):
+        pieces = _split_keeping(inner, ",")
+    else:
+        pieces = _split_keeping(inner, ";")
+    body: list[str] = []
+    for piece in pieces:
+        body.extend(_unpack_one_line_block(piece, depth + 1))
+    if not body:
+        return [line]
+    if rest:  # ... } else { ... } — carry on with the rest of the chain
+        return [head, *body, *_unpack_one_line_block("} " + rest, depth + 1)]
+    return [head, *body, stripped[close_i:].strip()]
+
+
+def _unpack_one_line_blocks(code: str) -> str:
+    out: list[str] = []
+    for raw in code.splitlines():
+        if _mask(raw).find("//") != -1:
+            out.append(raw)
+            continue
+        out.extend(_unpack_one_line_block(raw))
+    return "\n".join(out)
+
+
+def _fold_literals(code: str, max_join: int = 24) -> str:
+    """Put a struct value that was written across several lines back on one.
+
+    Left split, its first line reads as a whole instruction and its fields
+    read as steps that somehow happen after a `return`. A `let` is left
+    alone: it already has its own step-by-step "filled in like this" wording.
+    """
+    lines = code.splitlines()
+    out: list[str] = []
+    i, total = 0, len(lines)
+    while i < total:
+        line = lines[i]
+        stripped = line.strip()
+        masked = _mask(stripped)
+        if (
+            masked.endswith("{")
+            and "//" not in masked
+            and _LITERAL_OPEN_RE.search(masked)
+            and (
+                # inside a call, a whole line of its own, a match arm's answer
+                # or the right-hand side of an assignment — but never a `let`,
+                # which has its own step-by-step "filled in like this" wording
+                _open_parens(stripped) > 0
+                or _BARE_LITERAL_LINE_RE.match(masked)
+                or (
+                    not re.match(r"^let\b", stripped)
+                    and (
+                        _find_top(stripped, "=>") != -1
+                        or _find_assign(stripped) != -1
+                    )
+                )
+            )
+        ):
+            joined, cursor = stripped, i
+            parens = _open_parens(stripped)
+            braces = masked.count("{") - masked.count("}")
+            ok = False
+            while cursor + 1 < total and cursor - i < max_join:
+                cursor += 1
+                nxt = lines[cursor].strip()
+                nxt_masked = _mask(nxt)
+                if "//" in nxt_masked:
+                    break
+                if nxt:
+                    joined = joined.rstrip() + " " + nxt
+                    parens += _open_parens(nxt)
+                    braces += nxt_masked.count("{") - nxt_masked.count("}")
+                if parens <= 0 and braces <= 0:
+                    ok = True
+                    break
+            if ok:
+                out.append(joined)
+                i = cursor + 1
+                continue
+        out.append(line)
+        i += 1
+    return "\n".join(out)
 
 
 def _find_top(expr: str, token: str) -> int:
@@ -446,8 +632,16 @@ def _closure_parts(expr: str) -> tuple[list[str], str] | None:
     return names, m.group(2).strip()
 
 
-def _arith(expr: str, d: int) -> str | None:
-    """Describe an expression joined by one kind of + - * / % operator."""
+_ARITH_WORDS = {
+    "+": " plus ",
+    "-": " minus ",
+    "*": " times ",
+    "/": " divided by ",
+}
+
+
+def _top_arith_ops(expr: str) -> list[tuple[int, str]]:
+    """Positions of + - * / % that sit outside every bracket and string."""
     masked = _mask(expr)
     ops: list[tuple[int, str]] = []
     depth, prev = 0, ""
@@ -468,24 +662,48 @@ def _arith(expr: str, d: int) -> str | None:
                 ops.append((i, ch))
         if not ch.isspace():
             prev = ch
+    return ops
+
+
+def _arith(expr: str, d: int) -> str | None:
+    """Describe an expression joined by + - * / % operators.
+
+    Split at the weakest operators first (+ and -), so mixed sums like
+    ``c * 9.0 / 5.0 + 32.0`` still read left to right the way the computer
+    works them out.
+    """
+    ops = _top_arith_ops(expr)
     if not ops:
         return None
-    kinds = {c for _, c in ops}
-    if len(kinds) != 1:
-        return None
-    op = kinds.pop()
+    weak = [o for o in ops if o[1] in "+-"]
+    chosen = weak or ops
+    if not weak and any(ch == "%" for _, ch in ops):
+        # A remainder mixed in with other multiplying reads wrong in words.
+        if len(ops) != 1:
+            return None
+        i = ops[0][0]
+        return (
+            f"the remainder of dividing {_value(expr[:i], d + 1)} by "
+            f"{_value(expr[i + 1 :], d + 1)}"
+        )
     pieces, start = [], 0
-    for i, _ in ops:
+    for i, _ in chosen:
         pieces.append(expr[start:i])
         start = i + 1
     pieces.append(expr[start:])
-    descs = [_value(p, d + 1) for p in pieces]
-    if op == "%" and len(pieces) == 2:
-        return f"the remainder of dividing {descs[0]} by {descs[1]}"
-    if op == "%":
-        return None
-    word = {"+": " plus ", "-": " minus ", "*": " times ", "/": " divided by "}[op]
-    return word.join(descs)
+    out = _arith_operand(pieces[0], d)
+    for (_, op), piece in zip(chosen, pieces[1:]):
+        out += _ARITH_WORDS[op] + _arith_operand(piece, d)
+    return out
+
+
+def _arith_operand(piece: str, d: int) -> str:
+    """One side of a sum, with round brackets kept when the grouping matters."""
+    desc = _value(piece, d + 1)
+    inner = _strip_parens(_strip_refs(piece.strip()))
+    if _top_arith_ops(inner) and not desc.startswith("`"):
+        return f"({desc})"
+    return desc
 
 
 def _position_phrase(idx: str, base: str, d: int) -> str:
@@ -511,7 +729,7 @@ def _struct_literal(expr: str, d: int) -> str | None:
     for item in items:
         ci = _find_top(item, ":")
         if ci == -1:
-            fields.append(f"its {quote(item.strip())} filled in from the value of the same name")
+            fields.append(f"{quote(item.strip())} filled in from the value of the same name")
         else:
             k, v = item[:ci].strip(), item[ci + 1 :].strip()
             fields.append(f"{quote(k)} set to {_value(v, d + 1)}")
@@ -558,12 +776,50 @@ def _method_value(base: str, method: str, argstr: str, d: int) -> str:
         return f"whether {bd} contains {_value(args[0], d + 1)}"
     if method == "round" and not args:
         return f"{bd} rounded to the nearest whole number"
+    # counts.entry(key).or_insert(0) — reach for one slot of a lookup table
+    if method in ("or_insert", "or_default", "or_insert_with") and len(args) <= 1:
+        em = _method_parts(base.strip())
+        if em and em[1] == "entry" and em[2].strip():
+            start = (
+                f"starting it at {_value(args[0], d + 1)} if it is not there yet"
+                if args and method == "or_insert"
+                else "starting it from scratch if it is not there yet"
+            )
+            return (
+                f"the entry for {_value(em[2], d + 1)} in "
+                f"{_value(em[0], d + 1)} ({start})"
+            )
+    # counting only the items that pass a test
+    if method == "count" and not args:
+        fm = _method_parts(base.strip())
+        if fm and fm[1] == "filter":
+            cl = _closure_parts(fm[2])
+            src = re.fullmatch(r"(.+?)\.(?:iter|into_iter)\(\)", fm[0].strip())
+            if cl and len(cl[0]) == 1 and src:
+                return (
+                    f"the number of items in {_value(src.group(1), d + 1)} "
+                    f"(each called {quote(cl[0][0])}) where "
+                    f"{_cond(cl[1], d + 1)}"
+                )
     # chains over .iter(): sum, count, max, min
     if method in ("sum", "count", "max", "min") and not args:
         # Only a bare `X.iter()` source; any extra steps in between (.map,
         # .filter, …) change the answer, so let those fall through to the
         # generic wording rather than quietly ignoring them.
         src = re.fullmatch(r"(.+?)\.(?:iter|into_iter)\(\)", base.strip())
+        holder = re.fullmatch(
+            r"(.+?)\.(?:into_)?(values|keys)\(\)", base.strip()
+        )
+        if holder:
+            noun = "values" if holder.group(2) == "values" else "labels"
+            what = f"the {noun} in {_value(holder.group(1), d + 1)}"
+            if method == "sum":
+                return f"the total you get by adding up {what}"
+            if method == "count":
+                return f"how many {noun} are in {_value(holder.group(1), d + 1)}"
+            if method == "max":
+                return f"the largest of {what}"
+            return f"the smallest of {what}"
         if src:
             what = _value(src.group(1), d + 1)
             if method == "sum":
@@ -597,7 +853,7 @@ def _method_value(base: str, method: str, argstr: str, d: int) -> str:
                 )
             return (
                 f"{bd}, keeping only the ones (each called {quote(name)}) "
-                f"where `{body}` holds"
+                f"where {_cond(body, d + 1)}"
             )
     if method == "collect" and not args:
         return f"a new list gathered up from {bd}"
@@ -827,7 +1083,7 @@ def _cond(cond: str, d: int = 0) -> str:
         return " and ".join(_cond(p, d + 1) for p in ands)
     if cond.startswith("!") and not cond.startswith("!="):
         inner = cond[1:].strip()
-        if _IDENT_RE.match(inner):
+        if _IDENT_RE.match(inner) or _SELECTOR_RE.match(inner):
             return f"{quote(inner)} is not true"
         return f"it is NOT true that {_cond(inner, d + 1)}"
     meth = _method_parts(cond)
@@ -1018,6 +1274,11 @@ class RustTranslator(Translator):
             text = _flatten_block_comments(text)
         except Exception:  # pragma: no cover - defensive
             pass
+        for prepass in (join_wrapped_lines, _fold_literals, _unpack_one_line_blocks):
+            try:
+                text = prepass(text)
+            except Exception:  # pragma: no cover - defensive
+                pass
         state = _State()
         for depth, line in iter_code_lines(text):
             try:
@@ -1100,7 +1361,18 @@ class RustTranslator(Translator):
         enclosing = state.kinds.get(depth, "")
         code = code.strip()
         opens_block = _mask(code).count("{") > _mask(code).count("}")
-        if code.endswith(";") and not opens_block:
+        ends_statement = code.endswith(";")
+        # A whole, self-contained expression: no semicolon, no braces of its
+        # own, and every bracket closed. Only those really are the value the
+        # surrounding block gives back.
+        is_tail = (
+            not ends_statement
+            and not opens_block
+            and "{" not in _mask(code)
+            and not code.endswith(",")
+            and _open_parens(code) == 0
+        )
+        if ends_statement and not opens_block:
             code = code[:-1].rstrip()
         # visibility markers are invisible to the reader
         code = re.sub(r"^pub(?:\s*\([^)]*\))?\s+", "", code)
@@ -1183,12 +1455,24 @@ class RustTranslator(Translator):
                 "trait",
             )
 
-        m = re.match(r"^impl(?:<[^>]*>)?\s+(\w+)(?:<[^>]*>)?\s+for\s+(\w+)(?:<[^>]*>)?\s*\{$", code)
+        m = re.match(
+            r"^impl(?:<[^>]*>)?\s+((?:\w+::)*\w+)(?:<[^>]*>)?\s+for\s+"
+            r"((?:\w+::)*\w+)(?:<[^>]*>)?\s*\{$",
+            code,
+        )
         if m:
+            # `fmt::Display`, `std::fmt::Debug`, … read best by their last part
+            role = m.group(1).split("::")[-1]
+            owner = m.group(2).split("::")[-1]
+            if role in ("Display", "Debug"):
+                return (
+                    f"Here is how a {quote(owner)} turns itself into text for "
+                    "showing on screen:",
+                    f"impl:{owner}",
+                )
             return (
-                f"Here is how every {quote(m.group(2))} does the "
-                f"{quote(m.group(1))} role:",
-                f"impl:{m.group(2)}",
+                f"Here is how every {quote(owner)} does the {quote(role)} role:",
+                f"impl:{owner}",
             )
 
         m = re.match(r"^impl(?:<[^>]*>)?\s+(\w+)(?:<[^>]*>)?\s*\{$", code)
@@ -1309,6 +1593,23 @@ class RustTranslator(Translator):
         if macro:
             return macro, "block"
 
+        # No semicolon: this expression is the value the block gives back, so
+        # describe it as a value rather than as an action — but only when we
+        # really have words for it, not the generic "answer from having …".
+        if is_tail:
+            tail = _value(code)
+            if not tail.startswith("`"):
+                # An arm of a match that is deciding a value always reads as a
+                # value; elsewhere, leave a plain call to be read as an action.
+                if enclosing == "valuearm":
+                    return f"the value is {tail}.", "block"
+                if not tail.startswith("the answer from "):
+                    return (
+                        f"Hand back {_value_phrase(code)} as the answer of "
+                        "these steps.",
+                        "block",
+                    )
+
         call = self._call_stmt(code)
         if call:
             return call, "block"
@@ -1316,8 +1617,22 @@ class RustTranslator(Translator):
         # a bare expression at the end of a block hands its value back
         tail = _value(code)
         if not tail.startswith("`"):
+            if enclosing == "valuearm":
+                return f"the value is {tail}.", "block"
             return (
                 f"Hand back {_value_phrase(code)} as the answer of these steps.",
+                "block",
+            )
+
+        # No semicolon and no block of its own: in Rust that is the value the
+        # surrounding steps give back. Say so even when the expression itself
+        # is too gnarly to put into words.
+        if is_tail:
+            if enclosing == "valuearm":
+                return f"the value is whatever `{code}` works out to.", "block"
+            return (
+                f"Hand back whatever `{code}` works out to as the answer of "
+                "these steps.",
                 "block",
             )
 
@@ -1428,7 +1743,12 @@ class RustTranslator(Translator):
         body = body.rstrip(",").strip()
         if _mask(body).startswith("{") and _mask(body).endswith("}"):
             return f"{intro}, then do the following:", "block"
-        inner, _ = self._statement(body, _State(), 0)
+        sub = _State()
+        if state.kinds.get(depth, "").startswith("match:value"):
+            # This match is deciding a value, not ending the function: a bare
+            # arm like `Ok(v) => v` must not read as a return.
+            sub.kinds[0] = "valuearm"
+        inner, _ = self._statement(body, sub, 0)
         return f"{intro}: {inner[0].lower() + inner[1:]}", "block"
 
     # ------------------------------------------------------------------
@@ -1448,23 +1768,32 @@ class RustTranslator(Translator):
         needs, has_self = self._params_prose(params_str)
         gives = self._return_prose(ret)
 
+        # `fn ping() {}` really has no steps: promising some would be a lie.
+        empty = bool(re.search(r"\{\s*\}\s*$", _mask(code)))
+        does = "It does nothing at all." if empty else "Here is what it does:"
+
         owner = enclosing.split(":", 1)[1] if enclosing.startswith("impl:") else None
         if owner and has_self:
             noun = owner.lower()
             return (
                 f"Give every {quote(owner)} a behavior called {quote(name)}"
                 f"{needs}{gives}. Inside these steps, 'self' means the "
-                f"particular {noun} being worked with. Here is what it does:",
+                f"particular {noun} being worked with. {does}",
                 "block",
             )
         if owner:
             return (
                 f"Define a set of instructions called {quote(name)} that "
-                f"belongs to {quote(owner)}{needs}{gives}. Here is what it "
-                "does:",
+                f"belongs to {quote(owner)}{needs}{gives}. {does}",
                 "block",
             )
         if name == "main" and not params_str.strip():
+            if empty:
+                return (
+                    "Here is the starting point of the program — it does "
+                    "nothing at all.",
+                    "block",
+                )
             return (
                 "Here is the starting point of the program — when it runs, "
                 "it does the following:",
@@ -1472,7 +1801,7 @@ class RustTranslator(Translator):
             )
         return (
             f"Define a set of instructions called {quote(name)}{needs}{gives}. "
-            "Here is what it does:",
+            f"{does}",
             "block",
         )
 
@@ -1602,6 +1931,16 @@ class RustTranslator(Translator):
                 base = meth[0]
                 enumerated = True
                 continue
+            if meth and meth[1] == "lines" and not meth[2].strip():
+                src = meth[0]
+                lm = _method_parts(src)
+                if lm and lm[1] == "lock" and not lm[2].strip():
+                    src = lm[0]  # stdin.lock() is plumbing, not a step
+                return (
+                    f"Go through the lines of {_value(src)} one at a "
+                    f"time{naming}, and for each one do the following:",
+                    "block",
+                )
             if meth and meth[1] == "chars" and not meth[2].strip():
                 return (
                     f"Go through the text {_value(meth[0])} one character at a "
@@ -1679,7 +2018,7 @@ class RustTranslator(Translator):
                     f"Create a value called {quote(name)}{mut_note}. To decide "
                     f"what it holds, look at {_value_phrase(m.group(1))} and "
                     "pick whichever of the following cases matches:",
-                    "match",
+                    "match:value",
                 )
             m = re.match(r"^if\s+(.+)$", head)
             if m:
@@ -1767,6 +2106,13 @@ class RustTranslator(Translator):
 
     def _macro_stmt(self, code: str) -> str | None:
         """A macro used as its own statement: println!, panic!, ..."""
+        qnote = ""
+        if code.endswith("?"):
+            code = code[:-1].rstrip()
+            qnote = (
+                " If this step fails, stop here and pass the error back to "
+                "whoever asked."
+            )
         m = re.match(r"^(\w+)!\s*\((.*)\)$", code, re.S)
         if not m or not _mask(code).endswith(")"):
             m2 = re.match(r"^(\w+)!\s*\[(.*)\]$", code, re.S)
@@ -1775,6 +2121,21 @@ class RustTranslator(Translator):
             m = m2
         name, argstr = m.group(1), m.group(2)
         args = _args_of(argstr)
+
+        # write!(f, "...", …) — the text this value turns itself into
+        if name in ("write", "writeln") and len(args) >= 2:
+            filled = _fill_format(args[1], args[2:])
+            if filled is not None and ("[" in filled or len(args) > 2):
+                return (
+                    f'Write out the text "{filled}" — each part in [square '
+                    f"brackets] is filled in with that value.{qnote}"
+                ).rstrip()
+            if filled is not None:
+                return f'Write out the text "{filled}".{qnote}'.rstrip()
+            return (
+                f"Write out a piece of text built from the pattern "
+                f"{args[1]}.{qnote}"
+            ).rstrip()
 
         if name in ("println", "print", "eprintln", "eprint"):
             tail = ""

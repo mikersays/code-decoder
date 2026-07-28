@@ -389,12 +389,15 @@ class _Walker:
         self.exp = exp
         self.stack: list[tuple[str, object]] = []  # (kind, data)
         self.known: set[str] = set()   # value names already introduced
+        self.ints: set[str] = set()    # names declared as whole numbers (-i)
+        self.assoc: set[str] = set()   # names declared as lookup tables (-A)
         self.funcs: set[str] = set()   # function names already defined
         self.heredoc: str | None = None  # closing word of an open <<WORD block
         self.pending = ""              # joined text of a line ending in '\'
         self.seen_shebang = False
         self._note = ""                # comment waiting to ride along
         self._swallow_brace = False    # a '{' belonging to a function header
+        self._pipe_head = False        # this command is feeding a `|`, not the screen
 
     @property
     def depth(self) -> int:
@@ -402,6 +405,34 @@ class _Walker:
 
     def _in_func(self) -> bool:
         return any(kind == "func" for kind, _ in self.stack)
+
+    def _emit(self, what: str, tail: str = "") -> str:
+        """Sentence for a command that prints ``what``.
+
+        On the left of a pipe nothing reaches the screen — the text is handed
+        straight to the next command — so the wording must not claim it does.
+        """
+        if self._pipe_head:
+            return f"Take {what}{tail}"
+        return f"Display {what} on the screen{tail}"
+
+    def _declare_local(self, name: str) -> None:
+        """Record a name as belonging to the function currently being read, so
+        it stops counting as 'already known' once that function ends."""
+        for kind, data in reversed(self.stack):
+            if kind == "func" and isinstance(data, dict):
+                if name not in self.known:
+                    data["locals"].add(name)
+                break
+        self.known.add(name)
+
+    def _end_func(self, data: object) -> None:
+        """Forget the names that only existed inside a function body."""
+        if isinstance(data, dict):
+            gone = data.get("locals") or set()
+            self.known -= gone
+            self.ints -= gone
+            self.assoc -= gone
 
     def _add(self, depth: int, text: str) -> None:
         if self._note:
@@ -524,7 +555,9 @@ class _Walker:
             return
         if masked.startswith("}"):
             if self.stack and self.stack[-1][0] in ("func", "group"):
-                self.stack.pop()
+                kind, data = self.stack.pop()
+                if kind == "func":
+                    self._end_func(data)
             self._close_extras(tok[1:].strip())
             return
         if masked == "{":
@@ -764,6 +797,19 @@ class _Walker:
                 f"{self._operand(m.group(2))}, calling the current number {v}, "
                 "and each time do the following:"
             )
+        m = re.match(r'^"?\$\{!(%s)\[[@*]\]\}"?$' % _IDENT, items_src)
+        if m:
+            if m.group(1) in self.assoc:
+                return (
+                    f"Go through every entry name in the lookup table "
+                    f"{quote(m.group(1))} one at a time (calling each one {v}), "
+                    "and for each one do the following:"
+                )
+            return (
+                f"Go through every position in the list {quote(m.group(1))} one "
+                f"at a time (calling each one {v}), and for each one do the "
+                "following:"
+            )
         m = re.match(r'^"?\$\{(%s)\[@\]\}"?$' % _IDENT, items_src)
         if m:
             return (
@@ -819,7 +865,7 @@ class _Walker:
             f"Define a set of instructions called {quote(name)}, to use later "
             "in the script. Here is what it does:",
         )
-        self.stack.append(("func", name))
+        self.stack.append(("func", {"name": name, "locals": set()}))
         self._swallow_brace = not brace_on_line
 
     # ------------------------------------------------------------------
@@ -973,6 +1019,15 @@ class _Walker:
             return f"{self._cond_operand(inner)} is not empty"
         return "the check passes"
 
+    def _file_named(self, w: str) -> str:
+        """A whole noun phrase for a file argument.
+
+        ``_path_desc`` gives back a bare ``'notes.txt'`` for a plain name but
+        a dangling ``named in 'tmp'`` for a value, which only reads as English
+        once "the file" is in front of it."""
+        pd = self._path_desc(w)
+        return pd if pd.startswith("'") else f"the file {pd}"
+
     def _pd_called(self, w: str) -> str:
         """A path description that reads well after 'a file …'."""
         pd = self._path_desc(w)
@@ -1020,7 +1075,7 @@ class _Walker:
                 f"the line that says {self.heredoc})"
             )
             if re.match(r"^cat\s*$", head or "cat"):
-                return f"Display {block} on the screen."
+                return self._emit(block) + "."
             return f"Run `{head}`, feeding it {block}."
 
         # && / || chains
@@ -1031,10 +1086,21 @@ class _Walker:
         # | pipes
         pipe = _split_chain(tok, ("|",))
         if len(pipe) > 1:
-            first = self._statement(pipe[0]).rstrip(".")
+            # every link except the last hands its text on instead of printing
+            # it, so those are described with _pipe_head switched on
+            outer = self._pipe_head
+            self._pipe_head = True
+            try:
+                first = self._statement(pipe[0]).rstrip(".")
+            finally:
+                self._pipe_head = outer
             rest = []
-            for _, part in pipe[1:]:
-                rest.append(_lower(self._statement(part)))
+            for pos, (_, part) in enumerate(pipe[1:]):
+                self._pipe_head = pos < len(pipe) - 2 or outer
+                try:
+                    rest.append(_lower(self._statement(part)))
+                finally:
+                    self._pipe_head = outer
             return (
                 first
                 + ", and hand everything it prints to the next step: "
@@ -1357,10 +1423,17 @@ class _Walker:
 
     def _assignment(self, tok: str, masked: str) -> str | None:
         prefix = ""
-        m = re.match(r"^(local|export|readonly|declare(?:\s+-\w+)*)\s+(.+)$", masked)
+        kinds: list[str] = []
+        m = re.match(
+            r"^(local|export|readonly|declare|typeset)((?:\s+-\w+)*)\s+(.+)$",
+            masked,
+        )
         if m:
-            prefix = m.group(1).split()[0]
-            tok = tok[m.start(2) :]
+            prefix = m.group(1)
+            # `-i` / `-A` say what kind of thing this is, and that decides how
+            # a later `+=` or `[key]` reads
+            kinds = [f for w in m.group(2).split() for f in w.lstrip("-")]
+            tok = tok[m.start(3) :]
             masked = _mask(tok)
             am = re.match(r"^(%s)(\+?)=(.*)$" % _IDENT, masked, re.S)
             if not am:
@@ -1368,8 +1441,25 @@ class _Walker:
                 if not names:
                     return None
                 for n in names:
-                    self.known.add(n)
+                    self._remember(n, kinds, prefix)
                 named = _join([quote(n) for n in names])
+                only = (
+                    " — it exists only inside these instructions"
+                    if prefix == "local"
+                    else ""
+                )
+                if "A" in kinds:
+                    return (
+                        f"Create an empty lookup table called {named}, where "
+                        f"each entry has a name and a value{only}."
+                    )
+                if "a" in kinds:
+                    return f"Create an empty list called {named}{only}."
+                if "i" in kinds:
+                    return (
+                        f"Create a whole number called {named}, starting at "
+                        f"0{only}."
+                    )
                 if prefix == "local":
                     return (
                         f"Create a value called {named}, just for use inside "
@@ -1383,6 +1473,19 @@ class _Walker:
                 if prefix == "readonly":
                     return f"Lock the value {named} so it can never be changed."
                 return f"Create a value called {named}."
+
+        # one entry of a list or lookup table: counts["$word"]=…
+        em = re.match(r"^(%s)\[([^\]]+)\](\+?)=(.*)$" % _IDENT, masked, re.S)
+        if em:
+            spot = self._table_item(
+                em.group(1), tok[em.start(2) : em.end(2)]
+            )
+            item_value = tok[em.start(4) :].strip()
+            described = self._value_desc(item_value)
+            if em.group(3) == "+":
+                return f"Add {described} onto the end of {spot}."
+            return f"Set {spot} to {described}."
+
         am = re.match(r"^(%s)(\+?)=(.*)$" % _IDENT, masked, re.S)
         if not am:
             return None
@@ -1390,14 +1493,14 @@ class _Walker:
         plus = am.group(2) == "+"
         value = tok[am.start(3) :].strip()
         is_new = name not in self.known
-        self.known.add(name)
+        self._remember(name, kinds, prefix)
 
         tail = ""
         if prefix == "local":
             tail = " (this value exists only inside these instructions)"
-        elif prefix == "export":
+        elif prefix == "export" or "x" in kinds:
             tail = " and share it with any other programs this script starts"
-        elif prefix == "readonly":
+        elif prefix == "readonly" or "r" in kinds:
             tail = " — it can never be changed after this"
 
         # arrays: name=(a b c)  /  name+=(x)
@@ -1412,9 +1515,19 @@ class _Walker:
             return f"Create a list called {quote(name)} containing {described}{tail}."
 
         if plus:
+            if name in self.ints:
+                # a whole number grows by the amount; only text gets glued on
+                return f"Increase {quote(name)} by {self._arith_value(value)}{tail}."
             return (
                 f"Add {self._operand(value) if value else 'nothing'} onto the "
                 f"end of {quote(name)}{tail}."
+            )
+
+        if "i" in kinds and is_new:
+            start = self._value_desc(value) if value else "0"
+            return (
+                f"Create a whole number called {quote(name)}, starting at "
+                f"{start}{tail}."
             )
 
         if not value:
@@ -1431,8 +1544,9 @@ class _Walker:
             desc = self._subst_desc(m.group(1))
             verb = "save it as a value called" if is_new else "save it back into"
             if desc:
-                lead = "Create a value called" if is_new else "Set"
-                return f"{lead} {quote(name)} holding {desc}{tail}."
+                if is_new:
+                    return f"Create a value called {quote(name)} holding {desc}{tail}."
+                return f"Set {quote(name)} to {desc}{tail}."
             return (
                 f"Run the command `{m.group(1)}` and {verb} {quote(name)}{tail}."
             )
@@ -1449,6 +1563,27 @@ class _Walker:
         if is_new:
             return f"Create a value called {quote(name)} and set it to {described}{tail}."
         return f"Change {quote(name)} to {described}{tail}."
+
+    def _remember(self, name: str, kinds: list[str], prefix: str) -> None:
+        """Note that a name now exists, and what kind of thing it holds."""
+        if "i" in kinds:
+            self.ints.add(name)
+        if "A" in kinds:
+            self.assoc.add(name)
+        if prefix == "local":
+            self._declare_local(name)
+        else:
+            self.known.add(name)
+
+    def _value_desc(self, value: str) -> str:
+        """Describe the right-hand side of an assignment."""
+        value = (value or "").strip()
+        if not value:
+            return "nothing"
+        m = re.match(r"^\$\(\(\s*(.+?)\s*\)\)$", value, re.S)
+        if m:
+            return self._arith_value(m.group(1))
+        return self._operand(value)
 
     def _arith_statement(self, inner: str) -> str:
         inner = inner.strip()
@@ -1526,29 +1661,31 @@ class _Walker:
             return base + "."
         if cmd == "cp":
             if len(plain) >= 2:
-                srcs = _join([self._path_desc(p) for p in plain[:-1]])
+                srcs = _join([self._file_named(p) for p in plain[:-1]])
                 inside = " (including everything inside it)" if "r" in flags.lower() else ""
-                return f"Copy {srcs}{inside} to {self._path_desc(plain[-1])}."
+                return f"Copy {srcs}{inside} to {self._file_named(plain[-1])}."
         if cmd == "mv":
             if len(plain) >= 2:
-                srcs = _join([self._path_desc(p) for p in plain[:-1]])
-                return f"Move (or rename) {srcs} to {self._path_desc(plain[-1])}."
+                srcs = _join([self._file_named(p) for p in plain[:-1]])
+                return f"Move (or rename) {srcs} to {self._file_named(plain[-1])}."
         if cmd == "touch" and plain:
             return (
                 f"Make sure a file {_join([self._path_desc(p) for p in plain])} "
                 "exists (creating it empty if it does not)."
             )
         if cmd == "cat" and plain:
-            return (
-                f"Display the entire contents of the file "
-                f"{_join([self._path_desc(p) for p in plain])} on the screen."
-            )
+            return self._emit(
+                "the entire contents of the file "
+                + _join([self._path_desc(p) for p in plain])
+            ) + "."
         if cmd == "ls":
             where = (
                 f" inside {_join([self._path_desc(p) for p in plain])}"
                 if plain
                 else " in the current folder"
             )
+            if self._pipe_head:
+                return f"Take a list of the files{where}."
             return f"List the files{where} on the screen."
         if cmd == "grep":
             return self._grep_sentence(args, flags, plain)
@@ -1559,11 +1696,11 @@ class _Walker:
         if cmd == "date":
             fmt = next((a for a in args if a.lstrip("\"'").startswith("+")), None)
             if fmt:
-                return (
-                    f"Display the current date and time on the screen, "
-                    f"written as {self._date_fmt(fmt)}."
-                )
-            return "Display the current date and time on the screen."
+                return self._emit(
+                    "the current date and time",
+                    f", written as {self._date_fmt(fmt)}",
+                ) + "."
+            return self._emit("the current date and time") + "."
         if cmd == "sleep" and plain:
             n = plain[0]
             unit = "second" if n == "1" else "seconds"
@@ -1611,22 +1748,56 @@ class _Walker:
                 )
             return "Count how many lines its input holds and display the count."
         if cmd in ("head", "tail"):
+            # `-n N` swallows the count that follows it: that word is a number
+            # of lines, never a file to read
             n = "10"
-            for i, a in enumerate(args):
-                if a == "-n" and i + 1 < len(args):
+            files: list[str] = []
+            i = 0
+            while i < len(args):
+                a = args[i]
+                if a in ("-n", "-c") and i + 1 < len(args):
                     n = args[i + 1]
-                elif re.fullmatch(r"-\d+", a):
+                    i += 2
+                    continue
+                if re.fullmatch(r"-\d+", a):
                     n = a[1:]
+                    i += 1
+                    continue
+                if a.startswith("-"):
+                    i += 1
+                    continue
+                files.append(a)
+                i += 1
             part = "first" if cmd == "head" else "last"
             src = (
-                f"of the file {self._path_desc(plain[-1])}"
-                if plain and not _NUMBER.match(plain[-1])
+                f"of the file {self._path_desc(files[-1])}"
+                if files
                 else "of its input"
             )
-            return f"Display only the {part} {n} lines {src}."
+            bare = n.strip("\"'").lstrip("+")
+            if _NUMBER.match(bare):
+                return self._emit(f"only the {part} {bare} lines {src}") + "."
+            return self._emit(
+                f"only the {part} lines {src}",
+                f" — as many lines as {self._operand(n)} says",
+            ) + "."
         if cmd == "sort":
             src = f" the file {self._path_desc(plain[0])}" if plain else " its input"
-            return f"Arrange the lines of{src} in order and display them."
+            numeric = "n" in flags
+            if "r" in flags:
+                order = (
+                    " in order from the biggest number down"
+                    if numeric
+                    else " in reverse alphabetical order"
+                )
+            elif numeric:
+                order = " in order from the smallest number up"
+            else:
+                order = " in order"
+            dedup = ", dropping repeats" if "u" in flags else ""
+            if self._pipe_head:
+                return f"Arrange the lines of{src}{order}{dedup}."
+            return f"Arrange the lines of{src}{order}{dedup} and display them."
         if cmd == "uniq":
             return "Remove repeated neighboring lines from its input."
         if cmd == "getopts":
@@ -1653,15 +1824,14 @@ class _Walker:
         if cmd == "popd":
             return "Go back to the folder the script was in before."
         if cmd == "basename" and plain:
-            return (
-                f"Display just the last part (the file name) of the path "
-                f"{self._path_desc(plain[0])}."
-            )
+            return self._emit(
+                "just the last part (the file name) of the path "
+                + self._path_desc(plain[0])
+            ) + "."
         if cmd == "dirname" and plain:
-            return (
-                f"Display just the folder part of the path "
-                f"{self._path_desc(plain[0])}."
-            )
+            return self._emit(
+                "just the folder part of the path " + self._path_desc(plain[0])
+            ) + "."
         if cmd == "sync":
             return "Make sure everything written so far is safely saved to disk."
         if cmd in ("curl", "wget"):
@@ -1700,7 +1870,7 @@ class _Walker:
                 suffix = ", without moving to a new line afterwards"
             args = args[1:]
         if not args:
-            return "Display a blank line on the screen."
+            return self._emit("a blank line") + "."
         if len(args) == 1:
             return self._display_one(args[0], suffix)
         # echo with several words: bash joins them with single spaces
@@ -1712,33 +1882,34 @@ class _Walker:
             a.startswith("'") or ("$" not in a and "`" not in a) for a in args
         ):
             text = " ".join(a.strip("\"'") for a in args)
-            return f'Display the message "{text}" on the screen{suffix}.'
+            return self._emit(f'the message "{text}"', suffix) + "."
         return self._display_one('"' + " ".join(a.strip('"') for a in args) + '"', suffix)
 
     def _display_one(self, arg: str, suffix: str) -> str:
         template, fills = self._string_parts(arg)
         if template is not None:
             if not fills:
-                return f'Display the message "{template}" on the screen{suffix}.'
+                return self._emit(f'the message "{template}"', suffix) + "."
             if len(fills) == 1:
-                return (
-                    f'Display the message "{template}" on the screen, filling '
-                    f"the blank in with {fills[0]}{suffix}."
-                )
-            return (
-                f'Display the message "{template}" on the screen, filling the '
-                f"blanks in with {_join(fills)} (in that order){suffix}."
-            )
-        return f"Display {self._operand(arg)} on the screen{suffix}."
+                return self._emit(
+                    f'the message "{template}"',
+                    f", filling the blank in with {fills[0]}{suffix}",
+                ) + "."
+            return self._emit(
+                f'the message "{template}"',
+                f", filling the blanks in with {_join(fills)} "
+                f"(in that order){suffix}",
+            ) + "."
+        return self._emit(self._operand(arg), suffix) + "."
 
     def _printf_sentence(self, args: list[str]) -> str:
         args = [a for a in args if not re.fullmatch(r"-v?\w*", _mask(a))] or args
         if not args:
-            return "Display a message on the screen."
+            return self._emit("a message") + "."
         fmt, rest = args[0], args[1:]
         template, fills = self._string_parts(fmt)
         if template is None:
-            return f"Display a message built from the pattern `{fmt}` on the screen."
+            return self._emit(f"a message built from the pattern `{fmt}`") + "."
         verbs = re.findall(r"%[-+ 0-9.]*[a-zA-Z]", template)
         if len(verbs) == len(rest) and rest:
             it = iter(rest)
@@ -1748,18 +1919,19 @@ class _Walker:
                 template,
             )
             filled = filled.replace("\\n", " ").strip()
-            return (
-                f'Display the message "{filled}" on the screen — each part in '
-                "[square brackets] is filled in with that value."
-            )
+            return self._emit(
+                f'the message "{filled}"',
+                " — each part in [square brackets] is filled in with that value",
+            ) + "."
         cleaned = template.replace("\\n", " ").strip()
         if not rest and not verbs:
             extra = f", filling the blanks with {_join(fills)}" if fills else ""
-            return f'Display the message "{cleaned}" on the screen{extra}.'
-        return (
-            f'Display text shaped like "{cleaned}" on the screen, using '
-            f"{_join([self._operand(r) for r in rest]) or 'the values given'}."
-        )
+            return self._emit(f'the message "{cleaned}"', extra) + "."
+        return self._emit(
+            f'text shaped like "{cleaned}"',
+            ", using "
+            + (_join([self._operand(r) for r in rest]) or "the values given"),
+        ) + "."
 
     def _read_sentence(self, args: list[str]) -> str:
         prompt = None
@@ -1836,12 +2008,14 @@ class _Walker:
             fdesc = _join([f"the file {self._path_desc(f)}" for f in files])
             if "c" in flags:
                 return f"Count how many lines of {fdesc} contain {pdesc}."
+            shown = "pass on" if self._pipe_head else "display"
             if "v" in flags:
+                lead = "Pass on" if self._pipe_head else "Display"
                 return (
-                    f"Display every line of {fdesc} that does NOT contain "
+                    f"{lead} every line of {fdesc} that does NOT contain "
                     f"{pdesc}."
                 )
-            return f"Search {fdesc} and display every line containing {pdesc}."
+            return f"Search {fdesc} and {shown} every line containing {pdesc}."
         return f"Go through its input, {keep} the lines containing {pdesc}."
 
     def _tar_sentence(self, args) -> str:
@@ -1984,7 +2158,49 @@ class _Walker:
         """Describe a name that may also be a positional or special mark."""
         if re.fullmatch(_IDENT, name):
             return self._var_desc(name)
+        m = re.fullmatch(r"(%s)\[(.+)\]" % _IDENT, name)
+        if m:
+            return self._table_item(m.group(1), m.group(2))
         return self._special_var(name) or f"the value of `${name}`"
+
+    def _table_item(self, name: str, key: str) -> str:
+        """One entry of a list or lookup table: ``counts[$word]``.
+
+        The key is a word in its own right — never glue a `$` in front of it,
+        or a plain `$word` turns into the `$$` of a process number.
+        """
+        table = quote(name)
+        key = (key or "").strip()
+        bare = key
+        if len(bare) >= 2 and bare[0] in "\"'" and bare[-1] == bare[0]:
+            bare = bare[1:-1]
+        vm = re.fullmatch(r"\$(%s)|\$\{(%s)\}" % (_IDENT, _IDENT), bare)
+        if name in self.assoc:
+            if vm:
+                return (
+                    f"the entry named by {quote(vm.group(1) or vm.group(2))} "
+                    f"in the lookup table {table}"
+                )
+            if "$" not in bare and "`" not in bare:
+                return f'the entry named "{bare}" in the lookup table {table}'
+            return (
+                f"the entry named by {self._operand(key)} in the lookup table "
+                f"{table}"
+            )
+        if vm or "$" in bare or "`" in bare:
+            picker = self._operand(key)
+        elif _NUMBER.match(bare):
+            ordinal = {"0": "first", "1": "second", "2": "third"}.get(bare)
+            if ordinal:
+                return f"the {ordinal} item in the list {table}"
+            return (
+                f"the item at position {bare} (counting from 0) in the list "
+                f"{table}"
+            )
+        else:
+            # a bare word here is read as a value, not as literal letters
+            picker = self._operand("$" + bare)
+        return f"the item that {picker} picks out of the list {table}"
 
     def _expansion(self, inner: str) -> str:
         """Describe the inside of a ${…} expansion."""
@@ -1995,6 +2211,11 @@ class _Walker:
         m = re.match(r"^#(%s)$" % _IDENT, inner)
         if m:
             return f"how many characters {quote(m.group(1))} holds"
+        m = re.match(r"^!(%s)\[([@*])\]$" % _IDENT, inner)
+        if m:
+            if m.group(1) in self.assoc:
+                return f"all the entry names in the lookup table {quote(m.group(1))}"
+            return f"all the positions in the list {quote(m.group(1))}"
         m = re.match(r"^(%s)\[([@*])\]$" % _IDENT, inner)
         if m:
             return f"all the items in the list {quote(m.group(1))}"
@@ -2010,15 +2231,12 @@ class _Walker:
             )
         m = re.match(r"^(%s)\[(.+)\]$" % _IDENT, inner)
         if m:
-            return (
-                f"the item that {self._operand('$' + m.group(2))} picks out of "
-                f"the list {quote(m.group(1))}"
-            )
-        m = re.match(r"^(\w+|[@*#?]):-(.*)$", inner)
+            return self._table_item(m.group(1), m.group(2))
+        m = re.match(r"^([\w@*#?]+(?:\[[^\]]*\])?):-(.*)$", inner)
         if m:
             fallback = self._operand(m.group(2)) if m.group(2) else "nothing"
             return f"{self._pname_desc(m.group(1))} (or {fallback} if it is empty)"
-        m = re.match(r"^(\w+|[@*#?]):=(.*)$", inner)
+        m = re.match(r"^([\w@*#?]+(?:\[[^\]]*\])?):=(.*)$", inner)
         if m:
             fallback = self._operand(m.group(2)) if m.group(2) else "nothing"
             return (
@@ -2133,6 +2351,9 @@ class _Walker:
         m = re.match(r"^\$?(%s)$" % _IDENT, expr)
         if m:
             return quote(m.group(1))
+        m = re.match(r"^\$\{(.+)\}$", expr, re.S)
+        if m:
+            return self._expansion(m.group(1))
         # one kind of + - * / % operator joining simple pieces
         for op, word in (
             ("+", " plus "),
@@ -2144,9 +2365,9 @@ class _Walker:
             spots = []
             ok = True
             for i, ch in enumerate(expr):
-                if ch == "(":
+                if ch in "({[":
                     depth += 1
-                elif ch == ")":
+                elif ch in ")}]":
                     depth -= 1
                 elif depth == 0 and ch in "+-*/%":
                     if ch == op and not (

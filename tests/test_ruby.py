@@ -601,5 +601,169 @@ class TestRubyMultiLineLiteralPerformance(unittest.TestCase):
         self.assertIn("Display 5999 on the screen", out)
 
 
+class TestRubyReadabilityRegressions(unittest.TestCase):
+    """Cases a non-programmer read as plain wrong or unreadable."""
+
+    def test_one_line_error_class_does_not_swallow_the_rest_of_the_file(self):
+        out = rb(
+            "class MyError < StandardError; end\n"
+            "\n"
+            "x = 1\n"
+            "puts x\n"
+        )
+        self.assertNotIn("Start a block of code", out)
+        self.assertIn("one kind of problem that can go wrong: 'MyError'", out)
+        self.assertIn("special kind of 'StandardError'", out)
+        # the rest of the program stays at the top level, not nested inside it
+        self.assertIn("2. Create a value called 'x'", out)
+        self.assertIn("3. Display 'x' on the screen.", out)
+
+    def test_one_line_plain_class_and_module_close_themselves(self):
+        out = rb("class Point; end\nmodule Tiny; end\nputs 1\n")
+        self.assertIn("3. Display 1 on the screen.", out)
+        self.assertNotIn("Start a block of code", out)
+
+    def test_one_line_if_with_semicolons_keeps_its_body_and_closes(self):
+        out = rb('if x > 0; puts "hi"; end\nputs "after"\n')
+        self.assertIn("If 'x' is greater than 0, then:", out)
+        self.assertIn('Display the message "hi" on the screen.', out)
+        self.assertIn('2. Display the message "after" on the screen.', out)
+
+    def test_trailing_calculation_is_the_answer_handed_back(self):
+        out = rb("def celsius_to_fahrenheit(celsius)\n  celsius * 9.0 / 5.0 + 32\nend\n")
+        self.assertIn(
+            "The answer these instructions hand back is 'celsius' times 9.0 "
+            "divided by 5.0 plus 32.",
+            out,
+        )
+        self.assertNotIn("Run this instruction", out)
+
+    def test_case_branches_agree_about_handing_back_an_answer(self):
+        out = rb(
+            "def to_celsius(value, unit)\n"
+            "  case unit\n"
+            '  when "c"\n'
+            "    value\n"
+            '  when "f"\n'
+            "    (value - 32) * 5.0 / 9.0\n"
+            "  end\n"
+            "end\n"
+        )
+        self.assertEqual(2, out.count("The answer these instructions hand back is"))
+        self.assertNotIn("Run this instruction", out)
+
+    def test_bare_calculation_outside_a_method_is_not_called_an_answer(self):
+        out = rb("a * 2 + 1\n")
+        self.assertNotIn("hand back", out)
+
+    def test_method_level_rescue_stays_inside_the_method(self):
+        out = rb(
+            "def valid_number?(text)\n"
+            "  Float(text)\n"
+            "  true\n"
+            "rescue ArgumentError, TypeError\n"
+            "  false\n"
+            "end\n"
+            'puts "after"\n'
+        )
+        # the rescue is a step of the method, not a new top-level rule
+        self.assertIn(
+            "   c) If the part above runs into a problem of the kind "
+            "'ArgumentError' or 'TypeError', do this instead:",
+            out,
+        )
+        self.assertIn("hand back is false", out)
+        # and the method still closes, so the next statement is step 2
+        self.assertIn('2. Display the message "after" on the screen.', out)
+
+    def test_begin_rescue_still_sits_beside_its_try_block(self):
+        out = rb(
+            "begin\n  risky\nrescue => e\n  puts e\nend\n" 'puts "after"\n'
+        )
+        self.assertIn("1. Try the following steps:", out)
+        self.assertIn("2. If anything goes wrong in the part above, "
+                      "remembering the problem as 'e', do this instead:", out)
+        self.assertIn('3. Display the message "after" on the screen.', out)
+
+    def test_each_over_a_list_of_pairs_is_not_a_lookup_table(self):
+        out = rb(
+            'pairs = [["a", 1], ["b", 2]]\n'
+            "pairs.each do |name, num|\n  puts name\nend\n"
+        )
+        self.assertIn("each item is a pair", out)
+        self.assertNotIn("matched value", out)
+
+    def test_each_over_a_real_lookup_table_keeps_label_wording(self):
+        out = rb('table = { "a" => 1 }\ntable.each do |name, num|\n  puts name\nend\n')
+        self.assertIn("its matched value 'num'", out)
+
+    def test_symbol_shorthand_works_beyond_map(self):
+        out = rb(
+            "def pending\n  @tasks.reject(&:done)\nend\n"
+            "finished = @tasks.count(&:done)\n"
+            "cheap = items.select(&:cheap?)\n"
+            "best = items.max_by(&:score)\n"
+        )
+        self.assertNotIn("&:", out)
+        self.assertIn("leaving out every one where its 'done' is true", out)
+        self.assertIn("how many items of this object's own 'tasks' there are", out)
+        self.assertIn("only the items of 'items' where it answers yes to 'cheap?'", out)
+        self.assertIn("the item of 'items' with the largest 'score'", out)
+
+    def test_symbol_shorthand_on_each_reads_as_an_action(self):
+        out = rb("[alice, bob].each(&:statement)")
+        self.assertNotIn("&:", out)
+        self.assertIn("tell each one to carry out its 'statement' instructions", out)
+
+    def test_private_is_a_section_marker_not_a_call(self):
+        out = rb(
+            "class Account\n"
+            "  def pub\n    1\n  end\n"
+            "\n"
+            "  private\n"
+            "\n"
+            "  def record(kind)\n    @history << kind\n  end\n"
+            "end\n"
+        )
+        self.assertNotIn("instructions called 'private'", out)
+        self.assertIn("for internal use only", out)
+        self.assertIn("nothing outside an account can ask for them", out)
+
+    def test_private_with_names_and_private_def(self):
+        out = rb("class B\n  private :pay\n  private def helper\n    2\n  end\nend\n")
+        self.assertNotIn("instructions called 'private'", out)
+        self.assertIn("Keep 'pay' for internal use only", out)
+        self.assertIn("The next set of instructions is for internal use only", out)
+        self.assertIn("Define a set of instructions called 'helper'", out)
+
+    def test_private_prefixed_name_is_still_an_ordinary_value(self):
+        out = rb("private_key = 1\nputs private_key\n")
+        self.assertIn("Create a value called 'private_key'", out)
+        self.assertNotIn("internal use only", out)
+
+    def test_builtin_new_avoids_jargon(self):
+        out = rb(
+            "a = String.new\n"
+            "b = Hash.new(0)\n"
+            "c = Array.new(3, 0)\n"
+            "e = Set.new\n"
+        )
+        low = out.lower()
+        for banned in (" string", " array", " hash"):
+            self.assertNotIn(banned, low)
+        self.assertIn("Create a new empty piece of text and call it 'a'.", out)
+        self.assertIn("any label that has not been set yet answers with 0", out)
+        self.assertIn("a new list holding 3 copies of 0", out)
+        self.assertIn("collection that ignores duplicates", out)
+
+    def test_user_written_blueprints_still_read_as_before(self):
+        out = rb('j = Account.new("Alice", 100)')
+        self.assertIn(
+            'Create a brand-new account, using the text "Alice" and 100, '
+            "and call it 'j'.",
+            out,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
