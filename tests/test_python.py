@@ -318,6 +318,127 @@ class TestPythonTranslator(unittest.TestCase):
         body_indent = len(body) - len(body.lstrip())
         self.assertGreater(body_indent, header_indent)
 
+    def test_percent_formatting_is_not_called_a_remainder(self):
+        out = decode(
+            """
+            print("Hello %s" % name)
+            print("Subtotal: %.2f" % base)
+            print("Done %d of %d" % (i, n))
+            """
+        )
+        low = out.lower()
+        self.assertIn('the text "hello ___", with the blank filled in by \'name\'', low)
+        self.assertIn("the text \"subtotal: ___\"", low)
+        self.assertIn(
+            'the text "done ___ of ___", with the blanks filled in by '
+            "'i' and 'n' (in that order)",
+            low,
+        )
+        self.assertNotIn("remainder", low)
+
+    def test_numeric_remainder_still_says_remainder(self):
+        out = decode("left = total % 3")
+        self.assertIn("the remainder of dividing 'total' by 3", out.lower())
+
+    def test_append_to_text_or_list_is_not_called_an_increase(self):
+        out = decode(
+            """
+            message = ""
+            names = []
+            for word in words:
+                message += word + " "
+                names += [word]
+            """
+        )
+        low = out.lower()
+        self.assertIn(
+            "add 'word' joined together with a single space onto the end of 'message'",
+            low,
+        )
+        self.assertIn(
+            "add the items of a list containing 'word' onto the end of 'names'", low
+        )
+        self.assertNotIn("increase", low)
+
+    def test_numeric_augmented_addition_still_says_increase(self):
+        out = decode("total = 0\ntotal += n")
+        self.assertIn("increase 'total' by 'n'", out.lower())
+
+    def test_grouping_of_arithmetic_is_kept(self):
+        out = decode(
+            """
+            a = 2 + 3 * 4
+            b = (2 + 3) * 4
+            c = 10 - 2 - 3
+            d = 10 - (2 - 3)
+            average = (first + second) / 2
+            e = -(2 ** 2)
+            """
+        )
+        low = out.lower()
+        self.assertIn("set it to the negative of (2 raised to the power of 2)", low)
+        self.assertIn("set it to 2 plus (3 times 4)", low)
+        self.assertIn("set it to (2 plus 3) times 4", low)
+        self.assertIn("set it to 10 minus 2 minus 3", low)
+        self.assertIn("set it to 10 minus (2 minus 3)", low)
+        self.assertIn("set it to ('first' plus 'second') divided by 2", low)
+
+    def test_grouping_of_and_or_is_kept(self):
+        out = decode(
+            """
+            if (p or q) and r:
+                pass
+            if p or (q and r):
+                pass
+            """
+        )
+        low = out.lower()
+        self.assertIn(
+            "if ('p' is not empty or zero or 'q' is not empty or zero) "
+            "and 'r' is not empty or zero, then:",
+            low,
+        )
+        self.assertIn(
+            "if 'p' is not empty or zero or ('q' is not empty or zero "
+            "and 'r' is not empty or zero), then:",
+            low,
+        )
+
+    def test_name_main_shortcut_only_for_the_exact_idiom(self):
+        direct = decode('if __name__ == "__main__":\n    main()')
+        self.assertIn("when this file is run directly", direct.lower())
+
+        inverted = decode('if __name__ != "__main__":\n    print("imported")')
+        low = inverted.lower()
+        self.assertIn("'__name__' is not the text \"__main__\"", low)
+        self.assertNotIn("run directly", low)
+
+    def test_class_body_statements_are_never_dropped(self):
+        out = decode(
+            """
+            class Board:
+                WIDTH, HEIGHT = 8, 8
+                EMPTY = "."
+                counts = {}
+                counts["a"] = 1
+            """
+        )
+        low = out.lower()
+        self.assertIn("'width'", low)
+        self.assertIn("'height'", low)
+        self.assertIn("shared value called 'empty'", low)
+        self.assertIn('store 1 as the value stored under the label "a"', low)
+
+    def test_fallback_does_not_call_multiline_text_a_comment(self):
+        out = translate(
+            'text = """\n# Sales Report\n"""\nfor r in rows\n    print(r)',
+            language="python",
+        )
+        low = out.lower()
+        self.assertIn("block of text spanning several lines", low)
+        self.assertNotIn("note from the programmer", low)
+        self.assertIn("`for r in rows`", low)
+
     def test_autodetection_picks_python(self):
         snippet = textwrap.dedent(
             """

@@ -10,7 +10,13 @@ from __future__ import annotations
 
 import re
 
-from ..core import Translator, register, iter_code_lines, quote
+from ..core import (
+    Translator,
+    register,
+    iter_code_lines,
+    join_wrapped_lines,
+    quote,
+)
 
 # Same literal shapes core.mask_strings recognizes (Java has no backticks, but
 # masking them is harmless). We substitute a length-preserving filler so that
@@ -75,8 +81,13 @@ def _flatten_block_comments(code: str) -> str:
         lines = [ln for ln in lines if ln]
         return "\n".join("// " + ln for ln in lines)
 
+    if "*/" not in code:  # unterminated (or absent) comment: nothing to flatten
+        return code
     try:
-        return re.sub(r"/\*+(.*?)\*+/", repl, code, flags=re.S)
+        # Anchor on the exact delimiters: `/\*+(.*?)\*+/` backtracks cubically on
+        # a long unterminated run of stars. Any extra stars land in group(1) and
+        # the per-line .strip("*") above throws them away, so output is unchanged.
+        return re.sub(r"/\*(.*?)\*/", repl, code, flags=re.S)
     except re.error:  # pragma: no cover - defensive
         return code
 
@@ -111,6 +122,53 @@ def _split_args(expr: str) -> list[str]:
             start = i + 1
     parts.append(expr[start:])
     return [p.strip() for p in parts if p.strip()]
+
+
+def _is_exponent_sign(masked: str, i: int) -> bool:
+    """True when masked[i] is the +/- inside a number like ``1.5e-3``.
+
+    Walks backwards over the mantissa only, so it stays cheap on long lines
+    (slicing the prefix here would make the callers quadratic).
+    """
+    j = i - 1
+    if j < 0 or masked[j] not in "eE":
+        return False
+    j -= 1
+    seen_digit = False
+    while j >= 0 and (masked[j].isdigit() or masked[j] == "."):
+        seen_digit = seen_digit or masked[j].isdigit()
+        j -= 1
+    if not seen_digit:
+        return False
+    # `x5e-3` is an identifier minus 3, not a number.
+    return j < 0 or not (masked[j].isalpha() or masked[j] in "_$")
+
+
+def _addsub_positions(masked: str) -> list[tuple[int, str]]:
+    """Positions of genuine top-level + / - operators in a masked expression.
+
+    Skips unary signs, ``++``/``+=``/``->`` and the minus that belongs to the
+    exponent of a scientific-notation number such as ``1.5e-3``.
+    """
+    depth = 0
+    found: list[tuple[int, str]] = []
+    for i, ch in enumerate(masked):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and ch in "+-":
+            j = i - 1
+            while j >= 0 and masked[j].isspace():
+                j -= 1
+            prev = masked[j] if j >= 0 else ""
+            after = masked[i + 1] if i + 1 < len(masked) else ""
+            if _is_exponent_sign(masked, i):
+                continue  # the sign inside 1.5e-3, not an operator
+            if not prev or prev in "+-*/%=<>!&|(,?:" or after in "+-=>":
+                continue  # unary sign, ++, +=, -> and friends
+            found.append((i, ch))
+    return found
 
 
 def _find_top(masked: str, token: str) -> int:
@@ -242,10 +300,14 @@ def _type_singular(t: str) -> str:
 
 # Regexes for structure ------------------------------------------------------
 
+# A balanced (up to three levels) optional <...> type-parameter list. The old
+# `<[^{}]*>` was greedy enough to swallow a whole `extends`/`implements` tail.
+_TYPE_ARGS = r"(?:\s*<(?:[^<>{}]|<(?:[^<>{}]|<[^<>{}]*>)*>)*>)?"
+
 _CLASS_RE = re.compile(
     r"^(?:(?:public|private|protected|final|abstract|static)\s+)*class\s+"
-    r"([A-Za-z_$][\w$]*)(?:\s*<[^{}]*>)?"
-    r"(?:\s+extends\s+([\w$.]+(?:\s*<[^{}]*>)?))?"
+    r"([A-Za-z_$][\w$]*)" + _TYPE_ARGS
+    + r"(?:\s+extends\s+([\w$.]+" + _TYPE_ARGS + r"))?"
     r"(?:\s+implements\s+([\w$.,\s<>]+?))?$"
 )
 _INTERFACE_RE = re.compile(
@@ -310,9 +372,23 @@ class JavaTranslator(Translator):
             source = _flatten_block_comments(str(code))
         except Exception:  # pragma: no cover - defensive
             source = str(code)
+        try:
+            # Put wrapped signatures and Allman braces back on one line, so a
+            # formatting choice never changes what the program appears to do.
+            source = join_wrapped_lines(source)
+        except Exception:  # pragma: no cover - defensive
+            pass
         contexts: list[tuple[str, str, int]] = []  # (kind, name, depth)
         braceless_at: int | None = None  # depth of a brace-less loop header
         label_depths: set[int] = set()  # depths of classic `case X:` labels
+        # A bodyless `case X:` is held back for one line so that labels stacked
+        # on separate lines merge into a single "If it is 1 or 2:" heading.
+        pending: list[tuple[int, str]] = []
+
+        def flush() -> None:
+            while pending:
+                exp.add(*pending.pop(0))
+
         for depth, line in iter_code_lines(source):
             try:
                 while contexts and depth <= contexts[-1][2]:
@@ -325,6 +401,7 @@ class JavaTranslator(Translator):
                 note = None
                 ci = masked.find("//")
                 if ci == 0:
+                    flush()
                     exp.add(depth, self._note(line[2:]))
                     continue
                 if ci > 0:
@@ -333,6 +410,7 @@ class JavaTranslator(Translator):
                     masked = masked[:ci].rstrip()
                 if not line:
                     if note:
+                        flush()
                         exp.add(depth, self._note(note))
                     continue
 
@@ -366,14 +444,34 @@ class JavaTranslator(Translator):
                 ).rstrip().endswith(")"):
                     braceless_at = depth
                 if sentence:
+                    bare = bool(
+                        is_label
+                        and not note
+                        and re.fullmatch(r"If it is .+:", sentence)
+                    )
+                    if bare and pending and pending[0][0] == disp:
+                        merged = (
+                            pending[0][1][:-1]
+                            + " or "
+                            + sentence[len("If it is "):]
+                        )
+                        pending[0] = (disp, merged)
+                        continue
+                    flush()
+                    if bare:
+                        pending.append((disp, sentence))
+                        continue
                     exp.add(disp, sentence)
                 if note:
+                    flush()
                     exp.add(disp, self._note(note))
             except Exception:
                 try:
+                    flush()
                     exp.add(depth, f"Run this instruction: `{line}`.")
                 except Exception:  # pragma: no cover - defensive
                     pass
+        flush()
         return exp
 
     # ------------------------------------------------------------------
@@ -1026,10 +1124,20 @@ class JavaTranslator(Translator):
                     else f"The choices include {_join_words(names)}."
                 )
 
-        # a promised ability inside an interface ------------------------
-        if contexts and contexts[-1][0] == "interface" and depth == contexts[-1][2] + 1:
+        # a promised ability: an interface member, or a body-less `abstract`
+        # method inside an abstract class ---------------------------------
+        if contexts and depth == contexts[-1][2] + 1 and (
+            contexts[-1][0] == "interface" or "abstract" in masked.split()
+        ):
             m = _METHOD_RE.match(masked)
-            if m and m.group("name") not in _KEYWORDS:
+            if (
+                m
+                and m.group("name") not in _KEYWORDS
+                and (
+                    contexts[-1][0] == "interface"
+                    or "abstract" in m.group("mods").split()
+                )
+            ):
                 params = self._param_list(self._inner(line, "(", ")"))
                 given = (
                     f", given {_join_words([f'{quote(n)} ({t})' for n, t in params])}"
@@ -1041,9 +1149,14 @@ class JavaTranslator(Translator):
                     if m.group("ret").strip() == "void"
                     else f"hands back {_type_singular(m.group('ret').strip())}"
                 )
+                promise = (
+                    ""
+                    if contexts[-1][0] == "interface"
+                    else " Every blueprint built on this one must supply it."
+                )
                 return (
                     f"An ability called {quote(m.group('name'))}{given}, "
-                    f"which {gives}."
+                    f"which {gives}.{promise}"
                 )
 
         # typed declarations (locals and fields) ------------------------
@@ -1106,8 +1219,15 @@ class JavaTranslator(Translator):
                 )
                 if m_grow:
                     extra = value[m_grow.start(2):].strip()
-                    verb = "Increase" if m_grow.group(1) == "+" else "Decrease"
-                    return f"{verb} {self._target(target)} by {self._value(extra)}."
+                    # `total = total - discount + shipping` is NOT "decrease
+                    # total by (discount plus shipping)" — only take the
+                    # shortcut when regrouping cannot change the arithmetic.
+                    if m_grow.group(1) == "+" or not _addsub_positions(_mask(extra)):
+                        verb = "Increase" if m_grow.group(1) == "+" else "Decrease"
+                        return (
+                            f"{verb} {self._target(target)} by "
+                            f"{self._value(extra)}."
+                        )
                 m_this = re.match(r"^this\.([\w$]+)$", target)
                 if m_this:
                     return (
@@ -1148,7 +1268,16 @@ class JavaTranslator(Translator):
         m = re.match(r"^([\w$][\w$.]*)\.add\s*\(", masked)
         if m and masked.endswith(")"):
             args = self._inner(line, "(", ")")
-            described = _join_words([self._value(a) for a in _split_args(args)])
+            parts = _split_args(args)
+            # List.add(where, what) inserts rather than appends. Only treat it
+            # that way when the first value could be a position (not text).
+            if len(parts) == 2 and '"' not in _mask(parts[0]):
+                return (
+                    f"Insert {self._value(parts[1])} into the list "
+                    f"{quote(m.group(1))} at position {self._operand(parts[0])} "
+                    "(positions start at 0), pushing the later items along."
+                )
+            described = _join_words([self._value(a) for a in parts])
             return f"Add {described} to the end of the list {quote(m.group(1))}."
         m = re.match(r"^([\w$][\w$.]*)\.put\s*\(", masked)
         if m and masked.endswith(")"):
@@ -2155,6 +2284,8 @@ class JavaTranslator(Translator):
             elif depth == 0 and ch in "+-*/%":
                 before = masked[i - 1] if i > 0 else ""
                 after = masked[i + 1] if i + 1 < len(masked) else ""
+                if ch in "+-" and _is_exponent_sign(masked, i):
+                    continue  # the sign inside 1.5e-3, not an operator
                 if before in "+-*/%=<>!&|(" or before == "" or after in "+-=>":
                     return None  # unary sign, ++, +=, -> and friends: too gnarly
                 if ch in others:
@@ -2172,20 +2303,7 @@ class JavaTranslator(Translator):
     def _mixed_arith(self, expr: str, masked: str):
         """`a + b*c` -> "'a' plus 'b' times 'c'": split on the loosest-binding
         top-level + and - and describe each piece on its own."""
-        depth = 0
-        positions = []
-        for i, ch in enumerate(masked):
-            if ch in "([{":
-                depth += 1
-            elif ch in ")]}":
-                depth -= 1
-            elif depth == 0 and ch in "+-":
-                before = masked[:i].rstrip()
-                prev = before[-1:] if before else ""
-                after = masked[i + 1] if i + 1 < len(masked) else ""
-                if not prev or prev in "+-*/%=<>!&|(,?:" or after in "+-=>":
-                    continue  # unary sign, ++, +=, -> and friends
-                positions.append((i, ch))
+        positions = _addsub_positions(masked)
         if not positions:
             return None
         parts, ops, start = [], [], 0

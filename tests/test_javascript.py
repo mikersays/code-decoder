@@ -407,6 +407,156 @@ class TestJavaScriptRegressions(unittest.TestCase):
         self.assertIn("leave this repeating block", out)
         self.assertNotIn("this loop", out)
 
+    def test_plain_class_file_is_detected_as_javascript(self):
+        code = (
+            "class Timer {\n"
+            "  constructor() {\n"
+            "    this.count = 0;\n"
+            "  }\n"
+            "  tick() {\n"
+            "    this.count += 1;\n"
+            "  }\n"
+            "}\n"
+        )
+        self.assertEqual(detect_language(code), "javascript")
+        out = translate(code)
+        self.assertIn("This is a JavaScript program", out)
+        self.assertIn("blueprint called 'Timer'", out)
+        self.assertIn("Whenever a new one is created", out)
+
+    def test_class_with_method_parameters_is_detected(self):
+        code = (
+            "class Point {\n"
+            "  constructor(x, y) {\n"
+            "    this.x = x;\n"
+            "  }\n"
+            "  move(dx, dy) {\n"
+            "    this.x += dx;\n"
+            "  }\n"
+            "}\n"
+        )
+        self.assertEqual(detect_language(code), "javascript")
+
+    def test_break_inside_a_loop_in_a_case_leaves_the_loop_not_the_case(self):
+        out = js(
+            'switch (mode) {\n'
+            '  case "scan":\n'
+            "    for (const x of items) {\n"
+            "      if (x.bad) {\n"
+            "        break;\n"
+            "      }\n"
+            "      use(x);\n"
+            "    }\n"
+            "    break;\n"
+            "}\n"
+        )
+        self.assertIn("leave this repeating block", out)
+        # the case-level break still reads as leaving the cases
+        self.assertIn("Stop this case here and skip past the remaining cases.", out)
+
+    def test_break_directly_in_a_case_still_leaves_the_cases(self):
+        out = js('switch (n) {\n  case 1:\n    go();\n    break;\n}\n')
+        self.assertIn("Stop this case here and skip past the remaining cases.", out)
+        self.assertNotIn("leave this repeating block", out)
+
+    def test_chained_map_filter_is_not_mangled(self):
+        out = js("const names = users.map(u => u.name).filter(Boolean);")
+        self.assertIn("`users.map(u => u.name).filter(Boolean)`", out)
+        self.assertNotIn("u.name).filter(Boolean`", out)
+
+    def test_chained_filter_map_is_not_mangled(self):
+        out = js("const x = nums.filter(n => n > 1).map(n => n * 2);")
+        self.assertIn("`nums.filter(n => n > 1).map(n => n * 2)`", out)
+        self.assertNotIn("keeps only the items", out)
+
+    def test_chained_map_reduce_is_not_described_as_a_list(self):
+        out = js("const t = items.map(i => i.price).reduce((a, b) => a + b, 0);")
+        self.assertIn("`items.map(i => i.price).reduce((a, b) => a + b, 0)`", out)
+        self.assertNotIn("Make a new list", out)
+
+    def test_unchained_map_filter_reduce_still_read_plainly(self):
+        out = js(
+            "const z = nums.map(n => n * 2);\n"
+            "const w = nums.filter(n => n > 1);\n"
+            "const s = items.reduce((sum, it) => sum + it.price, 0);\n"
+        )
+        self.assertIn("Make a new list called 'z'", out)
+        self.assertIn("turning it into 'n' times 2", out)
+        self.assertIn("keeps only the items in 'nums'", out)
+        self.assertIn("Combine all the items of 'items'", out)
+
+    def test_regex_literal_with_slashes_is_not_read_as_a_comment(self):
+        out = js("const isUrl = /^https?:\\/\\//.test(link);")
+        self.assertNotIn("Note from the programmer", out)
+        self.assertIn("`/^https?:\\/\\//.test(link)`", out)
+
+    def test_regex_literal_argument_keeps_the_rest_of_the_line(self):
+        out = js('const clean = path.replace(/\\/\\//g, "/");')
+        self.assertNotIn("Note from the programmer", out)
+        self.assertIn("'replace' ability of 'path'", out)
+        self.assertIn('the text "/"', out)
+
+    def test_division_is_still_division(self):
+        out = js("const half = total / 2 / n;\nconst r = a / b;")
+        self.assertIn("'total' divided by 2 divided by 'n'", out)
+        self.assertIn("'a' divided by 'b'", out)
+
+    def test_object_literal_method_is_defined_not_called(self):
+        out = js(
+            "const api = {\n"
+            '  base: "/v1",\n'
+            "  get(path) {\n"
+            "    return this.base;\n"
+            "  },\n"
+            "};\n"
+        )
+        self.assertIn("Give it an ability called 'get'.", out)
+        self.assertIn("It needs to be given 'path'.", out)
+        self.assertNotIn("Run the set of instructions called 'get'", out)
+
+    def test_returned_object_literal_defines_its_methods(self):
+        out = js(
+            "function makeApi() {\n"
+            "  return {\n"
+            '    name: "x",\n'
+            "    load(id) {\n"
+            "      return id;\n"
+            "    },\n"
+            "  };\n"
+            "}\n"
+        )
+        self.assertIn("Hand back a collection of named details", out)
+        self.assertIn("Give it an ability called 'load'.", out)
+        self.assertNotIn("Run the set of instructions called 'load'", out)
+
+    def test_a_real_call_opening_a_block_is_still_a_call(self):
+        out = js("function outer() {\n  doThing(x);\n}\n")
+        self.assertIn("Run the set of instructions called 'doThing'", out)
+        self.assertNotIn("ability called 'doThing'", out)
+
+    def test_foreach_with_a_position_names_both_values(self):
+        out = js("items.forEach((item, i) => console.log(i, item));")
+        self.assertIn("calling it 'item', and its position called 'i'", out)
+        self.assertNotIn("'item, i'", out)
+
+    def test_map_with_a_position_names_both_values(self):
+        out = js("const p = items.map((x, i) => x * i);")
+        self.assertIn("calling it 'x', and its position called 'i'", out)
+        self.assertNotIn("'x, i'", out)
+
+    def test_single_name_callbacks_are_unchanged(self):
+        out = js("items.forEach(item => console.log(item));")
+        self.assertIn("(calling it 'item')", out)
+
+    def test_deeply_nested_brackets_finish_quickly(self):
+        import time
+
+        code = "const x = " + "[" * 20000 + "]" * 20000 + ";"
+        started = time.monotonic()
+        out = js(code)
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertIn("'x'", out)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,7 @@
 """Tests for the PHP translator (stdlib unittest only)."""
 
 import textwrap
+import time
 import unittest
 
 import code_decoder  # noqa: F401  (imports register every language)
@@ -423,6 +424,191 @@ class TestPhpRegressions(unittest.TestCase):
         )
         self.assertIn('"Hello, ___!"', out)
         self.assertNotIn("___ !", out)
+
+    def test_grouping_parentheses_are_not_dropped(self):
+        out = php(
+            """
+            <?php
+            $g = 2 * ($x + 1);
+            $avg = ($a + $b) * $c;
+            $f = ($c - 32) / 1.8;
+            """
+        ).lower()
+        self.assertIn("2 times the result of ('x' plus 1)", out)
+        self.assertIn("the result of ('a' plus 'b') times 'c'", out)
+        self.assertIn("the result of ('c' minus 32) divided by 1.8", out)
+        # the old wording said something the code never works out
+        self.assertNotIn("2 times 'x' plus 1", out)
+        self.assertNotIn("'a' plus 'b' times 'c'", out)
+
+    def test_plain_parentheses_do_not_gain_noise(self):
+        out = php("<?php\n$p = ($x) * 2;\n$q = (foo()) + 1;").lower()
+        self.assertIn("'x' times 2", out)
+        self.assertIn("plus 1", out)
+        self.assertNotIn("the result of ('x')", out)
+
+    def test_one_line_loop_body_is_spelled_out(self):
+        out = php(
+            """
+            <?php
+            $i = 0;
+            while ($i < 3) { echo $i; $i++; }
+            foreach ($names as $n) { echo $n; }
+            for ($j = 0; $j < 5; $j++) { echo $j; }
+            """
+        ).lower()
+        self.assertIn(
+            "keep repeating this as long as 'i' is less than 3, each time: "
+            "display the value of 'i' on the screen; then increase 'i' by 1.",
+            out,
+        )
+        self.assertIn(
+            "for each one (call it 'n'): display the value of 'n' on the screen.",
+            out,
+        )
+        self.assertIn(
+            "repeat this 5 times, counting 'j' up from 0, each time: "
+            "display the value of 'j' on the screen.",
+            out,
+        )
+
+    def test_loop_body_without_braces_is_spelled_out(self):
+        out = php("<?php\nwhile ($i < 3) echo $i;").lower()
+        self.assertIn("each time: display the value of 'i' on the screen", out)
+
+    def test_multi_line_loop_bodies_still_nest(self):
+        out = php(
+            """
+            <?php
+            foreach ($names as $n) {
+                echo $n;
+            }
+            """
+        ).lower()
+        self.assertIn("(call it 'n'), do the following:", out)
+        self.assertIn("display the value of 'n' on the screen", out)
+
+    def test_one_line_else_and_elseif_branches_are_kept(self):
+        out = php(
+            """
+            <?php
+            if ($n > 3) {
+                echo "big";
+            } else { echo "small"; }
+            """
+        ).lower()
+        self.assertIn("otherwise, do the following instead:", out)
+        self.assertIn('display the message "small" on the screen', out)
+
+        out = php(
+            """
+            <?php
+            if ($n > 3) {
+                echo "big";
+            } elseif ($b) { echo "b"; $c = 1; }
+            """
+        ).lower()
+        self.assertIn("otherwise, if 'b' is true, then do the following:", out)
+        self.assertIn('display the message "b" on the screen', out)
+        self.assertIn("create a value called 'c' and set it to 1", out)
+
+    def test_one_line_catch_body_is_kept(self):
+        out = php(
+            """
+            <?php
+            try {
+                risky();
+            } catch (Exception $e) { echo "bad"; }
+            """
+        ).lower()
+        self.assertIn("if anything went wrong in the part above", out)
+        self.assertIn('display the message "bad" on the screen', out)
+
+    def test_one_line_if_else_describes_both_branches(self):
+        out = php('<?php\nif ($x) { echo 1; } else { echo 2; }').lower()
+        self.assertIn("if 'x' is true, then: display 1 on the screen.", out)
+        self.assertIn("otherwise: display 2 on the screen.", out)
+        # the else body used to be swallowed into the "then" half
+        self.assertNotIn("} else {", out)
+
+    def test_one_line_if_with_several_steps_spells_them_out(self):
+        out = php('<?php\nif ($x) { a(); b(); }').lower()
+        self.assertIn("run the set of instructions called 'a'", out)
+        self.assertIn("run the set of instructions called 'b'", out)
+
+    def test_one_line_elseif_chain_is_quoted_rather_than_mangled(self):
+        out = php('<?php\nif ($x) { echo 1; } elseif ($y) { echo 2; }')
+        self.assertIn(
+            "Run this instruction: `if ($x) { echo 1; } elseif ($y) { echo 2; }`", out
+        )
+
+    def test_unknown_closing_line_is_never_silently_dropped(self):
+        out = php("<?php\n} weird stuff here;").lower()
+        self.assertIn("run this instruction: `} weird stuff here;`", out)
+
+    def test_choice_between_class_constants_is_not_cut_at_the_scope_marks(self):
+        out = php(
+            """
+            <?php
+            $label = $active ? Status::ACTIVE : Status::OFF;
+            $c = $ok ? self::GOOD : self::BAD;
+            """
+        )
+        self.assertIn("the fixed value 'ACTIVE' kept by 'Status'", out)
+        self.assertIn("otherwise the fixed value 'OFF' kept by 'Status'", out)
+        self.assertIn("the fixed value 'GOOD' kept by this blueprint", out)
+        self.assertIn("otherwise the fixed value 'BAD' kept by this blueprint", out)
+        self.assertNotIn(":ACTIVE", out)
+        self.assertNotIn(":GOOD", out)
+
+    def test_short_choice_form_still_works(self):
+        out = php("<?php\n$z = $flag ?: self::FALLBACK;")
+        self.assertIn("'flag' if it has a value, and otherwise", out)
+        self.assertIn("the fixed value 'FALLBACK' kept by this blueprint", out)
+
+    def test_grow_shrink_wording_only_when_the_sum_really_works_out_that_way(self):
+        out = php(
+            """
+            <?php
+            $x = 10;
+            $x = $x - 1 + 5;
+            $t = 1;
+            $t = $t - $discount + $shipping;
+            $z = 100;
+            $z = $z / 2 * 3;
+            """
+        ).lower()
+        # a mixed sum is quoted honestly instead of claiming a wrong amount
+        self.assertIn("change 'x' to the result of `$x - 1 + 5`", out)
+        self.assertNotIn("decrease 'x' by 1 plus 5", out)
+        self.assertIn("change 't' to the result of `$t - $discount + $shipping`", out)
+        self.assertNotIn("decrease 't' by 'discount' plus 'shipping'", out)
+        self.assertIn("change 'z' to the result of `$z / 2 * 3`", out)
+        self.assertNotIn("divide 'z' by 2 times 3", out)
+
+    def test_plain_accumulator_wording_is_kept(self):
+        out = php(
+            """
+            <?php
+            $total = 0;
+            $total = $total + $minutes;
+            $total = $total + $price * $qty;
+            $total = $total * 2;
+            $note = "a";
+            $note = $note . "b";
+            """
+        ).lower()
+        self.assertIn("increase 'total' by the value of 'minutes'", out)
+        self.assertIn("increase 'total' by 'price' times 'qty'", out)
+        self.assertIn("multiply 'total' by 2", out)
+        self.assertIn("add \"b\" onto the end of the text in 'note'", out)
+
+    def test_deeply_nested_parentheses_stay_fast_and_quiet(self):
+        code = "<?php\n$x = " + "(" * 10000 + "1" + ")" * 10000 + ";"
+        start = time.time()
+        out = translate(code, language="php")
+        self.assertLess(time.time() - start, 1.0)
+        self.assertIn("'x'", out)
 
 
 if __name__ == "__main__":

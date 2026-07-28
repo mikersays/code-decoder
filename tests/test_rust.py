@@ -486,6 +486,143 @@ class TestRustRegressions(unittest.TestCase):
         )
         self.assertIn("the length of 's' (how many items or characters it holds)", out)
 
+    def test_iterator_steps_are_not_dropped_before_count(self):
+        out = rust(
+            "fn main() {\n"
+            "    let big = scores.iter().filter(|s| *s > 5).count();\n"
+            "}"
+        )
+        low = out.lower()
+        # The filter must survive: this is NOT simply "how many items are in scores".
+        self.assertIn("keeping only the ones (each called 's')", low)
+        self.assertNotIn("how many items are in 'scores'", low)
+
+    def test_iterator_steps_are_not_dropped_before_sum(self):
+        out = rust(
+            "fn main() {\n"
+            "    let t: i32 = scores.iter().map(|s| s * 2).sum();\n"
+            "}"
+        )
+        low = out.lower()
+        self.assertIn("the total you get by adding up", low)
+        self.assertIn("changed into 's' times 2", low)
+        self.assertNotIn("adding up every item in 'scores'", low)
+
+    def test_plain_iter_sum_and_count_keep_the_short_wording(self):
+        out = rust(
+            "fn main() {\n"
+            "    let t: i32 = scores.iter().sum();\n"
+            "    let c = scores.iter().count();\n"
+            "}"
+        )
+        low = out.lower()
+        self.assertIn("the total you get by adding up every item in 'scores'", low)
+        self.assertIn("how many items are in 'scores'", low)
+
+    def test_vec_macro_followed_by_a_method_is_not_garbled(self):
+        out = rust("fn main() {\n    let n = vec![1, 2, 3].len();\n}")
+        low = out.lower()
+        self.assertIn("a list containing 1, 2 and 3", low)
+        self.assertNotIn("3].len(", low)
+
+    def test_vec_macro_followed_by_a_position_is_not_garbled(self):
+        out = rust("fn main() {\n    let z = vec![1, 2][0];\n}")
+        low = out.lower()
+        self.assertIn("create a value called 'z'", low)
+        # Honest verbatim fallback, not a bogus "list containing 1 and `2][0`".
+        self.assertIn("`vec![1, 2][0]`", low)
+        self.assertNotIn("a list containing 1 and", low)
+
+    def test_bare_vec_macro_still_reads_as_a_list(self):
+        out = rust(
+            "fn main() {\n"
+            "    let a = vec![1, 2, 3];\n"
+            "    let b = vec![];\n"
+            "    let c = vec![0; 5];\n"
+            "}"
+        )
+        low = out.lower()
+        self.assertIn("a list containing 1, 2 and 3", low)
+        self.assertIn("a new, empty list", low)
+        self.assertIn("a list holding 5 copies of 0", low)
+
+    def test_some_with_a_literal_tests_the_value_instead_of_naming_it(self):
+        out = rust(
+            "fn f(v: Option<i32>) -> i32 {\n"
+            "    match v {\n"
+            "        Some(0) => 100,\n"
+            "        Some(n) => n,\n"
+            "        None => -1,\n"
+            "    }\n"
+            "}"
+        )
+        low = out.lower()
+        self.assertIn("the value is actually there and it is 0", low)
+        self.assertNotIn("calling it '0'", low)
+        self.assertIn("the value is actually there (calling it 'n')", low)
+
+    def test_ok_and_err_with_literals_test_the_value(self):
+        out = rust(
+            "fn g(r: Result<i32, u32>) {\n"
+            "    match r {\n"
+            "        Ok(0) => a(),\n"
+            "        Err(404) => c(),\n"
+            "        Err(e) => d(e),\n"
+            "    }\n"
+            "}"
+        )
+        low = out.lower()
+        self.assertIn("it succeeded and the answer is 0", low)
+        self.assertIn("it failed with the error 404", low)
+        self.assertNotIn("calling the answer '0'", low)
+        self.assertNotIn("calling the error '404'", low)
+        self.assertIn("it failed (calling the error 'e')", low)
+
+    def test_writing_to_a_list_position_reads_as_a_position(self):
+        out = rust(
+            "fn main() {\n"
+            "    grid[i] = 7;\n"
+            "    let a = grid[i];\n"
+            "}"
+        )
+        low = out.lower()
+        self.assertIn("change the item at position 'i' in 'grid' to 7", low)
+        self.assertNotIn("store 7 under the entry", low)
+
+    def test_tail_format_macro_hands_back_the_text(self):
+        out = rust(
+            "impl Robot {\n"
+            "    fn greet(&self) -> String {\n"
+            '        format!("Hi, I am {}", self.name)\n'
+            "    }\n"
+            "}"
+        )
+        low = out.lower()
+        self.assertIn("hand back a piece of text that reads", low)
+        self.assertIn("hi, i am [self.name]", low)
+        self.assertNotIn("ready-made shortcut called 'format!'", low)
+
+    def test_unterminated_block_comment_with_many_stars_finishes_fast(self):
+        code = "/*" + "*" * 5000 + "\nfn main() {}"
+        start = time.perf_counter()
+        out = translate(code, language="rust")
+        self.assertLess(time.perf_counter() - start, 3.0)
+        self.assertTrue(out.strip())
+
+    def test_block_comments_still_become_programmer_notes(self):
+        out = rust(
+            "/* first note */\n"
+            "fn main() {\n"
+            "    /**\n"
+            "     * second note\n"
+            "     */\n"
+            "    let x = 1;\n"
+            "}"
+        )
+        low = out.lower()
+        self.assertIn('note from the programmer: "first note"', low)
+        self.assertIn('note from the programmer: "second note"', low)
+
     def test_deeply_nested_parens_finish_fast(self):
         code = "(" * 10000 + "1" + ")" * 10000
         start = time.perf_counter()

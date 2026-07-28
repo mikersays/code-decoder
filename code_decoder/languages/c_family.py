@@ -14,7 +14,13 @@ from __future__ import annotations
 
 import re
 
-from ..core import Translator, register, iter_code_lines, quote
+from ..core import (
+    Translator,
+    register,
+    iter_code_lines,
+    join_wrapped_lines,
+    quote,
+)
 
 # Same literal shapes core.mask_strings recognizes, but we substitute with a
 # length-preserving filler so character positions found in the masked line can
@@ -125,8 +131,13 @@ def _flatten_block_comments(code: str) -> str:
         lines = [ln for ln in lines if ln]
         return "\n".join("// " + ln for ln in lines)
 
+    if "*/" not in code:  # unterminated (or absent) comment: nothing to flatten
+        return code
     try:
-        return re.sub(r"/\*+(.*?)\*+/", repl, code, flags=re.S)
+        # Anchor on the exact delimiters: `/\*+(.*?)\*+/` backtracks cubically on
+        # a long unterminated star run. Any extra stars land in group(1) and the
+        # per-line .strip("*") above throws them away, so output is unchanged.
+        return re.sub(r"/\*(.*?)\*/", repl, code, flags=re.S)
     except re.error:  # pragma: no cover - defensive
         return code
 
@@ -170,6 +181,12 @@ def _plural(name: str) -> str:
     if lowered.endswith(("s", "x", "z", "ch", "sh")):
         return lowered + "es"
     return lowered + "s"
+
+
+def _one_of(class_name: str) -> str:
+    """Everyday word for a single object of a class: 'Circle' -> 'circle'."""
+    plural = _plural(class_name)
+    return plural[:-1] if plural.endswith("s") else "one"
 
 
 def _type_word(type_str: str) -> str | None:
@@ -234,6 +251,12 @@ class CTranslator(Translator):
             source = _flatten_block_comments(str(code))
         except Exception:  # pragma: no cover - defensive
             source = str(code)
+        try:
+            # Put wrapped signatures and Allman braces back on one line, so a
+            # formatting choice never changes what the program appears to do.
+            source = join_wrapped_lines(source)
+        except Exception:  # pragma: no cover - defensive
+            pass
         # Per-run parsing state (translators are singletons, calls sequential).
         self._structs: list[int] = []       # depths of open struct/union bodies
         self._enums: list[int] = []         # depths of open enum bodies
@@ -241,6 +264,11 @@ class CTranslator(Translator):
         self._array_depth: int | None = None       # inside a multi-line { ... }
         self._current_fn = ""               # name of the depth-0 function we are in
         self._switches: list[dict] = []     # open switch blocks, innermost last
+        # `if (x)` / `while (c)` with no brace: how many headers above are still
+        # waiting for the single statement that forms their body, and at which
+        # brace depth those headers sat.
+        self._pending_bodies = 0
+        self._pending_depth = -1
         for depth, line in iter_code_lines(source):
             try:
                 self._handle_line(exp, depth, line)
@@ -278,6 +306,14 @@ class CTranslator(Translator):
         if is_case and self._switches and depth > self._switches[-1]["d"]:
             bonus -= 1
         disp = depth + bonus
+
+        # A brace-less body belongs under the header line above it.
+        pending = self._pending_bodies
+        if pending and (depth != self._pending_depth or masked.lstrip().startswith("{")):
+            # A real `{` block was opened after all: brace nesting handles it.
+            pending = self._pending_bodies = 0
+        outer_disp = disp
+        disp += pending
 
         # Comments --------------------------------------------------------
         note = None
@@ -347,19 +383,56 @@ class CTranslator(Translator):
                 return
             self._note_case_progress(line)
 
-        self._emit_parts(exp, line, masked, depth, disp, note)
+        # `if (x)` / `while (c)` / `for (...)` / `else` with the body on the
+        # next line instead of inside braces.
+        braceless = self._braceless_header(line, depth)
+        if braceless:
+            exp.add(disp, braceless)
+            if note:
+                exp.add(disp, self._note(note))
+            self._pending_bodies = pending + 1
+            self._pending_depth = depth
+            return
 
-    def _emit_parts(self, exp, line, masked, depth, disp, note) -> None:
+        self._pending_bodies = 0
+        self._emit_parts(exp, line, masked, depth, disp, note, outer_disp)
+
+    _BRACELESS_RE = re.compile(r"^(?:\}\s*)?(?:else\s+if|else|if|for|while)\b")
+
+    def _braceless_header(self, line: str, depth: int):
+        """Sentence for a block header whose body is the single statement on
+        the NEXT line. Returns None when this is not such a header.
+
+        A trailing `;` (`while (waiting);`) means the body really is empty, so
+        those lines keep going through :meth:`_statement`.
+        """
+        head = line.strip()
+        masked = _mask(head)
+        if "{" in masked or not self._BRACELESS_RE.match(masked):
+            return None
+        if re.fullmatch(r"(?:\}\s*)?else", head):
+            return "Otherwise:"
+        if not masked.endswith(")") or self._matching_paren(head) != len(head) - 1:
+            return None
+        if re.match(r"^(?:\}\s*)?else\s+if\s*\(", masked):
+            return f"Otherwise, if {self._condition(self._inner(head, '(', ')'))}, then:"
+        return self._header(head, depth)
+
+    def _emit_parts(self, exp, line, masked, depth, disp, note, outer_disp=None) -> None:
         """Emit one line, splitting `a; b;` written on a single line."""
+        if outer_disp is None:
+            outer_disp = disp
         if not masked.rstrip().endswith("{"):
             parts = [p.strip() for p in _split_top(line, ";") if p.strip()]
             if len(parts) > 1:
-                for part in parts:
+                # Only the first statement is the brace-less body above; the
+                # rest run whatever happens, so they go back to the outer level.
+                for i, part in enumerate(parts):
                     sentence = self._line_sentence(part, _mask(part), depth)
                     if sentence:
-                        exp.add(disp, sentence)
+                        exp.add(disp if i == 0 else outer_disp, sentence)
                 if note:
-                    exp.add(disp, self._note(note))
+                    exp.add(outer_disp, self._note(note))
                 return
         sentence = self._line_sentence(line, masked, depth)
         if sentence:
@@ -491,12 +564,24 @@ class CTranslator(Translator):
             body = stripped[m.start(2) : m.end(2)].strip()
             sentence = self._function_header(head, _mask(head), depth)
             if sentence:
-                tail = " It does the following:"
-                if sentence.endswith(tail):
-                    sentence = sentence[: -len(tail)]
+                # Drop the "… does the following:" lead-in, however it was
+                # phrased, since the body is spelled out right here.
+                empty_tail, body_tail = " Nothing else happens.", " All it does: "
+                m_tail = re.search(
+                    r"(,)?\s*(?:When someone uses it, it|Then it|It|it) "
+                    r"does the following:$",
+                    sentence,
+                )
+                if m_tail:
+                    sentence = sentence[: m_tail.start()].strip()
+                    if m_tail.group(1) == ",":
+                        # the part left over is only half a sentence
+                        empty_tail, body_tail = ", nothing else happens.", ", it does this: "
+                    elif not sentence.endswith("."):
+                        sentence += "."
                 if not body:
-                    return f"{sentence} It does nothing."
-                return f"{sentence} All it does: {self._inline_actions(body, depth)}"
+                    return f"{sentence}{empty_tail}"
+                return f"{sentence}{body_tail}{self._inline_actions(body, depth)}"
 
         return self._statement(stripped, depth)
 
@@ -644,10 +729,13 @@ class CTranslator(Translator):
         if paren <= 0:
             return None
         close = self._matching_paren(head)
-        if close == -1 or head[close + 1:].strip(" const").strip():
-            trailing = head[close + 1:].strip() if close != -1 else ""
-            if trailing and trailing not in ("const", "override", "noexcept"):
-                return None
+        # `const`, `override`, `noexcept`, `final` and any combination of them
+        # may follow the parentheses; anything else is not a plain header.
+        trailing = head[close + 1:].strip() if close != -1 else ""
+        if trailing and not all(
+            t in ("const", "override", "noexcept", "final") for t in trailing.split()
+        ):
+            return None
         before = head[:paren].strip()
         tokens = before.replace("*", " * ").split()
         if len(tokens) < 2:
@@ -1190,6 +1278,45 @@ class CTranslator(Translator):
                 return False
         return True
 
+    _TYPE_HEADS = {
+        "int", "long", "short", "float", "double", "char", "bool", "unsigned",
+        "signed", "const", "struct", "void", "size_t", "string", "std::string",
+        "auto", "wchar_t",
+    }
+
+    def _args_are_declarations(self, args: str) -> bool:
+        """True when every argument reads as `type name`.
+
+        That is the mark of a set of instructions being announced
+        (``Point make_point(int x, int y);``) rather than values being handed
+        over (``Point p(x, y);``). An empty list stays ambiguous, so it is
+        answered with False and left to the caller's usual wording.
+        """
+        args = args.strip()
+        if not args:
+            return False
+        for part in _split_top(args, ","):
+            part = part.strip()
+            if part == "void":
+                continue
+            # `int *p` / `const string &prefix`: the star or ampersand hangs
+            # off a word. A spaced-out `rows * cols` is arithmetic instead.
+            part = re.sub(r"(?<! )[*&]|[*&](?! )", " ", part)
+            tokens = part.split()
+            if len(tokens) < 2:
+                return False
+            if not all(re.fullmatch(r"(?:\w+::)*[A-Za-z_]\w*", t) for t in tokens):
+                return False
+            head = tokens[0]
+            if not (
+                head in self._TYPE_HEADS
+                or head[:1].isupper()
+                or head.endswith("_t")
+                or head.startswith("std::")
+            ):
+                return False
+        return True
+
     # ------------------------------------------------------------------
     # declarations
     # ------------------------------------------------------------------
@@ -1393,7 +1520,12 @@ class CTranslator(Translator):
         if m_grow:
             extra = value[m_grow.start(2):].strip()
             verb = "Increase" if m_grow.group(1) == "+" else "Decrease"
-            return f"{verb} {self._target(target)} by {self._value(extra)}."
+            # `total = total - discount + tax` takes tax away too if we say
+            # "decrease total by discount plus tax", so only use the shortcut
+            # when nothing further is added or taken away. (After a leading
+            # `+` the rest is safe: t + (a - b) really is (t + a) - b.)
+            if verb == "Increase" or not self._addsub_positions(_mask(extra)):
+                return f"{verb} {self._target(target)} by {self._value(extra)}."
         m = re.fullmatch(r"\*\s*(\w+)", target)
         if m:
             return (
@@ -1524,6 +1656,10 @@ class CTranslator(Translator):
     # expressions -> phrases
     # ------------------------------------------------------------------
 
+    # How many nested `(...)` layers _value will peel before quoting verbatim.
+    _MAX_UNWRAP = 24
+    _unwrap_depth = 0
+
     def _value(self, expr: str) -> str:
         """Describe an expression that produces a value."""
         expr = expr.strip().rstrip(";").strip()
@@ -1557,7 +1693,16 @@ class CTranslator(Translator):
         # a fully parenthesized group: describe the inside, keeping the
         # grouping visible so the reader knows it is worked out first
         if masked.startswith("(") and self._matching_paren(expr) == len(expr) - 1:
-            inner_desc = self._value(expr[1:-1].strip())
+            # Real code never stacks brackets this deep; capping keeps
+            # pathological input (thousands of nested pairs) fast, at the cost
+            # of an honest verbatim quote.
+            if self._unwrap_depth >= self._MAX_UNWRAP:
+                return f"`{expr}`"
+            self._unwrap_depth += 1
+            try:
+                inner_desc = self._value(expr[1:-1].strip())
+            finally:
+                self._unwrap_depth -= 1
             if not inner_desc.startswith("`"):
                 if re.search(r"\s(plus|minus|times|divided by|doubled|halved)\s", inner_desc):
                     return f"({inner_desc} — worked out first)"
@@ -1608,6 +1753,14 @@ class CTranslator(Translator):
         m = re.fullmatch(r"strlen\s*\((.+)\)", masked)
         if m:
             return f"the number of letters in {self._operand(expr[m.start(1):expr.rfind(')')])}"
+
+        # A comparison used as a value (`return n % 2 == 0;`). This must come
+        # before the arithmetic split below, or `n % 2 == 0` gets read as
+        # `n % (2 == 0)`. Two or more comparison signs in a row (`a == b == c`)
+        # are left to the verbatim fallback: guessing the grouping would risk
+        # saying something untrue.
+        if self._comparison_count(masked) == 1:
+            return f"whether {self._condition(expr)}"
 
         # simple arithmetic with one kind of operator
         for op, word in (
@@ -1878,7 +2031,25 @@ class CTranslator(Translator):
         parts.append(expr[start:].strip())
         return [p for p in parts if p]
 
-    def _find_comparison(self, masked: str, op: str) -> int:
+    _CMP_OPS = ("==", "!=", ">=", "<=", ">", "<")
+
+    def _comparison_count(self, masked: str, limit: int = 2) -> int:
+        """How many top-level comparison signs there are, counting no further
+        than ``limit`` so pathological input stays linear."""
+        total = 0
+        for op in self._CMP_OPS:
+            pos = 0
+            while True:
+                idx = self._find_comparison(masked, op, pos)
+                if idx == -1:
+                    break
+                total += 1
+                if total >= limit:
+                    return total
+                pos = idx + len(op)
+        return total
+
+    def _find_comparison(self, masked: str, op: str, start: int = 0) -> int:
         depth = 0
         i = 0
         while i < len(masked):
@@ -1887,7 +2058,7 @@ class CTranslator(Translator):
                 depth += 1
             elif ch in ")]}":
                 depth -= 1
-            elif depth == 0 and masked.startswith(op, i):
+            elif depth == 0 and i >= start and masked.startswith(op, i):
                 before = masked[i - 1] if i > 0 else ""
                 after = masked[i + len(op)] if i + len(op) < len(masked) else ""
                 if op in (">", "<") and (before in "=<>!-" or after in "=<>"):
@@ -2021,9 +2192,9 @@ class CTranslator(Translator):
         parts.append(expr[start:].strip())
         return parts if all(parts) else None
 
-    def _mixed_arith(self, expr: str, masked: str):
-        """`3 * n + 1` -> "3 times 'n', plus 1": split on the loosest-binding
-        top-level + and - and describe each piece on its own."""
+    def _addsub_positions(self, masked: str) -> list[tuple[int, str]]:
+        """Positions of the top-level + and - signs that really are additions
+        or subtractions (not arrows, unary signs, ++ or +=)."""
         depth = 0
         positions = []
         for i, ch in enumerate(masked):
@@ -2042,6 +2213,12 @@ class CTranslator(Translator):
                 if not prev or prev in "+-*/%=<>!&|(,?:" or after in "+-=":
                     continue  # unary sign, ++, += and friends
                 positions.append((i, ch))
+        return positions
+
+    def _mixed_arith(self, expr: str, masked: str):
+        """`3 * n + 1` -> "3 times 'n', plus 1": split on the loosest-binding
+        top-level + and - and describe each piece on its own."""
+        positions = self._addsub_positions(masked)
         if not positions:
             return None
         parts, ops, start = [], [], 0
@@ -2100,7 +2277,6 @@ class CppTranslator(CTranslator):
         inside_class = self._classes and depth == self._classes[-1][0] + 1
         if inside_class:
             cls_name = self._classes[-1][1]
-            one = _plural(cls_name)[:-1] if _plural(cls_name).endswith("s") else "one"
 
             # constructor: ClassName(params) [: member(init), ...]
             paren = masked.find("(")
@@ -2110,19 +2286,11 @@ class CppTranslator(CTranslator):
                     close = self._matching_paren(head)
                     params = head[paren + 1:close] if close != -1 else ""
                     tail = head[close + 1:].strip() if close != -1 else ""
-                    described = self._describe_params(params)
-                    sentence = f"Whenever a new {one} is created"
-                    if described:
-                        sentence += f", it is given {_join_words(described)}"
-                    inits = self._member_inits(tail)
-                    if inits:
-                        sentence += f"; it {_join_words(inits)}"
-                    if not described and not inits:
-                        return sentence + ", it does the following:"
-                    return sentence + ". Then it does the following:"
+                    return self._constructor_sentence(cls_name, params, tail)
                 if before in ("~" + cls_name, "virtual ~" + cls_name):
                     return (
-                        f"When {_a_an(one)} is thrown away, do the following first:"
+                        f"When {_a_an(_one_of(cls_name))} is thrown away, do the "
+                        "following first:"
                     )
 
         # operator overloading: teach objects what a sign like + means -------
@@ -2139,10 +2307,72 @@ class CppTranslator(CTranslator):
             called = f" called {quote(m.group(1))}" if m.group(1) else ""
             return f"Group the following under a shared family name{called}:"
 
-        sentence = super()._header(head, depth)
+        # Function definitions inside a class are handled by _function_header.
+        return super()._header(head, depth)
+
+    def _constructor_sentence(self, cls_name: str, params: str, tail: str) -> str:
+        """Wording for the set-up steps that run when an object is created."""
+        described = self._describe_params(params)
+        sentence = f"Whenever a new {_one_of(cls_name)} is created"
+        if described:
+            sentence += f", it is given {_join_words(described)}"
+        inits = self._member_inits(tail)
+        if inits:
+            sentence += f"; it {_join_words(inits)}"
+        if not described and not inits:
+            return sentence + ", it does the following:"
+        return sentence + ". Then it does the following:"
+
+    def _function_header(self, head: str, masked: str, depth: int):
+        """Also handles definitions written outside the class body, such as
+        `void Logger::write(const string &m)` or `Logger::Logger(int n)`."""
+        paren = masked.find("(")
+        if paren <= 0:
+            return super()._function_header(head, masked, depth)
+        close = self._matching_paren(head)
+        params = head[paren + 1:close] if close != -1 else ""
+        tail = head[close + 1:].strip() if close != -1 else ""
+        before = head[:paren].strip()
+
+        # A constructor written on one line inside its own class body.
+        if self._classes and depth == self._classes[-1][0] + 1:
+            cls_name = self._classes[-1][1]
+            bare = re.sub(r"^explicit\s+", "", before)
+            if bare == cls_name:
+                return self._constructor_sentence(cls_name, params, tail)
+
+        m = re.search(r"(\w+)\s*::\s*(~?\w+)$", before)
+        if m:
+            cls_name, name = m.group(1), m.group(2)
+            if name == "~" + cls_name:
+                return (
+                    f"When {_a_an(_one_of(cls_name))} is thrown away, do the "
+                    "following first:"
+                )
+            if name == cls_name:
+                return self._constructor_sentence(cls_name, params, tail)
+            # An ordinary ability whose steps live outside the blueprint.
+            rest = before[:m.start(1)] + name + head[paren:]
+            sentence = super()._function_header(rest, _mask(rest), depth)
+            if isinstance(sentence, str) and sentence.startswith(
+                "Define a set of instructions called"
+            ):
+                return sentence.replace(
+                    "Define a set of instructions called",
+                    f"Spell out the steps of the {quote(cls_name)} blueprint's "
+                    "ability called",
+                    1,
+                ).replace(
+                    "It does the following:",
+                    "When someone uses it, it does the following:",
+                )
+            return sentence
+
+        sentence = super()._function_header(head, masked, depth)
         # Inside a class, a function definition is an ability of the blueprint.
         if (
-            inside_class
+            self._classes
+            and depth == self._classes[-1][0] + 1
             and isinstance(sentence, str)
             and sentence.startswith("Define a set of instructions called")
         ):
@@ -2422,6 +2652,29 @@ class CppTranslator(CTranslator):
                 "blueprint built on this one must spell out its own steps for it."
             )
 
+        # A tidy-up step announced inside its own class body: `~Logger();`
+        m = re.fullmatch(r"(?:virtual\s+)?~\s*(\w+)\s*\(\s*\)", masked)
+        if m and member and m.group(1) == self._classes[-1][1]:
+            return (
+                f"When {_a_an(_one_of(m.group(1)))} is thrown away, some "
+                "tidying-up happens — the steps for it are written elsewhere."
+            )
+
+        # A set-up step announced inside its own class body, with the steps
+        # themselves written elsewhere: `class Logger { Logger(int n); };`
+        m = re.fullmatch(r"(?:explicit\s+)?(\w+)\s*\((.*)\)", masked)
+        if m and member and m.group(1) == self._classes[-1][1]:
+            args = self._inner(line, "(", ")")
+            # At class scope its own name can only be the set-up step, so an
+            # empty list is safe here (unlike `Point p();` inside a function).
+            if not args.strip() or self._args_are_declarations(args):
+                described = self._describe_params(args)
+                given = f", it is given {_join_words(described)}" if described else ""
+                return (
+                    f"Whenever a new {_one_of(m.group(1))} is created{given} — "
+                    "the set-up steps are written elsewhere."
+                )
+
         # Object made from a blueprint: `Circle c(5.0);` or `Circle c;` ---------
         m = re.fullmatch(r"([A-Z]\w*)\s+(\w+)\s*\((.*)\)", masked)
         if m:
@@ -2431,6 +2684,15 @@ class CppTranslator(CTranslator):
                 return (
                     f"Give each one an ability called {quote(m.group(2))} — "
                     "its full steps are written elsewhere."
+                )
+            if self._args_are_declarations(args):
+                # `Point make_point(int x, int y);` announces instructions;
+                # nothing is created and nothing runs here.
+                return (
+                    f"Announce ahead of time that a set of instructions called "
+                    f"{quote(m.group(2))} exists and hands back an object made "
+                    f"from the {quote(m.group(1))} blueprint — its full steps "
+                    "are written elsewhere."
                 )
             return (
                 f"Create a new object called {quote(m.group(2))} from the "

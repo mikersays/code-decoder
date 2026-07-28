@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import io
+import re
 import tokenize
 
 from ..core import Explanation, Translator, quote, register
@@ -68,6 +69,29 @@ _BINOP_WORDS = {
     ast.FloorDiv: "divided by, keeping only the whole-number part,",
     ast.Pow: "raised to the power of",
 }
+
+# How far to look inside a chain of "+" when deciding whether it builds text.
+_MAX_TEXT_SCAN = 20
+
+
+# Old-style fill-in markers such as %s, %d, %.2f, %(who)s or a literal %%.
+_PERCENT_FIELD = re.compile(
+    r"%(?:%|(?:\([^()]*\))?[-+ #0]*\d*(?:\.\d+)?[hlL]?[a-zA-Z])"
+)
+
+
+def _percent_template(text: str) -> tuple[str, int]:
+    """Turn "Hi %s, you owe %.2f" into ("Hi ___, you owe ___", 2)."""
+    blanks = 0
+
+    def swap(match: re.Match) -> str:
+        nonlocal blanks
+        if match.group(0) == "%%":
+            return "%"
+        blanks += 1
+        return "___"
+
+    return _PERCENT_FIELD.sub(swap, text), blanks
 
 
 def _extract_comments(code: str) -> list[tuple[int, str]]:
@@ -128,7 +152,11 @@ class _Walker:
             return f"{quote(node.operand.id)} is empty or zero"
         if isinstance(node, ast.BoolOp):
             word = " and " if isinstance(node.op, ast.And) else " or "
-            return word.join(self._condition(v) for v in node.values)
+            return word.join(
+                f"({self._condition(v)})" if isinstance(v, ast.BoolOp)
+                else self._condition(v)
+                for v in node.values
+            )
         return self.describe(node)
 
     def verbatim(self, node) -> str:
@@ -184,7 +212,11 @@ class _Walker:
 
         if isinstance(node, ast.BoolOp):
             word = " and " if isinstance(node.op, ast.And) else " or "
-            return word.join(self.describe(v) for v in node.values)
+            return word.join(
+                f"({self.describe(v)})" if isinstance(v, ast.BoolOp)
+                else self.describe(v)
+                for v in node.values
+            )
 
         if isinstance(node, ast.UnaryOp):
             if isinstance(node.op, ast.Not):
@@ -194,12 +226,18 @@ class _Walker:
                     node.operand.value, (int, float)
                 ):
                     return str(-node.operand.value)
-                return f"the negative of {self.describe(node.operand)}"
+                inner = self.describe(node.operand)
+                if isinstance(node.operand, ast.BinOp):
+                    inner = f"({inner})"
+                return f"the negative of {inner}"
             return None
 
         if isinstance(node, ast.BinOp):
-            left, right = self.describe(node.left), self.describe(node.right)
+            left = self._grouped(node.left, node.op, on_the_right=False)
+            right = self._grouped(node.right, node.op, on_the_right=True)
             if isinstance(node.op, ast.Mod):
+                if self._looks_like_text(node.left):
+                    return self._describe_percent_format(node.left, node.right)
                 return f"the remainder of dividing {left} by {right}"
             if isinstance(node.op, ast.Add) and (
                 self._looks_like_text(node.left) or self._looks_like_text(node.right)
@@ -356,10 +394,37 @@ class _Walker:
             f"up to (but not including) position {self.describe(hi)}"
         )
 
-    def _looks_like_text(self, node) -> bool:
-        return isinstance(node, ast.JoinedStr) or (
-            isinstance(node, ast.Constant) and isinstance(node.value, str)
-        )
+    def _grouped(self, child, parent_op, on_the_right: bool) -> str:
+        """Describe one side of a sum/product, keeping the grouping visible.
+
+        Without this, `(2 + 3) * 4` and `2 + 3 * 4` would read the same even
+        though they work out to different answers.
+        """
+        text = self.describe(child)
+        if isinstance(child, (ast.BoolOp, ast.Compare)):
+            return f"({text})"
+        if isinstance(child, ast.BinOp) and (
+            on_the_right or type(child.op) is not type(parent_op)
+        ):
+            return f"({text})"
+        return text
+
+    def _looks_like_text(self, node, _depth: int = 0) -> bool:
+        if isinstance(node, ast.JoinedStr):
+            return True
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return True
+        # "a" + b + c is still text; stop after a sane depth so a huge
+        # chain cannot make this scan expensive.
+        if (
+            _depth < _MAX_TEXT_SCAN
+            and isinstance(node, ast.BinOp)
+            and isinstance(node.op, ast.Add)
+        ):
+            return self._looks_like_text(
+                node.left, _depth + 1
+            ) or self._looks_like_text(node.right, _depth + 1)
+        return False
 
     def _describe_compare(self, node: ast.Compare) -> str:
         parts = []
@@ -392,6 +457,28 @@ class _Walker:
             + _join(fills)
             + " (in that order)"
         )
+
+    def _describe_percent_format(self, left, right) -> str:
+        """Describe old-style filling in of a text, e.g. "Hello %s" % name."""
+        shown = self.describe(left)
+        blanks = 0
+        if isinstance(left, ast.Constant) and isinstance(left.value, str):
+            template, blanks = _percent_template(left.value)
+            shown = self._describe_str(template)
+        if isinstance(right, ast.Tuple):
+            fills = [self.describe(e) for e in right.elts]
+        else:
+            fills = [self.describe(right)]
+        if not fills:
+            return shown
+        if len(fills) > 1:
+            return (
+                f"{shown}, with the blanks filled in by "
+                + _join(fills)
+                + " (in that order)"
+            )
+        word = "blanks" if blanks > 1 else "blank"
+        return f"{shown}, with the {word} filled in by {fills[0]}"
 
     def _describe_listcomp(self, node, kind: str = "list") -> str:
         if len(node.generators) != 1:
@@ -789,6 +876,8 @@ class _Walker:
         if isinstance(op, ast.Add):
             if self._looks_like_text(stmt.value):
                 self.exp.add(depth, f"Add {value} onto the end of {target}.")
+            elif isinstance(stmt.value, (ast.List, ast.Tuple)):
+                self.exp.add(depth, f"Add the items of {value} onto the end of {target}.")
             else:
                 self.exp.add(depth, f"Increase {target} by {value}.")
         elif isinstance(op, ast.Sub):
@@ -1011,6 +1100,10 @@ class _Walker:
             and isinstance(test, ast.Compare)
             and isinstance(test.left, ast.Name)
             and test.left.id == "__name__"
+            and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.Eq)
+            and isinstance(test.comparators[0], ast.Constant)
+            and test.comparators[0].value == "__main__"
         ):
             self.exp.add(
                 depth,
@@ -1371,6 +1464,7 @@ class _Walker:
                     self.exp.add(depth + 1, sentence)
                     self.emit_body(item.body, depth + 2)
                 elif isinstance(item, ast.Assign):
+                    named = False
                     for t in item.targets:
                         if isinstance(t, ast.Name):
                             self.exp.add(
@@ -1379,6 +1473,11 @@ class _Walker:
                                 f"set to {self.describe(item.value)}.",
                             )
                             self.known.add(t.id)
+                            named = True
+                    if not named:
+                        # e.g. `WIDTH, HEIGHT = 8, 8` — let the general
+                        # handler describe it rather than dropping it.
+                        self.emit(item, depth + 1)
                 else:
                     self.emit(item, depth + 1)
             except Exception:
@@ -1550,10 +1649,21 @@ class PythonTranslator(Translator):
     def _line_fallback(self, code: str, exp: Explanation) -> None:
         """Very rough line-by-line reading used when the code will not parse."""
         indents = [0]
+        block = None  # the """ or ''' mark of a text block we are inside
         for raw in code.splitlines():
             stripped = raw.strip()
             if not stripped:
                 continue
+            if block is not None:
+                # These lines are text the program holds, not instructions.
+                if block in stripped:
+                    block = None
+                continue
+            opens = None
+            for mark in ('"""', "'''"):
+                if stripped.count(mark) % 2 == 1:
+                    opens = mark
+                    break
             prefix = raw[: len(raw) - len(raw.lstrip())]
             width = len(prefix.expandtabs(4))
             while len(indents) > 1 and width < indents[-1]:
@@ -1561,7 +1671,14 @@ class PythonTranslator(Translator):
             if width > indents[-1]:
                 indents.append(width)
             depth = len(indents) - 1
-            if stripped.startswith("#"):
+            if opens is not None:
+                block = opens
+                exp.add(
+                    depth,
+                    "Set up a block of text spanning several lines, "
+                    f"starting: `{stripped}`.",
+                )
+            elif stripped.startswith("#"):
                 exp.add(
                     depth,
                     f'Note from the programmer: "{stripped.lstrip("#").strip()}"',

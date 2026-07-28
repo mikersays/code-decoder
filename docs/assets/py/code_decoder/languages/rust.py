@@ -45,14 +45,26 @@ def _mask(line: str) -> str:
 def _flatten_block_comments(code: str) -> str:
     """Turn /* ... */ comments into // lines so they become programmer notes."""
 
-    def repl(m: re.Match) -> str:
-        lines = [ln.strip().strip("*").strip() for ln in m.group(1).splitlines()]
-        return "\n".join("// " + ln for ln in lines if ln)
-
-    try:
-        return re.sub(r"/\*+(.*?)\*+/", repl, code, flags=re.S)
-    except re.error:  # pragma: no cover - defensive
+    if "/*" not in code:
         return code
+    # A plain index scan, not a regex: `/\*+(.*?)\*+/` backtracks cubically on
+    # a long run of stars that is never closed.
+    out: list[str] = []
+    pos = 0
+    while True:
+        start = code.find("/*", pos)
+        if start == -1:
+            break
+        end = code.find("*/", start + 2)
+        if end == -1:
+            break  # never closed — leave the rest of the file untouched
+        inner = code[start + 2 : end].strip("*")
+        lines = [ln.strip().strip("*").strip() for ln in inner.splitlines()]
+        out.append(code[pos:start])
+        out.append("\n".join("// " + ln for ln in lines if ln))
+        pos = end + 2
+    out.append(code[pos:])
+    return "".join(out)
 
 
 def _split_top(expr: str, sep: str) -> list[str]:
@@ -548,7 +560,10 @@ def _method_value(base: str, method: str, argstr: str, d: int) -> str:
         return f"{bd} rounded to the nearest whole number"
     # chains over .iter(): sum, count, max, min
     if method in ("sum", "count", "max", "min") and not args:
-        src = re.match(r"^(.+?)\.iter\(\)", base.strip())
+        # Only a bare `X.iter()` source; any extra steps in between (.map,
+        # .filter, …) change the answer, so let those fall through to the
+        # generic wording rather than quietly ignoring them.
+        src = re.fullmatch(r"(.+?)\.(?:iter|into_iter)\(\)", base.strip())
         if src:
             what = _value(src.group(1), d + 1)
             if method == "sum":
@@ -558,6 +573,16 @@ def _method_value(base: str, method: str, argstr: str, d: int) -> str:
             if method == "max":
                 return f"the largest item in {what}"
             return f"the smallest item in {what}"
+        if bd.startswith("the items of "):
+            # A longer chain (.map/.filter/…) already described in full by
+            # `bd` — say what we do with whatever it leaves us.
+            if method == "sum":
+                return f"the total you get by adding up {bd}"
+            if method == "count":
+                return f"how many things you are left with after taking {bd}"
+            if method == "max":
+                return f"the largest of {bd}"
+            return f"the smallest of {bd}"
     if method == "iter" and not args:
         return f"the items of {bd}, one at a time"
     # steps in an iterator chain: .map(|n| …), .filter(|n| …), .collect()
@@ -617,10 +642,25 @@ def _call_value(target: str, argstr: str, d: int) -> str:
 
 def _vec_macro(expr: str, d: int) -> str | None:
     """Describe vec![...] used as a value."""
-    m = re.match(r"^vec!\s*[\[(](.*)[\])]$", expr, re.S)
+    m = re.match(r"^vec!\s*([\[(])", expr, re.S)
     if not m:
         return None
-    inner = m.group(1).strip()
+    closer = {"[": "]", "(": ")"}[m.group(1)]
+    # Walk to the bracket that actually closes the macro; if anything trails
+    # it (`vec![1, 2].len()`, `vec![1, 2][0]`) this is not a plain list value,
+    # so let the method/position paths handle it instead.
+    masked, depth, end = _mask(expr), 0, -1
+    for i in range(m.end() - 1, len(masked)):
+        if masked[i] in "([{":
+            depth += 1
+        elif masked[i] in ")]}":
+            depth -= 1
+            if depth == 0:
+                end = i
+                break
+    if end != len(expr) - 1 or expr[end] != closer:
+        return None
+    inner = expr[m.end() : end].strip()
     if not inner:
         return "a new, empty list"
     sc = _split_top(inner, ";")
@@ -880,10 +920,21 @@ def _pattern_alt(pat: str) -> str:
     return _value(pat)
 
 
+def _binds_a_name(tok: str) -> bool:
+    """True when a pattern's payload names the value rather than testing it."""
+    return bool(
+        _IDENT_RE.match(tok)
+        and not _NUMBER_RE.match(tok)
+        and tok not in ("true", "false")
+    )
+
+
 def _pattern_special(pat: str) -> str:
     """Patterns that unpack something: Some(x), Ok(v), Err(e), ..."""
     m = re.match(r"^Some\s*\(\s*(\w+)\s*\)$", pat)
     if m:
+        if not _binds_a_name(m.group(1)):
+            return f"the value is actually there and it is {_value(m.group(1))}"
         return f"the value is actually there (calling it {quote(m.group(1))})"
     if pat == "Some(_)":
         return "the value is actually there"
@@ -893,18 +944,22 @@ def _pattern_special(pat: str) -> str:
     if m:
         if m.group(1) == "_":
             return "it succeeded"
+        if not _binds_a_name(m.group(1)):
+            return f"it succeeded and the answer is {_value(m.group(1))}"
         return f"it succeeded (calling the answer {quote(m.group(1))})"
     m = re.match(r"^Err\s*\(\s*(\w+)\s*\)$", pat)
     if m:
         if m.group(1) == "_":
             return "it failed"
+        if not _binds_a_name(m.group(1)):
+            return f"it failed with the error {_value(m.group(1))}"
         return f"it failed (calling the error {quote(m.group(1))})"
     m = re.match(r"^(\w+(?:::\w+)*)\s*\(\s*(\w+)\s*\)$", pat)
     if m:
-        return (
-            f"it is {quote(m.group(1).split('::')[-1])} "
-            f"(calling what it carries {quote(m.group(2))})"
-        )
+        head = quote(m.group(1).split("::")[-1])
+        if not _binds_a_name(m.group(2)):
+            return f"it is {head} carrying {_value(m.group(2))}"
+        return f"it is {head} (calling what it carries {quote(m.group(2))})"
     if _IDENT_RE.match(pat) and pat[0].islower():
         return f"it is anything else (calling it {quote(pat)})"
     return f"it matches the pattern `{pat}`"
@@ -1670,9 +1725,9 @@ class RustTranslator(Translator):
         m = re.match(r"^([\w.]+)\[(.+)\]$", left)
         if m:
             base, idx = m.group(1), m.group(2)
-            if _STRING_LIT_RE.match(idx.strip()) or (
-                _IDENT_RE.match(idx.strip()) and not _NUMBER_RE.match(idx.strip())
-            ):
+            # Only a text key really reads as a lookup-table entry; a bare
+            # name is a list position, same as when it is read back.
+            if _STRING_LIT_RE.match(idx.strip()):
                 return (
                     f"In {quote(base)}, store {_value_phrase(right)} under the "
                     f"entry {_value(idx)}.",
@@ -1772,7 +1827,9 @@ class RustTranslator(Translator):
                 "This part is not written yet — the program stops with an "
                 "error if it ever gets here."
             )
-        if name == "vec":
+        if name in ("vec", "format"):
+            # These only build a value; on their own they do nothing. Leave
+            # them for the value/tail-expression path to describe.
             return None
         return f"Use the ready-made shortcut called '{name}!'" + (
             f", giving it {_join([_value(a) for a in args])}." if args else "."

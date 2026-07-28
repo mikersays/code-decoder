@@ -477,5 +477,129 @@ class TestRubySuffixChains(unittest.TestCase):
         self.assertIn("'name' converted to ALL CAPITAL letters", out)
 
 
+class TestRubyChainedInlineBlocks(unittest.TestCase):
+    """`a.select { … }.map { … }` used to swallow the second block."""
+
+    def test_select_then_map_describes_both_steps(self):
+        out = rb("evens = nums.select { |n| n.even? }.map { |n| n * n }")
+        self.assertIn("keeping only the items (each called 'n')", out)
+        self.assertIn("'n' is an even number", out)
+        self.assertIn("and then with each of those items", out)
+        self.assertIn("replaced by 'n' times 'n'", out)
+        self.assertNotIn("}.map", out)  # no mangled half-expression
+
+    def test_map_then_select_describes_both_steps(self):
+        out = rb("arr = arr.map { |x| x * 2 }.select { |x| x > 3 }")
+        self.assertIn("replacing it with 'x' times 2", out)
+        self.assertIn("and then keeping only the items (each called 'x')", out)
+        self.assertIn("'x' is greater than 3", out)
+        self.assertNotIn("}.select", out)
+
+    def test_chained_block_statement_keeps_the_last_step(self):
+        out = rb("nums.select { |n| n.even? }.each { |n| puts n }")
+        self.assertIn("keeping only the items (each called 'n')", out)
+        self.assertIn("Display 'n' on the screen", out)
+        self.assertNotIn("}.each", out)
+
+    def test_single_block_with_a_lookup_table_body_still_works(self):
+        out = rb("rows = list.map { |x| {name: x} }")
+        self.assertIn("taking each item of 'list'", out)
+        self.assertIn("the label 'name' is matched with 'x'", out)
+
+
+class TestRubyChainedCallsWithArguments(unittest.TestCase):
+    """Builder chains must not invent an argument out of a mis-sliced line."""
+
+    def test_two_calls_with_arguments_fall_back_honestly(self):
+        out = rb('cart.add("apple").add("pear")')
+        self.assertIn('Run this instruction: `cart.add("apple").add("pear")`.', out)
+        self.assertNotIn('`"apple").add("pear"`', out)
+
+    def test_nested_call_arguments_still_translate(self):
+        out = rb("cart.add(foo(1))")
+        self.assertIn("Tell 'cart' to carry out its 'add' instructions", out)
+        self.assertIn("running 'foo'", out)
+
+    def test_plain_call_with_a_chained_argument_is_not_invented(self):
+        out = rb("foo(1).bar(2)")
+        self.assertIn("Run this instruction: `foo(1).bar(2)`.", out)
+
+
+class TestRubyValueBlocks(unittest.TestCase):
+    """`x = if … end` must keep its nesting and name the value it produces."""
+
+    def test_assignment_from_if_block_keeps_the_method_nesting(self):
+        out = rb(
+            'def pick(n)\n'
+            '  label = if n > 5\n'
+            '    "big"\n'
+            '  else\n'
+            '    "small"\n'
+            '  end\n'
+            '  puts label\n'
+            'end\n'
+        )
+        self.assertIn("Work out a value and store it as 'label'", out)
+        self.assertIn('Use the text "big" as the value for \'label\'', out)
+        self.assertIn('Use the text "small" as the value for \'label\'', out)
+        self.assertNotIn("`label =`", out)
+        self.assertNotIn("hand back", out)
+        # everything stays inside the method: no second top-level step
+        self.assertNotIn("\n2. ", out)
+
+    def test_assignment_from_case_block_stays_inside_the_loop(self):
+        out = rb(
+            'items.each do |x|\n'
+            '  label = case x\n'
+            '  when 1 then "one"\n'
+            '  else "many"\n'
+            '  end\n'
+            '  puts label\n'
+            'end\n'
+            'puts "done"\n'
+        )
+        self.assertIn("Work out a value and store it as 'label'", out)
+        self.assertIn("If it is none of those:", out)
+        # 'puts label' belongs to the loop; only the final puts is step 2
+        self.assertIn('2. Display the message "done" on the screen.', out)
+        self.assertNotIn("2. Display 'label' on the screen.", out)
+
+    def test_one_line_if_then_else_end_assignment_is_unchanged(self):
+        out = rb('x = if a then 1 else 2 end')
+        self.assertNotIn("Work out a value and store it", out)
+
+
+class TestRubyOneLineElse(unittest.TestCase):
+    def test_case_else_with_a_value_is_a_default_branch(self):
+        out = rb('case grade\nwhen 1 then "a"\nelse "b"\nend\n')
+        self.assertIn("If it is none of those:", out)
+        self.assertIn('Run this instruction: `"b"`.', out)
+        self.assertNotIn("instructions called 'else'", out)
+
+    def test_multi_line_else_still_reads_the_same(self):
+        out = rb('if a > 1\n  puts "x"\nelse\n  puts "y"\nend\n')
+        self.assertIn("Otherwise:", out)
+        self.assertIn('Display the message "y" on the screen', out)
+
+
+class TestRubyMultiLineLiteralPerformance(unittest.TestCase):
+    """Joining an open [ … ] across lines must stay roughly linear."""
+
+    def test_long_multi_line_array_finishes_fast(self):
+        code = "DATA = [\n" + "".join('  "i%d",\n' % i for i in range(4000)) + "]\n"
+        start = time.perf_counter()
+        out = translate(code, language="ruby")
+        self.assertLess(time.perf_counter() - start, 3.0)
+        self.assertIn("Create a list called 'DATA'", out)
+
+    def test_unterminated_bracket_does_not_swallow_the_whole_file(self):
+        code = "DATA = [\n" + "".join("puts %d\n" % i for i in range(6000))
+        start = time.perf_counter()
+        out = translate(code, language="ruby")
+        self.assertLess(time.perf_counter() - start, 3.0)
+        # the run-on buffer is cut loose, so later lines still read normally
+        self.assertIn("Display 5999 on the screen", out)
+
+
 if __name__ == "__main__":
     unittest.main()

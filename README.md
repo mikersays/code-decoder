@@ -115,4 +115,7 @@ That's it — every module in `code_decoder/languages/` is imported automaticall
 python3 -m unittest discover -q
 ```
 
-398 tests should pass in well under a second.
+582 tests should pass in a few seconds. Most of them check one language's
+phrasing; `tests/test_invariants.py` additionally throws malformed, truncated
+and outright hostile input at every language at once, to make sure the decoder
+always answers with something readable and never stalls.

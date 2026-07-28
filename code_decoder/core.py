@@ -21,6 +21,8 @@ __all__ = [
     "UnknownLanguageError",
     "mask_strings",
     "iter_code_lines",
+    "join_wrapped_lines",
+    "join_multiline_strings",
     "quote",
 ]
 
@@ -60,7 +62,7 @@ class Explanation:
             if depth == 0:
                 marker = f"{n}."
             elif depth == 1:
-                marker = f"{chr(ord('a') + (n - 1) % 26)})"
+                marker = f"{_letter_label(n)})"
             else:
                 marker = "-"
             lines.append(f"{'   ' * depth}{marker} {text}")
@@ -70,6 +72,15 @@ class Explanation:
 
     def __str__(self) -> str:
         return self.render()
+
+
+def _letter_label(n: int) -> str:
+    """1 -> 'a', 26 -> 'z', 27 -> 'aa' … so long blocks never reuse a marker."""
+    label = ""
+    while n > 0:
+        n, remainder = divmod(n - 1, 26)
+        label = chr(ord("a") + remainder) + label
+    return label
 
 
 class Translator(ABC):
@@ -184,6 +195,103 @@ def mask_strings(line: str) -> str:
 def quote(name: object) -> str:
     """Wrap an identifier or value in single quotes for prose."""
     return f"'{str(name).strip()}'"
+
+
+_COMMENT_RE = re.compile(r"/\*.*?\*/|//.*$|/\*.*$")
+
+
+def _open_brackets(line: str) -> int:
+    """How many ``(`` / ``[`` on this line are still waiting to be closed."""
+    text = _COMMENT_RE.sub("", mask_strings(line))
+    return sum(text.count(c) for c in "([") - sum(text.count(c) for c in ")]")
+
+
+def _holds_a_block(line: str) -> bool:
+    """True if ``{`` appears anywhere but the very end — i.e. this text wraps a
+    body of its own rather than just a wrapped signature or call."""
+    text = _COMMENT_RE.sub("", mask_strings(line)).rstrip()
+    return "{" in text[:-1]
+
+
+def join_wrapped_lines(code: str, max_join: int = 24) -> str:
+    """Reassemble one logical statement that was split across physical lines.
+
+    Two formatting styles otherwise read as separate instructions: a signature
+    or call whose bracket list wraps, and a brace parked on its own line
+    (Allman style). Both are joined back onto the line they belong to. Lines
+    that never balance out are left exactly as they were, so odd input degrades
+    instead of swallowing the rest of the file.
+    """
+    lines = code.splitlines()
+    out: list[str] = []
+    i, total = 0, len(lines)
+    while i < total:
+        line = lines[i]
+        if not line.strip():
+            out.append(line)
+            i += 1
+            continue
+        pending = _open_brackets(line)
+        joined, cursor, used = line, i, 0
+        while pending > 0 and cursor + 1 < total and used < max_join:
+            cursor += 1
+            used += 1
+            nxt = lines[cursor].strip()
+            if nxt:
+                joined = joined.rstrip() + " " + nxt
+                pending += _open_brackets(nxt)
+        if used and (pending > 0 or _holds_a_block(joined)):
+            # Never balanced, or the brackets wrap a block of their own (a
+            # callback body, an object literal): joining would bury real steps
+            # inside one sentence, so leave the lines exactly as they were.
+            out.append(line)
+            i += 1
+            continue
+        i = cursor
+        tail = joined.rstrip()
+        if tail and tail[-1] not in ";{},\\:" and not tail.lstrip().startswith("#"):
+            look = i + 1
+            while look < total and not lines[look].strip():
+                look += 1
+            if look < total and lines[look].strip() == "{":
+                joined, i = tail + " {", look
+        out.append(joined)
+        i += 1
+    return "\n".join(out)
+
+
+def join_multiline_strings(code: str, marker: str = "[new line]", limit: int = 400) -> str:
+    """Fold a backtick text block that spans several lines into one line.
+
+    Each physical break becomes ``marker`` so the text can still be quoted
+    faithfully. A block that is never closed is left alone.
+    """
+    if "`" not in code:
+        return code
+    lines = code.splitlines()
+    out: list[str] = []
+    i, total = 0, len(lines)
+    while i < total:
+        line = lines[i]
+        if mask_strings(line).count("`") % 2 == 0:
+            out.append(line)
+            i += 1
+            continue
+        parts, cursor, closed = [line.rstrip()], i, False
+        while cursor + 1 < total and cursor - i < limit:
+            cursor += 1
+            piece = lines[cursor].strip()
+            parts.append(piece)
+            if re.search(r"(?<!\\)`", piece):
+                closed = True
+                break
+        if not closed:
+            out.append(line)
+            i += 1
+            continue
+        out.append(f" {marker} ".join(p for p in parts if p))
+        i = cursor + 1
+    return "\n".join(out)
 
 
 def iter_code_lines(code: str):
