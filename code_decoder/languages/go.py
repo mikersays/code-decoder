@@ -314,9 +314,9 @@ _BASIC_TYPES = {
     "uint16": ("a whole number (never negative)", "whole numbers"),
     "uint32": ("a whole number (never negative)", "whole numbers"),
     "uint64": ("a whole number (never negative)", "whole numbers"),
-    "float32": ("a number (it can have decimals)", "numbers"),
-    "float64": ("a number (it can have decimals)", "numbers"),
-    "string": ("a piece of text", "pieces of text"),
+    "float32": ("a number with decimals", "numbers"),
+    "float64": ("a number with decimals", "numbers"),
+    "string": ("some text", "pieces of text"),
     "bool": ("a true/false value", "true/false values"),
     "error": ("an error report (empty if nothing went wrong)", "error reports"),
     "byte": ("a small whole number", "small whole numbers"),
@@ -461,6 +461,57 @@ def _arith(expr: str, d: int) -> str | None:
     return word.join(descs)
 
 
+def _accum_parts(left: str, right: str) -> tuple[str, list[str]] | None:
+    """For ``total = total + price``, return ``("+", ["price"])`` — or None.
+
+    Spelling that out as "change 'total' to 'total' plus 'price'" restates the
+    code instead of explaining it, so the caller says "Increase ... by ..."
+    instead. Only ``+`` and ``-`` qualify, and only when the target really is
+    one of the values being added up.
+    """
+    left = left.strip()
+    if not left:
+        return None
+    masked = _mask(right)
+    ops: list[int] = []
+    kinds: set[str] = set()
+    depth, prev = 0, ""
+    for i, ch in enumerate(masked):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and ch in "+-*/%":
+            nxt = masked[i + 1] if i + 1 < len(masked) else ""
+            if nxt == "=" or nxt == ch:
+                pass  # += or ++ etc., not arithmetic
+            elif ch == "-" and (prev == "" or prev in "+-*/%(,[{<>=&|:"):
+                pass  # unary minus
+            elif ch == "*" and (prev == "" or prev in "+-*/%(,[{<>=&|:!"):
+                pass  # `*p` reaches through a pointer; it is not multiplying
+            else:
+                ops.append(i)
+                kinds.add(ch)
+        if not ch.isspace():
+            prev = ch
+    if len(kinds) != 1:
+        return None
+    op = kinds.pop()
+    if op not in "+-":
+        return None
+    pieces, start = [], 0
+    for i in ops:
+        pieces.append(right[start:i].strip())
+        start = i + 1
+    pieces.append(right[start:].strip())
+    if pieces[0] == left:
+        return op, pieces[1:]
+    # `total = 1 + total` adds up to the same thing; subtracting does not.
+    if op == "+" and len(pieces) == 2 and pieces[1] == left:
+        return op, [pieces[0]]
+    return None
+
+
 def _position_phrase(idx: str, base: str, d: int) -> str:
     idx = idx.strip()
     if _STRING_LIT_RE.match(idx):
@@ -550,10 +601,10 @@ def _call_value(target: str, argstr: str, d: int) -> str:
         filled = _fill_format(args[0], args[1:])
         if filled is not None:
             return (
-                f'a piece of text that reads "{filled}", where each part in '
+                f'some text that reads "{filled}", where each part in '
                 f"[square brackets] is filled in with that value"
             )
-        return f"a piece of text built from the pattern {args[0]}"
+        return f"some text built from the pattern {args[0]}"
     if target == "errors.New" and len(args) == 1:
         return f"an error report saying {args[0]}"
     if target == "fmt.Errorf" and args:
@@ -1188,6 +1239,12 @@ class GoTranslator(Translator):
             return "If none of the cases above matched, then:", "block"
 
         if code == "break":
+            # Case bodies share the switch's brace depth, so the enclosing kind
+            # tells a `break` that leaves a set of cases from one that leaves a
+            # loop. A loop *inside* a case body opens a block of its own, so its
+            # `break` still reads as leaving the repeating.
+            if enclosing.startswith("switch"):
+                return "Stop here and leave this set of cases.", "block"
             return (
                 "Stop repeating right here and move on to whatever comes "
                 "after this repeating block.",
@@ -1315,7 +1372,9 @@ class GoTranslator(Translator):
             rets = self._parse_returns(code[j + 1 :])
             needs = self._params_prose(params_str)
             gives = self._returns_prose(rets)
-            return f"Be asked to {quote(name)}{needs}{gives}."
+            return " ".join(
+                s for s in (f"Be asked to {quote(name)}.", needs, gives) if s
+            )
         if _IDENT_RE.match(code) or _SELECTOR_RE.match(code):
             return f"Everything a {quote(code)} can do."
         return f"`{code}`."
@@ -1373,13 +1432,22 @@ class GoTranslator(Translator):
             recv, rtype, name = m.group(1), m.group(2).lstrip("*"), m.group(3)
             params_str, j = _extract_paren(code, m.end() - 1)
             rets = self._parse_returns(code[j + 1 :])
-            needs = self._params_prose(params_str)
+            needs = self._params_prose(params_str, say_none=True)
             gives = self._returns_prose(rets)
-            noun = rtype.lower()
+            noun = re.sub(r"\[.*\]", "", rtype).lower() or rtype.lower()
             return (
-                f"Give every {quote(rtype)} a behavior called {quote(name)}"
-                f"{needs}{gives}. Inside these steps, {quote(recv)} means the "
-                f"particular {noun} being worked with. Here is what it does:",
+                " ".join(
+                    s
+                    for s in (
+                        f"Give every {noun} an ability called {quote(name)}.",
+                        needs,
+                        f"Inside these steps, {quote(recv)} means the particular "
+                        f"{noun} being used.",
+                        gives,
+                        "Here is what it does:",
+                    )
+                    if s
+                ),
                 "block",
             )
         # plain function: func name(...) ... {
@@ -1394,11 +1462,19 @@ class GoTranslator(Translator):
                     "it does the following:",
                     "block",
                 )
-            needs = self._params_prose(params_str)
+            needs = self._params_prose(params_str, say_none=True)
             gives = self._returns_prose(rets)
             return (
-                f"Define a set of instructions called {quote(name)}{needs}{gives}. "
-                "Here is what it does:",
+                " ".join(
+                    s
+                    for s in (
+                        f"Define a set of instructions called {quote(name)}.",
+                        needs,
+                        gives,
+                        "Here is what it does:",
+                    )
+                    if s
+                ),
                 "block",
             )
         if re.match(r"^func\s*\(", code):  # anonymous func header
@@ -1442,22 +1518,23 @@ class GoTranslator(Translator):
             return [t for t in out if t]
         return [rest]
 
-    def _params_prose(self, params_str: str) -> str:
+    def _params_prose(self, params_str: str, say_none: bool = False) -> str:
+        """The "To use it, you give it ..." sentence (empty when there is none)."""
         params = self._parse_params(params_str)
         if not params:
-            return ""
+            return "It needs nothing to start." if say_none else ""
         descs = [f"{quote(n)} ({_type_words(t)})" for n, t in params]
-        if len(descs) == 1:
-            return f". To work, it needs one input: {descs[0]}"
-        return f". To work, it needs {len(descs)} inputs: {_join(descs)}"
+        return f"To use it, you give it {_join(descs)}."
+
     @staticmethod
     def _returns_prose(rets: list[str]) -> str:
+        """The "When it finishes, it hands back ..." sentence, or empty."""
         if not rets:
             return ""
         if len(rets) == 1:
-            return f". When it finishes, it hands back {_type_words(rets[0])}"
+            return f"When it finishes, it hands back {_type_words(rets[0])}."
         descs = _join([_type_words(t) for t in rets])
-        return f". When it finishes, it hands back {len(rets)} things: {descs}"
+        return f"When it finishes, it hands back {len(rets)} things: {descs}."
 
     # ------------------------------------------------------------------
     # if / for headers
@@ -1515,19 +1592,19 @@ class GoTranslator(Translator):
             if names and names[0].startswith("<-"):
                 names = []
             if len(names) == 2 and names[0] == "_" and names[1] != "_":
-                naming = f" (calling each item {quote(names[1])})"
+                naming = f"call each one {quote(names[1])} and "
             elif len(names) == 2 and names[1] != "_":
                 naming = (
-                    f" (calling each item's position or label {quote(names[0])} "
-                    f"and the item itself {quote(names[1])})"
+                    f"call each one {quote(names[1])}, with its position or "
+                    f"label called {quote(names[0])}, and "
                 )
             elif len(names) >= 1 and names[0] != "_":
-                naming = f" (each time around, {quote(names[0])} marks the current item)"
+                naming = f"call each one {quote(names[0])} and "
             else:
                 naming = ""
             return (
-                f"Go through {seq_desc} one item at a time{naming}, and for "
-                "each one do the following:",
+                f"Go through {seq_desc} one item at a time; {naming}do the "
+                "following:",
                 "block",
             )
         parts = _split_top(inner, ";")
@@ -1801,10 +1878,10 @@ class GoTranslator(Translator):
         v = _value_phrase(val)
         if op == "+=":
             if val.strip().startswith(('"', "`")):
-                return f"Add {v} onto the end of {t}."
-            return f"Increase {t} by {v}."
+                return f"Add {_value(val)} onto the end of {t}."
+            return f"Increase {t} by {_value(val)}."
         if op == "-=":
-            return f"Decrease {t} by {v}."
+            return f"Decrease {t} by {_value(val)}."
         if op == "*=":
             return f"Multiply {t} by {v}."
         if op == "/=":
@@ -1837,6 +1914,16 @@ class GoTranslator(Translator):
             if args and args[0].strip() == left:
                 vals = _join([_value_phrase(a) for a in args[1:]])
                 return f"Add {vals} to the end of the list {quote(left)}.", "block"
+        # total = total + price — a value adding up into itself
+        acc = _accum_parts(left, right)
+        if acc:
+            op, rest = acc
+            t = _value(left)
+            vals = _join([_value(r) for r in rest])
+            if op == "+" and any(r.startswith(('"', "`")) for r in rest):
+                return f"Add {vals} onto the end of {t}.", "block"
+            word = "Increase" if op == "+" else "Decrease"
+            return f"{word} {t} by {vals}.", "block"
         # m[key] = value, xs[i] = value, l.tasks[i].Done = value
         parts = _index_parts(left)
         if parts:
@@ -1999,7 +2086,7 @@ class GoTranslator(Translator):
                     f"Use the {quote(fn)} tool from the {quote(base)} toolbox"
                     f"{inputs}."
                 )
-            return f"Have {quote(base)} do its {quote(fn)} behavior{inputs}."
+            return f"Have {quote(base)} use its {quote(fn)} ability{inputs}."
         return f"Run the set of instructions called {quote(target)}{inputs}."
 
     @staticmethod

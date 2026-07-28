@@ -43,7 +43,7 @@ class TestGoBasics(unittest.TestCase):
         self.assertIn("create a value called 'total'", low)
         self.assertIn("whole number", low)
         self.assertIn("create a value called 'city'", low)
-        self.assertIn("piece of text", low)
+        self.assertIn("some text", low)
         self.assertIn('"oslo"', low)
 
     def test_if_else(self):
@@ -104,9 +104,11 @@ class TestGoBasics(unittest.TestCase):
             }
             """
         )
-        low = out.lower()
-        self.assertIn("go through 'guests' one item at a time", low)
-        self.assertIn("'name'", low)
+        self.assertIn(
+            "Go through 'guests' one item at a time; call each one 'name', with "
+            "its position or label called 'i', and do the following:",
+            out,
+        )
 
     def test_slices_and_maps(self):
         out = go(
@@ -137,7 +139,8 @@ class TestGoBasics(unittest.TestCase):
         )
         low = out.lower()
         self.assertIn("blueprint called 'user' for making users", low)
-        self.assertIn("'name' — a piece of text", low)
+        self.assertIn("each one keeps track of:", low)
+        self.assertIn("'name' — some text", low)
         self.assertIn("'age' — a whole number", low)
 
     def test_method_with_receiver(self):
@@ -149,8 +152,10 @@ class TestGoBasics(unittest.TestCase):
             """
         )
         low = out.lower()
-        self.assertIn("give every 'user' a behavior called 'greet'", low)
-        self.assertIn("'u' means the particular user", low)
+        self.assertIn("give every user an ability called 'greet'", low)
+        self.assertIn("'u' means the particular user being used", low)
+        self.assertNotIn("behavior called", low)
+        self.assertNotIn("a set of instructions called 'greet'", low)
         self.assertIn("hand back", low)
         self.assertIn("joined together with", low)
 
@@ -341,13 +346,13 @@ class TestGoConcurrencyAndTypes(unittest.TestCase):
         low = out.lower()
         self.assertIn("look at what kind of thing 'x' is", low)
         self.assertIn("'v' is a handy name", low)
-        self.assertIn("if it is a piece of text or a whole number", low)
+        self.assertIn("if it is some text or a whole number", low)
         self.assertIn("if it is nothing at all", low)
 
     def test_type_assertion_comma_ok(self):
         out = go("func main() {\n    v, ok := data.(string)\n}")
         low = out.lower()
-        self.assertIn("check whether 'data' is really a piece of text", low)
+        self.assertIn("check whether 'data' is really some text", low)
         self.assertIn("store it in a new value called 'v'", low)
         self.assertIn("store in 'ok' whether it really was", low)
         self.assertNotIn("'data.'", low)
@@ -465,7 +470,7 @@ class TestGoRegressions(unittest.TestCase):
     def test_one_line_method_reports_real_return_type_and_body(self):
         out = go("func (r Rect) Area() float64 { return r.W * r.H }")
         low = out.lower()
-        self.assertIn("hands back a number (it can have decimals)", low)
+        self.assertIn("hands back a number with decimals", low)
         self.assertIn("hand back 'r.w' times 'r.h' as the answer", low)
         self.assertNotIn("{ return", low)
 
@@ -539,7 +544,7 @@ class TestGoRegressions(unittest.TestCase):
         out = go("var n int\nvar s string\nvar ok bool")
         low = out.lower()
         self.assertIn("a whole number, starting at 0", low)
-        self.assertIn("a piece of text, starting as empty text", low)
+        self.assertIn("some text, starting as empty text", low)
         self.assertIn("a true/false value, starting as false", low)
 
     def test_empty_map_literal_does_not_invent_a_type_name(self):
@@ -833,6 +838,221 @@ class TestGoReadability(unittest.TestCase):
             """
         )
         self.assertIn("the part of 'items' from position 1 through the end", out)
+
+
+class TestGoSharedVoice(unittest.TestCase):
+    """The wordings every language in the project has to share, word for word.
+
+    Go used to phrase most of these its own way ("To work, it needs one input",
+    "a behavior called", "a piece of text"), which taught the reader a fresh
+    vocabulary per file. These tests stop the old phrasings creeping back.
+    """
+
+    def test_function_definition_says_define_inputs_answer_then_lead_in(self):
+        out = go(
+            """
+            package main
+            func greet(name string) int {
+            \treturn 42
+            }
+            """
+        )
+        self.assertIn("Define a set of instructions called 'greet'.", out)
+        self.assertIn("To use it, you give it 'name' (some text).", out)
+        self.assertIn("When it finishes, it hands back a whole number.", out)
+        self.assertIn("Here is what it does:", out)
+        self.assertNotIn("it needs one input", out)
+        self.assertNotIn("a piece of text", out)
+
+    def test_two_and_three_inputs_are_listed_as_prose(self):
+        out = go(
+            """
+            package main
+            func two(a int, b string) {
+            }
+            func three(a string, b int, c bool) {
+            }
+            """
+        )
+        self.assertIn(
+            "To use it, you give it 'a' (a whole number) and 'b' (some text).", out
+        )
+        self.assertIn(
+            "To use it, you give it 'a' (some text), 'b' (a whole number) and "
+            "'c' (a true/false value).",
+            out,
+        )
+
+    def test_function_taking_nothing_says_it_needs_nothing_to_start(self):
+        out = go("package main\nfunc tick() {\n\tn++\n}")
+        self.assertIn(
+            "Define a set of instructions called 'tick'. It needs nothing to "
+            "start. Here is what it does:",
+            out,
+        )
+
+    def test_method_is_an_ability_of_the_blueprints_lowercase_noun(self):
+        out = go(
+            """
+            package main
+            type Cart struct {
+            \tTotal float64
+            }
+            func (c Cart) Label(prefix string) string {
+            \treturn prefix
+            }
+            """
+        )
+        self.assertIn("Define a blueprint called 'Cart' for making carts.", out)
+        self.assertIn("Give every cart an ability called 'Label'.", out)
+        self.assertIn("To use it, you give it 'prefix' (some text).", out)
+        self.assertIn(
+            "Inside these steps, 'c' means the particular cart being used.", out
+        )
+        self.assertIn("When it finishes, it hands back some text.", out)
+        self.assertIn("Here is what it does:", out)
+        # a method is never an "action", a "behavior" or "a set of instructions"
+        self.assertNotIn("behavior", out)
+        self.assertNotIn("an action called", out)
+        self.assertNotIn("a set of instructions called 'Label'", out)
+
+    def test_pointer_receiver_method_uses_the_same_ability_wording(self):
+        out = go("package main\nfunc (c *Cart) Reset() {\n\tc.Total = 0\n}")
+        self.assertIn("Give every cart an ability called 'Reset'.", out)
+        self.assertIn(
+            "Inside these steps, 'c' means the particular cart being used.", out
+        )
+
+    def test_using_a_method_calls_it_an_ability_too(self):
+        out = go("package main\nfunc main() {\n\tcart.Add(item, 2)\n}")
+        self.assertIn(
+            "Have 'cart' use its 'Add' ability, giving it the value of 'item' "
+            "and 2.",
+            out,
+        )
+        self.assertNotIn("behavior", out)
+
+    def test_range_loop_skeleton_is_the_shared_one(self):
+        out = go(
+            """
+            package main
+            func main() {
+            \tfor _, item := range items {
+            \t\tfmt.Println(item)
+            \t}
+            }
+            """
+        )
+        self.assertIn(
+            "Go through 'items' one item at a time; call each one 'item' and do "
+            "the following:",
+            out,
+        )
+        self.assertNotIn("calling each item", out)
+        self.assertNotIn("marks the current item", out)
+
+    def test_adding_into_a_value_says_increase_not_change_to_itself_plus(self):
+        out = go(
+            """
+            package main
+            func main() {
+            \ttotal = total + price
+            \ttotal += price
+            \tcount = count - 1
+            \tcount -= 1
+            \tc.Total = c.Total + p.Price
+            \tname = name + "!"
+            }
+            """
+        )
+        self.assertIn("Increase 'total' by 'price'.", out)
+        self.assertIn("Decrease 'count' by 1.", out)
+        self.assertIn("Increase 'c.Total' by 'p.Price'.", out)
+        self.assertIn('Add "!" onto the end of \'name\'.', out)
+        # the banned restatement, in either of its two spellings
+        self.assertNotIn("Change 'total' to 'total' plus", out)
+        self.assertNotIn("Change 'count' to 'count' minus", out)
+        self.assertNotIn("by the value of 'price'", out)
+
+    def test_multiplying_into_a_value_keeps_its_own_wording(self):
+        out = go("package main\nfunc main() {\n\ttotal *= 2\n\tn = n * 3\n}")
+        self.assertIn("Multiply 'total' by 2.", out)
+        self.assertIn("Change 'n' to 'n' times 3.", out)
+
+    def test_break_out_of_a_loop_and_break_out_of_a_switch_differ(self):
+        out = go(
+            """
+            package main
+            func main() {
+            \tswitch grade {
+            \tcase 1:
+            \t\tbreak
+            \tdefault:
+            \t\tfor {
+            \t\t\tbreak
+            \t\t}
+            \t}
+            }
+            """
+        )
+        self.assertIn("Stop here and leave this set of cases.", out)
+        self.assertIn(
+            "Stop repeating right here and move on to whatever comes after this "
+            "repeating block.",
+            out,
+        )
+
+    def test_break_out_of_a_select_leaves_the_set_of_cases(self):
+        out = go(
+            """
+            package main
+            func main() {
+            \tselect {
+            \tcase <-done:
+            \t\tbreak
+            \t}
+            }
+            """
+        )
+        self.assertIn("Stop here and leave this set of cases.", out)
+        self.assertNotIn("Stop repeating right here", out)
+
+    def test_continue_and_return_use_the_shared_sentences(self):
+        out = go(
+            """
+            package main
+            func pick(xs []int) int {
+            \tfor _, x := range xs {
+            \t\tif x < 0 {
+            \t\t\tcontinue
+            \t\t}
+            \t}
+            \treturn 42
+            }
+            """
+        )
+        self.assertIn("Skip the rest of this round and start the next round.", out)
+        self.assertIn("Hand back 42 as the answer.", out)
+
+    def test_no_piece_of_text_anywhere_in_a_broad_program(self):
+        out = go(
+            """
+            package main
+            type Note struct {
+            \tBody string
+            }
+            func (n Note) Show(prefix string) (string, error) {
+            \tvar out string
+            \tlabels := []string{"a"}
+            \tfor _, l := range labels {
+            \t\tout += l
+            \t}
+            \treturn fmt.Sprintf("%s", out), nil
+            }
+            """
+        )
+        self.assertNotIn("piece of text", out)
+        self.assertIn("some text", out)
 
 
 if __name__ == "__main__":

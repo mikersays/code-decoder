@@ -47,7 +47,7 @@ def _humanize_class(name: str) -> str:
 # Built-in classes whose bare name is jargon ("string", "array", "hash").
 # (phrase for an empty one, phrase for a filled-in one).
 _BUILTIN_NEW = {
-    "String": ("empty piece of text", "piece of text"),
+    "String": ("empty text value", "text value"),
     "Hash": ("empty lookup table", "lookup table"),
     "Array": ("empty list", "list"),
     "Set": ("empty collection that ignores duplicates",
@@ -57,6 +57,37 @@ _BUILTIN_NEW = {
     "Struct": ("group of named details", "group of named details"),
     "Time": ("moment in time", "moment in time"),
 }
+
+
+_ATTR_LINE = re.compile(r"^attr_(?:accessor|reader|writer)\b")
+_IVAR_STORE = re.compile(r"^@\w+\s*(?:\|\||[-+*/%]|)=[^=]")
+_CLASS_HEAD = re.compile(r"^class\s+([A-Z][\w:]*)")
+
+
+def _classes_with_details(text: str) -> set:
+    """Names of the classes whose bodies keep track of details of their own —
+    an `attr_…` line, or a value stored on the object itself. Only used to pick
+    between two wordings for the blueprint sentence, so a rough answer (from
+    the file's own indentation) is good enough, and it stays one cheap pass."""
+    found, open_classes = set(), []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        indent = len(raw) - len(raw.rstrip("\n").lstrip())
+        head = _CLASS_HEAD.match(line)
+        if head:
+            if not re.search(r";\s*end\s*$", line):
+                open_classes.append((indent, head.group(1)))
+            continue
+        if not open_classes:
+            continue
+        if line.startswith("end") and indent <= open_classes[-1][0]:
+            open_classes.pop()
+            continue
+        if _ATTR_LINE.match(line) or _IVAR_STORE.match(line):
+            found.add(open_classes[-1][1])
+    return found
 
 
 def _pluralize(noun: str) -> str:
@@ -369,7 +400,7 @@ class RubyTranslator(Translator):
         exp = self.new_explanation()
         try:
             text = code if isinstance(code, str) else str(code)
-            walker = _Walker(exp)
+            walker = _Walker(exp, _classes_with_details(text))
             # Lines collected while a (, [ or { literal is still open. The
             # balance is carried along rather than recomputed over the whole
             # buffer each line, which would be quadratic on a long list; the
@@ -417,8 +448,11 @@ class RubyTranslator(Translator):
 class _Walker:
     """Consumes Ruby lines one at a time, tracking nesting with a stack."""
 
-    def __init__(self, exp):
+    def __init__(self, exp, detailed_classes=()):
         self.exp = exp
+        # classes that keep track of details of their own, so the blueprint
+        # sentence can promise "Each one keeps track of:" only when true
+        self.detailed_classes = set(detailed_classes)
         self.stack = []  # frames: (kind, data) — kind in def/class/if/do/case/when/…
         self.known = set()  # variable names already introduced
         # names we have already described as a list / a lookup table, so
@@ -438,6 +472,16 @@ class _Walker:
         for kind, data in reversed(self.stack):
             if kind == "class":
                 return _humanize_class(data)
+        return None
+
+    def _method_owner(self):
+        """Name of the blueprint whose body this line sits directly inside, so
+        a `def` there is an ability of that blueprint rather than a standalone
+        set of instructions. None when it is not written straight in a class."""
+        if self.stack:
+            kind, data = self.stack[-1]
+            if kind == "class" and data:
+                return data
         return None
 
     def _in_def(self):
@@ -733,7 +777,12 @@ class _Walker:
                     f" (each one is a special kind of {quote(parent)} and can do "
                     f"everything {_a(_humanize_class(parent))} can)"
                 )
-            self.exp.add(depth, text + f":{note}")
+            lead = (
+                "Each one keeps track of:"
+                if name in self.detailed_classes
+                else "It works like this:"
+            )
+            self.exp.add(depth, f"{text}. {lead}{note}")
             self.stack.append(("class", name))
             return True
         if kw in ("if", "unless"):
@@ -826,7 +875,7 @@ class _Walker:
                 self.exp.add(
                     depth,
                     f"Go through {self._expr(coll)} one item at a time; "
-                    f"for each one (call it {quote(var)}):{note}",
+                    f"call each one {quote(var)} and do the following:{note}",
                 )
             self.known.add(var)
             self.stack.append(("for", None))
@@ -865,17 +914,23 @@ class _Walker:
                 "anything first"
             )
 
+        # inside a blueprint these are its abilities; a bare `module_function`
+        # marker outside one is talking about plain sets of instructions
+        many, one = (
+            ("the abilities below are", "The next ability is")
+            if noun
+            else ("the sets of instructions below are", "The next set of instructions is")
+        )
         if not rest:
             self.exp.add(
                 self.depth,
-                f"From here on, the sets of instructions below are "
-                f"{clause('them')}.{note}",
+                f"From here on, {many} {clause('them')}.{note}",
             )
             return True
         if rest.startswith("def "):
             self.exp.add(
                 self.depth,
-                f"The next set of instructions is {clause('it')}.{note}",
+                f"{one} {clause('it')}.{note}",
             )
             self.feed(rest)
             return True
@@ -927,16 +982,32 @@ class _Walker:
         self.exp.add(self.depth, text + f". It adds no steps of its own.{note}")
         return True
 
+    def _def_lead(self, name, on_self) -> str:
+        """The opening sentence for a `def`. A def written straight inside a
+        blueprint is an ability of the things it makes; anywhere else it is a
+        standalone set of instructions."""
+        owner = self._method_owner()
+        if owner is None:
+            return f"Define a set of instructions called {quote(name)}"
+        if on_self:
+            return (
+                f"Give the blueprint {quote(owner)} itself an ability "
+                f"called {quote(name)}"
+            )
+        return (
+            f"Give every {_humanize_class(owner)} an ability called {quote(name)}"
+        )
+
     def _emit_def(self, code, note) -> bool:
         # endless method: def double(n) = n * 2
         m = re.match(
-            r"^def\s+(?:self\.)?(%s)\s*(?:\(([^)]*)\))?\s*=\s*(.+)$" % _IDENT, code
+            r"^def\s+(self\.)?(%s)\s*(?:\(([^)]*)\))?\s*=\s*(.+)$" % _IDENT, code
         )
         if m:
+            lead = self._def_lead(m.group(2), m.group(1))
             self.exp.add(
                 self.depth,
-                f"Define a set of instructions called {quote(m.group(1))} that "
-                f"simply hands back {self._expr(m.group(3))}.{note}",
+                f"{lead} that simply hands back {self._expr(m.group(4))}.{note}",
             )
             return True
         m = re.match(
@@ -968,15 +1039,14 @@ class _Walker:
                 text += f". Creating one needs {_join(descs)}"
             self.exp.add(self.depth, text + f". The setup steps are:{note}")
         else:
-            text = f"Define a set of instructions called {quote(name)}"
+            text = self._def_lead(name, m.group(1)) + "."
             if descs:
-                word = "one input" if len(descs) == 1 else f"{len(descs)} inputs"
-                text += f", which needs {word}: {_join(descs)}"
-            if m.group(1) and noun is not None:
-                text += " (the blueprint itself carries these out, not any single one)"
+                text += f" To use it, you give it {_join(descs)}."
+            else:
+                text += " It needs nothing to start."
             if name.endswith("?"):
-                text += ". These instructions answer a yes-or-no question"
-            self.exp.add(self.depth, text + f". Here is what it does:{note}")
+                text += " These instructions answer a yes-or-no question."
+            self.exp.add(self.depth, text + f" Here is what it does:{note}")
         self.stack.append(("def", name))
         return True
 
@@ -1036,8 +1106,9 @@ class _Walker:
         subject = self._expr(recv)
         if meth == "each_with_index" and len(vars_) == 2:
             return (
-                f"Go through {subject} one item at a time; call each item {quote(vars_[0])} "
-                f"and its position number {quote(vars_[1])} (counting from 0), then:"
+                f"Go through {subject} one item at a time; call each one {quote(vars_[0])} "
+                f"and its position number {quote(vars_[1])} (counting from 0), "
+                f"and do the following:"
             )
         if meth in ("each", "each_pair") and len(vars_) == 2:
             if meth == "each" and self._is_list(recv):
@@ -1047,18 +1118,20 @@ class _Walker:
                 return (
                     f"Go through {subject} one item at a time; each item is a pair "
                     f"— call its first part {quote(vars_[0])} and its second part "
-                    f"{quote(vars_[1])}, then:"
+                    f"{quote(vars_[1])} — and do the following:"
                 )
             return (
-                f"Go through {subject} one entry at a time; for each one, call the label "
-                f"{quote(vars_[0])} and its matched value {quote(vars_[1])}, then:"
+                f"Go through {subject} one entry at a time; call each label "
+                f"{quote(vars_[0])} and its matched value {quote(vars_[1])}, "
+                f"and do the following:"
             )
         if meth in ("each", "each_pair"):
-            called = f" (call it {quote(vars_[0])})" if vars_ else ""
-            return (
-                f"Go through {subject} one item at a time; for each one{called}, "
-                f"do the following:"
-            )
+            if vars_:
+                return (
+                    f"Go through {subject} one item at a time; call each one "
+                    f"{quote(vars_[0])} and do the following:"
+                )
+            return f"Go through {subject} one item at a time and do the following:"
         if meth in ("map", "collect"):
             called = f" (call it {quote(vars_[0])})" if vars_ else ""
             return (
@@ -1180,7 +1253,10 @@ class _Walker:
         if m:
             return f"Hand back {self._expr(m.group(1))} as the answer."
         if masked == "break":
-            return "Stop repeating right here and move on past this part."
+            return (
+                "Stop repeating right here and move on to whatever comes after "
+                "this repeating block."
+            )
         if masked == "next":
             return "Skip the rest of this round and start the next round."
         if masked in ("exit", "exit!"):
@@ -1404,10 +1480,8 @@ class _Walker:
                 target = code[:pos].strip()
                 value = code[pos + len(op) :].strip()
                 if self._TARGET_PART.match(_mask(target)) and value:
-                    if op == "+=" and value == "1":
-                        return f"Increase {self._target(target)} by 1."
-                    if op == "-=" and value == "1":
-                        return f"Decrease {self._target(target)} by 1."
+                    if op in ("+=", "-="):
+                        return self._grow_sentence(target, op[0], value)
                     return verb.format(t=self._target(target), v=self._expr(value))
         pos = _find_top(masked, "||=")
         if pos > 0:
@@ -1481,12 +1555,48 @@ class _Walker:
             return f"the entry labeled {self._expr(key)} in {base}"
         return quote(target)
 
+    def _grow_sentence(self, target, op, added):
+        """One verb for a value that grows into itself, whichever way the code
+        writes it (`total += x`, `total = total + x`). Text and lists are not
+        'increased' — they get something stuck on the end."""
+        added = added.strip()
+        masked_a = _mask(added)
+        tacked_on = _STR_LIT.match(masked_a) or (
+            masked_a.startswith("[") and masked_a.endswith("]")
+        )
+        if op == "+" and (tacked_on or self.kinds.get(target.strip()) == "list"):
+            return f"Add {self._expr(added)} onto the end of {self._target(target)}."
+        verb = "Increase" if op == "+" else "Decrease"
+        return f"{verb} {self._target(target)} by {self._expr(added)}."
+
+    def _accumulation(self, target, value, masked_v):
+        """`total = total + price` restates the code; what it *means* is
+        'Increase total by price'. Only the very first top-level + or - can be
+        read this way, and only a `+` may be followed by more of them:
+        `total - a + b` is not 'decrease total by a plus b'."""
+        for i, ch in _scan(masked_v):
+            if ch not in "+-":
+                continue
+            if masked_v[i + 1 : i + 2] in ("=", ">"):
+                return None
+            left, added = value[:i].strip(), value[i + 1 :].strip()
+            if left != target.strip() or not added:
+                return None
+            if ch == "-" and any(c in "+-" for _, c in _scan(_mask(added))):
+                return None
+            return self._grow_sentence(target, ch, added)
+        return None
+
     def _plain_assignment(self, target, value):
         masked_v = _mask(value)
         is_ivar = re.fullmatch(r"@\w+", target) is not None
         is_new = re.fullmatch(_IDENT, target) is not None and target not in self.known
         if re.fullmatch(_IDENT, target):
             self.known.add(target)
+        if not is_new:
+            grew = self._accumulation(target, value, masked_v)
+            if grew:
+                return grew
 
         # keyboard input
         if re.match(r"^gets(\.chomp)?(\.to_[isf])?$", value):
@@ -2218,7 +2328,7 @@ class _Walker:
             nouns = {
                 "Array": "a list",
                 "Hash": "a lookup table",
-                "String": "a piece of text",
+                "String": "some text",
                 "Integer": "a whole number",
                 "Float": "a number with decimals",
                 "Numeric": "a number",

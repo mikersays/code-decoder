@@ -352,17 +352,24 @@ def _a(noun: str) -> str:
 _TYPE_WORDS = {
     "int": "a whole number",
     "integer": "a whole number",
-    "float": "a number (it can have decimals)",
-    "double": "a number (it can have decimals)",
-    "string": "a piece of text",
+    "float": "a number with decimals",
+    "double": "a number with decimals",
+    "string": "some text",
     "bool": "a true/false value",
     "boolean": "a true/false value",
-    "array": "a list (or lookup table)",
+    # a PHP array is both at once, and the declaration never says which
+    "array": "a list or lookup table",
     "void": "nothing",
     "mixed": "a value of any kind",
     "callable": "a set of instructions",
     "object": "an object",
 }
+
+# words that can sit where a value's kind sits without naming a kind of value
+# (promoted properties: `function __construct(private $name)`)
+_NOT_A_KIND = frozenset(
+    {"public", "private", "protected", "readonly", "var", "static", "final"}
+)
 
 # well-known superglobals, described instead of quoted
 _SUPERGLOBALS = {
@@ -778,6 +785,25 @@ def _accumulates_safely(op: str, rest: str) -> bool:
     return all(o in allowed for o in _top_ops(rest))
 
 
+def _accumulate_sentence(target: str, holder: str, right: str) -> str | None:
+    """``$t = $t + 1`` said as growing or shrinking a value, not restating it.
+
+    ``holder`` is the plain source text of the value on the left, so the same
+    wording covers ``$total`` and ``$this->total``.
+    """
+    m = re.match(rf"^{re.escape(holder)}\s*([+\-*/.])\s*(.+)$", right.strip())
+    if not m or not _accumulates_safely(m.group(1), m.group(2).strip()):
+        return None
+    v = _value_phrase(m.group(2))
+    return {
+        "+": f"Increase {target} by {v}.",
+        "-": f"Decrease {target} by {v}.",
+        "*": f"Multiply {target} by {v}.",
+        "/": f"Divide {target} by {v}.",
+        ".": f"Add {v} onto the end of the text in {target}.",
+    }[m.group(1)]
+
+
 def _grouped_value(piece: str, d: int) -> str:
     """Describe one part of a calculation, keeping any grouping visible.
 
@@ -988,10 +1014,10 @@ def _call_value(target: str, argstr: str, d: int) -> str:
         filled = _fill_format(args[0], args[1:])
         if filled is not None:
             return (
-                f'a piece of text that reads "{filled}", where each part in '
+                f'some text that reads "{filled}", where each part in '
                 "[square brackets] is filled in with that value"
             )
-        return f"a piece of text built from the pattern {_value(args[0], d + 1)}"
+        return f"some text built from the pattern {_value(args[0], d + 1)}"
     if target == "readline" or target == "fgets":
         return "whatever the person at the keyboard types in"
     if target == "json_encode" and n >= 1:
@@ -1427,6 +1453,40 @@ def _join_continuations(code: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# which blueprints list values of their own
+# ---------------------------------------------------------------------------
+
+_CLASS_OPEN_RE = re.compile(r"^(?:final\s+|abstract\s+|readonly\s+)*class\s+(\w+)\b")
+_FIELD_LINE_RE = re.compile(
+    r"^(?:(?:public|private|protected)\s+)?const\s+\w+\s*="
+    # a `static` value belongs to the blueprint, not to each one made from it
+    r"|^(?:public|private|protected|var)\s+(?!static\b)(?:\??[\w\\|]+\s+)?\$\w+"
+)
+
+
+def _classes_with_fields(text: str) -> set[str]:
+    """Names of the classes whose body declares values of its own.
+
+    The heading of a blueprint is written before its body is read, and it
+    should only promise "Each one keeps track of:" when something to keep
+    track of really does follow, so the bodies are looked over once up front.
+    """
+    found: set[str] = set()
+    stack: list[tuple[int, str]] = []
+    for depth, line in iter_code_lines(text):
+        code = line.strip()
+        while stack and stack[-1][0] >= depth:
+            stack.pop()
+        m = _CLASS_OPEN_RE.match(code)
+        if m:
+            stack.append((depth, m.group(1)))
+            continue
+        if stack and _FIELD_LINE_RE.match(code):
+            found.add(stack[-1][1])
+    return found
+
+
+# ---------------------------------------------------------------------------
 # the translator
 # ---------------------------------------------------------------------------
 
@@ -1443,6 +1503,9 @@ class _State:
         # inside one is not mistaken for a change to a same-named value
         # elsewhere: (body depth, outer known names, outer shapes)
         self.saved: list[tuple[int, set[str], dict[str, str]]] = []
+        # names of blueprints whose body really does list values to keep track
+        # of, so the heading only promises a list when one follows
+        self.with_fields: set[str] = set()
 
     def class_noun(self, depth: int) -> str | None:
         for d in range(depth, -1, -1):
@@ -1497,6 +1560,10 @@ class PhpTranslator(Translator):
             except Exception:  # pragma: no cover - defensive
                 pass
         state = _State()
+        try:
+            state.with_fields = _classes_with_fields(text)
+        except Exception:  # pragma: no cover - defensive
+            pass
         for depth, line in iter_code_lines(text):
             try:
                 self._handle_line(exp, depth, line, state)
@@ -1653,7 +1720,9 @@ class PhpTranslator(Translator):
                     f" (each one is a special kind of {quote(parent)} and can do "
                     f"everything {_a(_humanize_class(parent))} can)"
                 )
-            return text + ":", f"class:{name}"
+            if name in state.with_fields:
+                return text + ". Each one keeps track of:", f"class:{name}"
+            return text + ". It works like this:", f"class:{name}"
 
         m = re.match(r"^interface\s+(\w+)[\w\\,\s]*\{?$", code)
         if m:
@@ -1692,7 +1761,7 @@ class PhpTranslator(Translator):
                 head = got[0].rstrip()
                 if steps:
                     return f"{head} {steps[0].upper()}{steps[1:]}.", got[1]
-                return f"{head.rstrip(':')} — but there are no steps inside.", got[1]
+                return f"{head} nothing — there are no steps inside.", got[1]
             return got
 
         # ---- control flow ----------------------------------------------
@@ -1783,13 +1852,10 @@ class PhpTranslator(Translator):
         if code == "break" or re.match(r"^break\s+\d+$", code):
             near = state.nearest(depth, ("switch", "loop"))
             if near == "switch":
-                return (
-                    "This case is finished — skip past the rest of the choices.",
-                    "block",
-                )
+                return ("Stop here and leave this set of cases.", "block")
             return (
-                "Stop this repetition right here and move on to whatever "
-                "comes after it.",
+                "Stop repeating right here and move on to whatever comes "
+                "after this repeating block.",
                 "block",
             )
         if code == "continue" or re.match(r"^continue\s+\d+$", code):
@@ -2019,7 +2085,9 @@ class PhpTranslator(Translator):
         if noun and name == "__construct":
             text = f"Explain how each new {noun} is set up the moment it is created"
             if needs:
-                text += needs.replace(". To work, it needs", ". Creating one needs", 1)
+                text += needs.replace(
+                    ". To use it, you give it", ". To make one, you give it", 1
+                )
             return text + ". The setup steps are:", "function"
         if noun and name == "__toString":
             return (
@@ -2028,12 +2096,12 @@ class PhpTranslator(Translator):
                 "function",
             )
         if noun:
-            text = f"Give every {noun} a set of instructions called {quote(name)}{needs}{gives}"
+            text = f"Give every {noun} an ability called {quote(name)}"
             if private:
                 text += f" (only the {noun}'s own code may use it)"
             if static:
                 text += f" (the blueprint itself carries these out, not any single {noun})"
-            return text + ". Here is what it does:", "function"
+            return text + f"{needs}{gives}. Here is what it does:", "function"
         return (
             f"Define a set of instructions called {quote(name)}{needs}{gives}. "
             "Here is what it does:",
@@ -2044,30 +2112,38 @@ class PhpTranslator(Translator):
         params = _args_of(params_str)
         state.last_params = []
         if not params:
-            return ""
+            return ". It needs nothing to start"
         descs = []
         for p in params:
             pm = re.match(
-                r"^(?:\??[\w\\|]+\s+)?(&)?(\.\.\.)?\$(\w+)(?:\s*=\s*(.+))?$",
+                r"^(\??[\w\\|]+\s+)?(&)?(\.\.\.)?\$(\w+)(?:\s*=\s*(.+))?$",
                 p.strip(),
             )
             if not pm:
                 descs.append(f"`{p}`")
                 continue
-            byref, spread, pname, default = pm.groups()
+            kind, byref, spread, pname, default = pm.groups()
             state.known.add(pname)
             state.last_params.append(pname)
-            desc = quote(pname)
+            # the declared kind of value, when the programmer wrote one down.
+            # A spread input collects many values, so its declared kind
+            # describes each one, not the collection — saying it here would
+            # name the wrong thing, so it is left out.
+            named_kind = bool(kind) and kind.strip().lower() not in _NOT_A_KIND
+            words = _type_words(kind) if named_kind and not spread else ""
+            extra = ""
             if default:
-                desc += f" (if no value is given, it starts as {_value(default)})"
+                extra = f"if no value is given, it starts as {_value(default)}"
             elif spread:
-                desc += " (which collects any number of extra inputs)"
+                extra = "which collects any number of extra inputs"
             elif byref:
-                desc += " (handed over directly, so changes to it stick)"
+                extra = "handed over directly, so changes to it stick"
+            inside = ", and ".join(bit for bit in (words, extra) if bit)
+            desc = quote(pname) + (f" ({inside})" if inside else "")
             descs.append(desc)
         if len(descs) == 1:
-            return f". To work, it needs one input: {descs[0]}"
-        return f". To work, it needs {len(descs)} inputs: {_join(descs)}"
+            return f". To use it, you give it {descs[0]}"
+        return f". To use it, you give it {_join(descs)}"
 
     @staticmethod
     def _returns_prose(rest: str) -> str:
@@ -2076,7 +2152,7 @@ class PhpTranslator(Translator):
             return ""
         t = m.group(1)
         if t.lstrip("?").lower() == "void":
-            return ""
+            return ". It hands nothing back"
         return f". When it finishes, it hands back {_type_words(t)}"
 
     # ------------------------------------------------------------------
@@ -2105,7 +2181,7 @@ class PhpTranslator(Translator):
             return header
         sentence = header[0].strip()
         head = re.sub(r"\bthe following\b", "this", sentence).rstrip(":").rstrip()
-        cut = re.search(r",?\s*(?:then\s+)?do this$", head)
+        cut = re.search(r",?\s*(?:and\s+|then\s+)?do this$", head)
         if cut:
             head, joiner = head[: cut.start()], ": "
         else:
@@ -2146,14 +2222,14 @@ class PhpTranslator(Translator):
         if key:
             state.known.add(key)
             return (
-                f"Go through {subj} one entry at a time; for each one, call "
-                f"the label {quote(key)} and its paired value {quote(val)}, "
-                "then do the following:",
+                f"Go through {subj} one entry at a time; call each label "
+                f"{quote(key)} and its paired value {quote(val)}, "
+                "and do the following:",
                 "loop",
             )
         return (
-            f"Go through {subj} one item at a time; for each one "
-            f"(call it {quote(val)}), do the following:",
+            f"Go through {subj} one item at a time; call each one "
+            f"{quote(val)} and do the following:",
             "loop",
         )
 
@@ -2383,6 +2459,11 @@ class PhpTranslator(Translator):
                     f"{quote(prop)}.",
                     "block",
                 )
+            grow = _accumulate_sentence(
+                f"this object's own {quote(prop)}", left, right
+            )
+            if grow:
+                return grow, "block"
             return (
                 f"Set this object's own {quote(prop)} to {_value_phrase(right)}.",
                 "block",
@@ -2398,23 +2479,12 @@ class PhpTranslator(Translator):
         is_new = name not in state.known
         state.known.add(name)
 
-        # $x = $x + n  and friends read better as grow/shrink sentences
-        m = re.match(r"^\$(\w+)\s*([+\-*/.])\s*(.+)$", right)
-        if (
-            m
-            and m.group(1) == name
-            and not is_new
-            and _accumulates_safely(m.group(2), m.group(3).strip())
-        ):
-            v = _value_phrase(m.group(3))
-            verb = {
-                "+": f"Increase {quote(name)} by {v}.",
-                "-": f"Decrease {quote(name)} by {v}.",
-                "*": f"Multiply {quote(name)} by {v}.",
-                "/": f"Divide {quote(name)} by {v}.",
-                ".": f"Add {v} onto the end of the text in {quote(name)}.",
-            }[m.group(2)]
-            return verb, "block"
+        # $x = $x + n  and friends read better as grow/shrink sentences. The
+        # value is plainly already there — it is being added to — so this wins
+        # even when the walker has not seen the name before.
+        grow = _accumulate_sentence(quote(name), left, right)
+        if grow:
+            return grow, "block"
 
         # friendlier creation sentences for common shapes
         if right.startswith("[") and _mask(right).endswith("]"):

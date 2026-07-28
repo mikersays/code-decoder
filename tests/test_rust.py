@@ -71,7 +71,7 @@ class TestRustBasics(unittest.TestCase):
         out = rust("fn add(a: i32, b: i32) -> i32 {\n    a + b\n}")
         low = out.lower()
         self.assertIn("set of instructions called 'add'", low)
-        self.assertIn("needs 2 inputs", low)
+        self.assertIn("to use it, you give it 'a' (a whole number) and 'b' (a whole number)", low)
         self.assertIn("'a' (a whole number)", low)
         self.assertIn("hands back a whole number", low)
         self.assertIn("'a' plus 'b'", low)
@@ -88,7 +88,7 @@ class TestRustBasics(unittest.TestCase):
         out = rust('fn main() {\n    let msg = format!("Hi {}", name);\n}')
         low = out.lower()
         self.assertIn("create a value called 'msg'", low)
-        self.assertIn('a piece of text that reads "hi [name]"', low)
+        self.assertIn('some text that reads "hi [name]"', low)
 
     def test_for_over_collection(self):
         out = rust(
@@ -102,7 +102,7 @@ class TestRustBasics(unittest.TestCase):
         )
         low = out.lower()
         self.assertIn("go through 'guests' one item at a time", low)
-        self.assertIn("calling each item 'guest'", low)
+        self.assertIn("call each one 'guest' and do the following:", low)
 
     def test_for_over_exclusive_range(self):
         out = rust("fn main() {\n    for i in 0..5 {\n        println!(\"{i}\");\n    }\n}")
@@ -138,8 +138,12 @@ class TestRustBasics(unittest.TestCase):
         )
         low = out.lower()
         self.assertIn("repeat the following forever, until told to stop", low)
-        self.assertIn("stop this repetition right here", low)
-        self.assertIn("skip the rest of this round", low)
+        self.assertIn(
+            "stop repeating right here and move on to whatever comes after "
+            "this repeating block",
+            low,
+        )
+        self.assertIn("skip the rest of this round and start the next round", low)
 
     def test_comments_become_programmer_notes(self):
         out = rust("// pick the warmest day\nfn main() {\n    let temp = 31; // in Celsius\n}")
@@ -183,7 +187,8 @@ class TestRustTypesAndData(unittest.TestCase):
         )
         low = out.lower()
         self.assertIn("every 'circle' knows how to do", low)
-        self.assertIn("give every 'circle' a behavior called 'area'", low)
+        self.assertIn("give every circle an ability called 'area'", low)
+        self.assertNotIn("behavior", low)
         self.assertIn("'self' means the particular circle", low)
         self.assertIn("hands back a decimal number", low)
 
@@ -599,7 +604,7 @@ class TestRustRegressions(unittest.TestCase):
             "}"
         )
         low = out.lower()
-        self.assertIn("hand back a piece of text that reads", low)
+        self.assertIn("hand back some text that reads", low)
         self.assertIn("hi, i am [self.name]", low)
         self.assertNotIn("ready-made shortcut called 'format!'", low)
 
@@ -677,7 +682,10 @@ class TestRustReadabilityRound2(unittest.TestCase):
     def test_empty_function_says_it_does_nothing(self):
         out = rust("fn ping() {}\nfn main() {}")
         low = out.lower()
-        self.assertIn("called 'ping'. it does nothing at all.", low)
+        self.assertIn(
+            "called 'ping'. it needs nothing to start. it does nothing at all.",
+            low,
+        )
         self.assertIn("starting point of the program — it does nothing at all", low)
 
     def test_struct_value_in_a_return_keeps_the_error_meaning(self):
@@ -871,7 +879,7 @@ class TestRustReadabilityRound2(unittest.TestCase):
             low,
         )
         self.assertNotIn("`!t.done`", low)
-        self.assertNotIn("do its 'count' behavior", low)
+        self.assertNotIn("use its 'count' ability", low)
 
     def test_entry_or_insert_reads_as_a_lookup_table_slot(self):
         out = rust(
@@ -950,6 +958,161 @@ class TestRustReadabilityRound2(unittest.TestCase):
         out = translate(code, language="rust")
         self.assertLess(time.perf_counter() - start, 3.0)
         self.assertIn("hand back 0 as the answer of these steps", out.lower())
+
+
+class TestRustSharedVoice(unittest.TestCase):
+    """The project-wide glossary: every language words these ideas the same.
+
+    These assertions exist to stop the Rust translator drifting back to its
+    own private phrasings for ideas that all ten languages share.
+    """
+
+    def test_function_definition_says_what_you_give_it(self):
+        out = rust(
+            """
+            fn greet(name: &str) {
+                println!("{name}");
+            }
+            fn pay(a: u32, b: &str) -> u32 {
+                a
+            }
+            fn mix(a: &str, b: u32, c: Thing) {
+                println!("x");
+            }
+            """
+        )
+        low = out.lower()
+        self.assertIn("define a set of instructions called 'greet'.", low)
+        self.assertIn("to use it, you give it 'name' (some text).", low)
+        self.assertIn(
+            "to use it, you give it 'a' (a whole number) and 'b' (some text).",
+            low,
+        )
+        self.assertIn(
+            "to use it, you give it 'a' (some text), 'b' (a whole number) "
+            "and 'c' (a 'thing').",
+            low,
+        )
+        self.assertIn("when it finishes, it hands back a whole number.", low)
+        self.assertIn("here is what it does:", low)
+        # the old private wording must not come back
+        self.assertNotIn("to work, it needs", low)
+
+    def test_function_with_no_inputs_says_so(self):
+        out = rust("fn tick() {\n    println!(\"t\");\n}")
+        self.assertIn("It needs nothing to start.", out)
+
+    def test_method_definition_is_an_ability_of_one_thing(self):
+        out = rust(
+            """
+            struct Cart {
+                total: f64,
+            }
+
+            impl Cart {
+                fn label(&self, prefix: &str) -> String {
+                    String::new()
+                }
+            }
+            """
+        )
+        low = out.lower()
+        # the noun matches the blueprint sentence's own noun ("carts")
+        self.assertIn("blueprint called 'cart' for making carts.", low)
+        self.assertIn("give every cart an ability called 'label'.", low)
+        self.assertIn("to use it, you give it 'prefix' (some text).", low)
+        self.assertIn(
+            "inside these steps, 'self' means the particular cart being used.",
+            low,
+        )
+        for banned in ("behavior", "action called", "instructions called 'label'"):
+            self.assertNotIn(banned, low)
+
+    def test_blueprint_sentence_lists_what_each_one_keeps(self):
+        out = rust("struct Point {\n    x: i32,\n}")
+        self.assertIn(
+            "Define a blueprint called 'Point' for making points. "
+            "Each one keeps track of:",
+            out,
+        )
+
+    def test_loop_over_a_collection_keeps_the_shared_skeleton(self):
+        out = rust(
+            """
+            fn main() {
+                for item in items {
+                    println!("{item}");
+                }
+                for (i, v) in items.iter().enumerate() {
+                    println!("{i} {v}");
+                }
+            }
+            """
+        )
+        self.assertIn(
+            "Go through 'items' one item at a time; call each one 'item' "
+            "and do the following:",
+            out,
+        )
+        # the extra true clause is inserted, but the skeleton survives
+        self.assertIn("Go through 'items' one item at a time; count each ", out)
+        self.assertIn("call the item itself 'v', and do the following:", out)
+        self.assertNotIn("and for each one do the following", out)
+
+    def test_a_value_that_accumulates_into_itself(self):
+        out = rust(
+            """
+            fn main() {
+                total += price;
+                total = total + price;
+                total = total - price;
+                total -= price;
+                total = total + a + b;
+            }
+            """
+        )
+        self.assertEqual(out.count("Increase 'total' by 'price'."), 2)
+        self.assertEqual(out.count("Decrease 'total' by 'price'."), 2)
+        self.assertIn("Increase 'total' by 'a' plus 'b'.", out)
+        self.assertNotIn("Change 'total' to 'total' plus", out)
+        self.assertNotIn("Change 'total' to 'total' minus", out)
+
+    def test_repeated_subtraction_is_not_claimed_to_be_one_decrease(self):
+        # total - a - b is not "decrease by (a minus b)": stay literal instead.
+        out = rust("fn main() {\n    total = total - a - b;\n}")
+        self.assertIn("Change 'total' to 'total' minus 'a' minus 'b'.", out)
+        self.assertNotIn("Decrease 'total' by 'a' minus 'b'.", out)
+
+    def test_text_accumulation_reads_as_adding_onto_the_end(self):
+        out = rust(
+            'fn main() {\n    name = name + "!";\n    name += "?";\n}'
+        )
+        self.assertIn('Add "!" onto the end of \'name\'.', out)
+        self.assertIn('Add "?" onto the end of \'name\'.', out)
+
+    def test_leaving_a_loop_early_and_skipping_a_round(self):
+        out = rust(
+            """
+            fn main() {
+                loop {
+                    if done {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            """
+        )
+        self.assertIn(
+            "Stop repeating right here and move on to whatever comes after "
+            "this repeating block.",
+            out,
+        )
+        self.assertIn("Skip the rest of this round and start the next round.", out)
+
+    def test_handing_a_value_back(self):
+        out = rust("fn answer() -> i32 {\n    return 42;\n}")
+        self.assertIn("Hand back 42 as the answer.", out)
 
 
 if __name__ == "__main__":

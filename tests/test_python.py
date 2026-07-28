@@ -78,10 +78,27 @@ class TestPythonTranslator(unittest.TestCase):
             """
         )
         low = out.lower()
-        self.assertIn("a set of instructions called 'greet'", low)
-        self.assertIn("'name'", out)
-        self.assertIn("normally 2 if none is given", low)
+        self.assertIn("define a set of instructions called 'greet'.", low)
+        self.assertIn(
+            "to use it, you give it 'name' and 'times' "
+            "(normally 2 if none is given). here is what it does:",
+            low,
+        )
         self.assertIn("hand back 'name' as the answer", low)
+
+    def test_a_function_with_no_inputs_says_so_the_shared_way(self):
+        out = decode(
+            """
+            def ping():
+                return 1
+            """
+        )
+        low = out.lower()
+        self.assertIn(
+            "define a set of instructions called 'ping'. it needs nothing to "
+            "start. here is what it does:",
+            low,
+        )
 
     def test_class_with_init_and_method(self):
         out = decode(
@@ -95,10 +112,28 @@ class TestPythonTranslator(unittest.TestCase):
             """
         )
         low = out.lower()
-        self.assertIn("a blueprint called 'dog' for making dogs", low)
+        self.assertIn(
+            "define a blueprint called 'dog' for making dogs. it works like this:",
+            low,
+        )
         self.assertIn("when a new dog is created", low)
         self.assertIn("'name'", out)
         self.assertIn("ability called 'bark'", low)
+
+    def test_a_blueprint_that_lists_values_says_what_each_one_keeps(self):
+        out = decode(
+            """
+            class Point:
+                x: int
+                y: int = 0
+            """
+        )
+        low = out.lower()
+        self.assertIn(
+            "define a blueprint called 'point' for making points. "
+            "each one keeps track of:",
+            low,
+        )
 
     def test_try_except_finally(self):
         out = decode(
@@ -221,7 +256,7 @@ class TestPythonTranslator(unittest.TestCase):
         )
         low = out.lower()
         self.assertIn("waiting for it to finish first", low)
-        self.assertIn("go through the items in 'reader' one at a time", low)
+        self.assertIn("go through 'reader' one item at a time", low)
         self.assertIn("wait here for", low)
         self.assertNotIn("run this instruction", low)
 
@@ -259,7 +294,7 @@ class TestPythonTranslator(unittest.TestCase):
         )
         low = out.lower()
         self.assertIn("if 'x' is a whole number, then:", low)
-        self.assertIn("'y' is some text or a number", low)
+        self.assertIn("'y' is some text or a number with decimals", low)
         self.assertNotIn("isinstance", low)
 
     def test_any_and_all(self):
@@ -562,13 +597,15 @@ class TestPythonTranslator(unittest.TestCase):
             """
         )
         low = out.lower()
-        self.assertNotIn("the items in the items of", low)
+        # If the sorted() special case failed to fire, the general branch would
+        # describe the sorted list first and read "go through the items of ...".
+        self.assertNotIn("go through the items of 'names'", low)
         self.assertIn(
-            "go through the items in 'names', arranged in order, one at a time", low
+            "go through 'names', arranged in order, one item at a time", low
         )
         self.assertIn(
             "arranged in order by the value stored under the label \"priority\" "
-            "in each one, one at a time",
+            "in each one, one item at a time",
             low,
         )
         self.assertNotIn("unnamed set of instructions", low)
@@ -615,8 +652,39 @@ class TestPythonTranslator(unittest.TestCase):
         )
         low = out.lower()
         self.assertIn(
-            "give every cart an ability called 'label', which needs 'tag'. "
-            "when someone uses it, it does the following:",
+            "give every cart an ability called 'label'. "
+            "to use it, you give it 'tag'. here is what it does:",
+            low,
+        )
+        for word in ("action", "behavior", "a set of instructions called 'label'"):
+            self.assertNotIn(word, low)
+
+    def test_a_method_with_no_inputs_says_so_the_shared_way(self):
+        out = decode(
+            """
+            class Cart:
+                def label(self):
+                    return 1
+            """
+        )
+        low = out.lower()
+        self.assertIn(
+            "give every cart an ability called 'label'. it needs nothing to "
+            "start. here is what it does:",
+            low,
+        )
+
+    def test_looping_over_a_collection_uses_the_shared_skeleton(self):
+        out = decode(
+            """
+            for item in items:
+                print(item)
+            """
+        )
+        low = out.lower()
+        self.assertIn(
+            "go through 'items' one item at a time; call each one 'item' and "
+            "do the following:",
             low,
         )
 

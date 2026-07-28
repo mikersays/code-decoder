@@ -118,8 +118,9 @@ class TestJavaTranslator(unittest.TestCase):
             '}\n'
         )
         low = out.lower()
-        self.assertIn("go through the list 'titles' one item at a time", low)
-        self.assertIn("calling each one 'title'", low)
+        self.assertIn("go through 'titles' one item at a time", low)
+        self.assertIn("call each one 'title'", low)
+        self.assertIn("and do the following:", low)
 
     def test_while_loop_and_increase(self):
         out = decode(
@@ -148,11 +149,16 @@ class TestJavaTranslator(unittest.TestCase):
             """
         )
         low = out.lower()
-        self.assertIn("ability called 'getbalance'", low)
-        self.assertIn("it needs to be given 'owner'", low)
-        self.assertIn("hands back a number with decimals", low)
+        self.assertIn("give every bank an ability called 'getbalance'", low)
+        self.assertIn("to use it, you give it 'owner' (some text)", low)
+        self.assertIn("when it finishes, it hands back a number with decimals", low)
+        self.assertIn("here is what it does:", low)
         self.assertIn("hand back the value of 'balance' as the answer", low)
-        self.assertIn("gives nothing back", low)
+        self.assertIn("it hands nothing back", low)
+        # The words a method must never be described with.
+        for banned in ("an action called", "a behavior called",
+                       "set of instructions called 'getbalance'"):
+            self.assertNotIn(banned, low)
 
     def test_constructor_and_new(self):
         out = decode(
@@ -281,8 +287,9 @@ class TestJavaTranslator(unittest.TestCase):
         out = decode("public record Point(int x, int y) {}\n")
         low = out.lower()
         self.assertIn("simple blueprint called 'point'", low)
-        self.assertIn("bundles together 'x' (a whole number)", low)
+        self.assertIn("each one keeps track of 'x' (a whole number)", low)
         self.assertIn("'y' (a whole number)", low)
+        self.assertNotIn("bundles together", low)
         self.assertNotIn("set of instructions called 'point'", low)
 
     def test_switch_arrow_cases(self):
@@ -394,7 +401,8 @@ class TestJavaTranslator(unittest.TestCase):
             "String out = sb.toString();\n"
         )
         low = out.lower()
-        self.assertIn("build up a piece of text bit by bit", low)
+        self.assertIn("build up some text bit by bit", low)
+        self.assertNotIn("a piece of text", low)
         self.assertIn("the value of 'sb', turned into text", low)
 
     def test_generic_method_and_throws(self):
@@ -480,7 +488,7 @@ class TestJavaTranslator(unittest.TestCase):
         out = decode("names.forEach(n -> System.out.println(n));\n")
         low = out.lower()
         self.assertIn("go through 'names' one item at a time", low)
-        self.assertIn("calling each one 'n'", low)
+        self.assertIn("call each one 'n' and do the following:", low)
         self.assertIn("display the value of 'n' on the screen", low)
 
     def test_autodetection_picks_java(self):
@@ -525,7 +533,11 @@ class TestJavaRegressions(unittest.TestCase):
             """
         )
         self.assertIn("Keep repeating the following forever", out)
-        self.assertIn("leave this repeating block", out)
+        self.assertIn(
+            "Stop repeating right here and move on to whatever comes after "
+            "this repeating block.",
+            out,
+        )
         self.assertNotIn("this loop", out)
         self.assertNotIn("'true' is true", out)
 
@@ -809,6 +821,111 @@ class TestJavaRegressions(unittest.TestCase):
         # An unknown class still gets the right article.
         self.assertIn("an 'Order' object", decode("void go(Order o) {}\n"))
         self.assertIn("a 'User' object", decode("void go(User u) {}\n"))
+
+    def test_break_says_which_thing_it_leaves(self):
+        # A break out of a loop and a break out of a set of cases are two
+        # different acts, and the reader is told which one happened.
+        out = decode(
+            """
+            for (String s : names) {
+                switch (s) {
+                    case "a":
+                        break;
+                }
+                if (done) {
+                    break;
+                }
+            }
+            """
+        )
+        self.assertIn("Stop here and leave this set of cases.", out)
+        self.assertIn(
+            "Stop repeating right here and move on to whatever comes after "
+            "this repeating block.",
+            out,
+        )
+        # The other way round: a loop inside a case.
+        out2 = decode(
+            """
+            switch (n) {
+                case 1:
+                    while (go) {
+                        break;
+                    }
+                    break;
+            }
+            """
+        )
+        self.assertIn(
+            "Stop repeating right here and move on to whatever comes after "
+            "this repeating block.",
+            out2,
+        )
+        self.assertIn("Stop here and leave this set of cases.", out2)
+        # A one-line block is judged the same way (the step reads on from the
+        # loop sentence, so it starts lower case).
+        self.assertIn(
+            "stop repeating right here and move on to whatever comes after "
+            "this repeating block.",
+            decode("while (true) { break; }\n"),
+        )
+
+    def test_continue_wording_is_the_shared_one(self):
+        out = decode("for (String s : names) {\n    continue;\n}\n")
+        self.assertIn("Skip the rest of this round and start the next round.", out)
+
+    def test_a_blueprint_with_values_promises_to_list_them(self):
+        with_fields = decode(
+            """
+            public class Cart {
+                private double total = 0;
+                public void go() {}
+            }
+            """
+        )
+        self.assertIn(
+            "Define a blueprint called 'Cart' for making carts. Each one "
+            "keeps track of:",
+            with_fields,
+        )
+        self.assertNotIn("It works like this:", with_fields)
+        # Nothing to keep track of, so nothing is promised.
+        without = decode(
+            """
+            public class Runner {
+                public void go() {}
+            }
+            """
+        )
+        self.assertIn(
+            "Define a blueprint called 'Runner' for making runners. It works "
+            "like this:",
+            without,
+        )
+        self.assertNotIn("keeps track of:", without)
+
+    def test_a_method_is_owned_by_the_things_the_blueprint_makes(self):
+        out = decode(
+            """
+            public class Cart {
+                public String label(int n) { return name; }
+            }
+            """
+        )
+        self.assertIn("Give every cart an ability called 'label'.", out)
+        self.assertIn("To use it, you give it 'n' (a whole number).", out)
+        self.assertIn("When it finishes, it hands back some text.", out)
+        self.assertIn("Here is what it does:", out)
+        # A contract coins no noun for the things following it, so a body-less
+        # promise keeps the plain wording.
+        self.assertIn(
+            "ability called 'area'",
+            decode("public interface Shape {\n    double area();\n}\n"),
+        )
+        # Outside any blueprint, it is a standalone set of instructions.
+        loose = decode("static int twice(int n) {\n    return n * 2;\n}\n")
+        self.assertIn("Define a set of instructions called 'twice'.", loose)
+        self.assertIn("To use it, you give it 'n' (a whole number).", loose)
 
     def test_a_type_with_a_clause_of_its_own_puts_the_name_first(self):
         # "a lookup table where names point to ages called 'x'" would read as
