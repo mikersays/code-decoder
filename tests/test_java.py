@@ -382,8 +382,11 @@ class TestJavaTranslator(unittest.TestCase):
     def test_string_format(self):
         out = decode('String msg = String.format("Hi %s", name);\n')
         low = out.lower()
-        self.assertIn('the text "hi %s"', low)
-        self.assertIn("% slots filled in with the value of 'name'", low)
+        # The values are placed into the message, so no `%s` reaches the reader.
+        self.assertIn("a message made by joining together", low)
+        self.assertIn('the text "hi "', low)
+        self.assertIn("the value of 'name'", low)
+        self.assertNotIn("%s", out)
 
     def test_stringbuilder(self):
         out = decode(
@@ -642,6 +645,182 @@ class TestJavaRegressions(unittest.TestCase):
     def test_trailing_bare_case_label_is_not_lost(self):
         out = decode("switch (d) {\ncase 7:\n}\n")
         self.assertIn("If it is 7:", out)
+
+    def test_one_line_while_and_do_while_are_translated(self):
+        # A loop is the one thing a reader most needs explained; where the
+        # author put the newline must not decide whether they get it.
+        out = decode(
+            """
+            while (n < 5) { n++; }
+            do { n--; } while (n > 0);
+            """
+        )
+        self.assertNotIn("Run this instruction", out)
+        self.assertIn(
+            "As long as 'n' is less than 5, keep repeating the following: "
+            "increase 'n' by 1.",
+            out,
+        )
+        self.assertIn(
+            "Do the following at least once, and then keep repeating it as "
+            "long as 'n' is more than 0: decrease 'n' by 1.",
+            out,
+        )
+
+    def test_one_line_forever_loops_do_not_say_true_is_true(self):
+        self.assertIn(
+            "Keep repeating the following forever",
+            decode("while (true) { go(); }\n"),
+        )
+        out = decode("do { go(); } while (true);\n")
+        self.assertIn("Keep repeating the following forever", out)
+        self.assertNotIn("'true' is true", out)
+        # The closing line of a multi-line do/while, too.
+        out2 = decode("do {\ngo();\n} while (true);\n")
+        self.assertIn("Repeat all of the steps above forever", out2)
+        self.assertNotIn("'true' is true", out2)
+
+    def test_while_on_its_own_line_after_a_do_block_ends_the_loop(self):
+        # `while (n > 0);` under a closing brace finishes the do-loop; it must
+        # not read as a new loop that swallows the line after it.
+        out = decode(
+            """
+            do {
+                x();
+            }
+            while (n > 0);
+            y();
+            """
+        )
+        self.assertIn("Repeat all of the steps above as long as 'n' is more than 0.", out)
+        self.assertNotIn("As long as 'n' is more than 0", out)
+        # `y()` is a step after the loop, at the same level as the loop itself.
+        self.assertIn("1. Do the following at least once", out)
+        self.assertIn("3. Run the set of instructions called 'y'.", out)
+
+    def test_brace_less_while_body_is_indented_under_the_loop(self):
+        out = decode("while (n < 5)\n    n++;\n")
+        self.assertIn("As long as 'n' is less than 5", out)
+        self.assertIn("Increase 'n' by 1.", out)
+
+    def test_a_call_used_as_a_yes_no_test_is_described(self):
+        out = decode("if (done.get(i)) {\ncount++;\n}\n")
+        self.assertNotIn("`done.get(i)`", out)
+        self.assertIn("If the entry for the value of 'i' in 'done' is true", out)
+        # The negated form keeps the call visible instead of hiding it.
+        out2 = decode("if (!account.withdraw(1000)) {\nstop();\n}\n")
+        self.assertNotIn("`account.withdraw(1000)`", out2)
+        self.assertIn("'withdraw' ability of 'account'", out2)
+        self.assertIn("is not true", out2)
+        # Something we cannot describe still falls back to quoting the code.
+        self.assertIn("`a[0] & mask` is true", decode("if (a[0] & mask) {\ng();\n}\n"))
+
+    def test_printf_places_its_values_into_the_message(self):
+        out = decode('System.out.printf("Final balance: %.2f%n", balance);\n')
+        self.assertNotIn("%", out)
+        self.assertIn('the text "Final balance: "', out)
+        self.assertIn(
+            "the value of 'balance' (shown with 2 digits after the decimal point)",
+            out,
+        )
+        out2 = decode('System.out.printf("%d. %s%n", i + 1, mark);\n')
+        self.assertNotIn("%", out2)
+        self.assertIn("'i' plus 1", out2)
+        self.assertIn("the value of 'mark'", out2)
+        # A lone %n is a line break, not something that gets printed.
+        self.assertIn(
+            'Display the text "Hi" on the screen.',
+            decode('System.out.printf("Hi%n");\n'),
+        )
+
+    def test_printf_keeps_the_old_wording_when_a_slot_is_unclear(self):
+        # Being vague is fine; guessing at %x would not be.
+        out = decode('System.out.printf("%x", v);\n')
+        self.assertIn("% slots", out)
+        # A format held in a variable cannot be filled in either.
+        self.assertIn("% slots", decode("System.out.printf(fmt, v);\n"))
+
+    def test_catch_says_which_kind_of_problem_it_handles(self):
+        out = decode(
+            """
+            try {
+                celsius = Double.parseDouble(line);
+            } catch (NumberFormatException e) {
+                warn();
+            }
+            """
+        )
+        self.assertIn("If the text could not be read as a number", out)
+        self.assertNotIn("If anything went wrong above", out)
+        self.assertIn("the problem is called 'e'", out)
+        # A catch-all really does mean anything.
+        self.assertIn(
+            "If anything went wrong above",
+            decode("try {\ng();\n} catch (Exception e) {\nh();\n}\n"),
+        )
+        # An unknown kind keeps its name rather than being over-promised.
+        self.assertIn(
+            "something went wrong of the kind called 'FooException'",
+            decode("try {\ng();\n} catch (FooException e) {\nh();\n}\n"),
+        )
+        # Multi-catch lists both kinds.
+        multi = decode("try {\ng();\n} catch (IOException | ParseException e) {\nh();\n}\n")
+        self.assertIn("reading or writing failed", multi)
+        self.assertIn("the text could not be understood", multi)
+
+    def test_mixed_multiply_and_divide_is_spelled_out(self):
+        out = decode("double f(double c) {\nreturn c * 9 / 5 + 32;\n}\n")
+        self.assertNotIn("`", out)
+        self.assertIn("(('c' times 9) divided by 5) plus 32", out)
+        out2 = decode("double g(double f) {\nreturn (f - 32) * 5 / 9;\n}\n")
+        self.assertNotIn("`", out2)
+        self.assertIn("(('f' minus 32) times 5) divided by 9", out2)
+        self.assertIn(
+            "set it to ('balance' times 'rate') divided by 100.0",
+            decode("double interest = balance * rate / 100.0;\n"),
+        )
+
+    def test_brackets_that_only_group_are_kept_in_the_prose(self):
+        self.assertIn(
+            "set it to 'x' times ('b' minus 'c')",
+            decode("int a = x * (b - c);\n"),
+        )
+        self.assertIn(
+            "set it to ('p' plus 'q') times 2",
+            decode("int d = (p + q) * 2;\n"),
+        )
+
+    def test_library_type_names_read_as_plain_english(self):
+        out = decode(
+            """
+            public class A {
+                public Optional<User> find(long id) { return repo.get(id); }
+                public Map.Entry<String,Integer> pair() { return e; }
+                void go(InputStream in, Duration d) {}
+            }
+            """
+        )
+        self.assertNotIn("a 'Optional' object", out)
+        self.assertNotIn("a 'InputStream' object", out)
+        self.assertIn("either a 'User' object or nothing at all", out)
+        self.assertIn("one label-and-value pair", out)
+        self.assertIn("'in' (a source of incoming data)", out)
+        self.assertIn("'d' (a length of time)", out)
+        # An unknown class still gets the right article.
+        self.assertIn("an 'Order' object", decode("void go(Order o) {}\n"))
+        self.assertIn("a 'User' object", decode("void go(User u) {}\n"))
+
+    def test_a_type_with_a_clause_of_its_own_puts_the_name_first(self):
+        # "a lookup table where names point to ages called 'x'" would read as
+        # if the ages were the thing being named.
+        out = decode("Map<String,Integer> ages = load();\n")
+        self.assertIn("Create 'ages', which holds a lookup table where", out)
+        self.assertIn(", and set it to", out)
+        # A plain type keeps the short wording.
+        self.assertIn(
+            "Create a whole number called 'n' and set it to 3.",
+            decode("int n = 3;\n"),
+        )
 
 
 if __name__ == "__main__":

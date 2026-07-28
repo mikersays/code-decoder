@@ -11,7 +11,13 @@ from __future__ import annotations
 
 import re
 
-from ..core import Translator, register, iter_code_lines, quote
+from ..core import (
+    Translator,
+    register,
+    iter_code_lines,
+    join_wrapped_lines,
+    quote,
+)
 
 # ---------------------------------------------------------------------------
 # low-level text helpers
@@ -188,6 +194,28 @@ def _extract_paren(s: str, i: int) -> tuple[str, int]:
     return s[i + 1 :], len(s)
 
 
+def _split_call(expr: str) -> tuple[str, str] | None:
+    """Split ``target(args)`` into ``(target, args)``, or None.
+
+    The first ``(`` has to be closed by the very last character. Matching
+    ``(.*)`` to the final ``)`` instead would read ``$obj->one()->two()`` as
+    a call to ``one`` handed ``)->two(`` — an input the code never passes.
+    A chain like that returns None here and is quoted verbatim further up.
+    """
+    expr = expr.strip()
+    masked = _mask(expr)
+    if not masked.endswith(")"):
+        return None
+    i = masked.find("(")
+    if i <= 0:
+        return None
+    inner, j = _extract_paren(expr, i)
+    if j != len(expr) - 1:
+        return None
+    head = expr[:i].strip()
+    return (head, inner) if head else None
+
+
 # Past this much nesting the expression is quoted verbatim instead of being
 # unwrapped layer by layer — the same give-up-and-quote cap the other
 # translators use, and it keeps the work linear on pathological input.
@@ -343,7 +371,12 @@ _SUPERGLOBALS = {
     "$_SESSION": "the notes kept about this visitor between pages",
     "$_SERVER": "details the web server knows about this request",
     "$_COOKIE": "the small notes saved in the visitor's browser",
-    "$argv": "the words typed after the program's name when it was started",
+    # The list starts with the program's own name, so saying "typed after the
+    # program's name" here would shift every position by one.
+    "$argv": (
+        "the words typed on the command line (the first one is the program's "
+        "own name)"
+    ),
 }
 
 
@@ -377,19 +410,24 @@ def _fill(expr: str) -> str:
     m = re.fullmatch(r"\$(\w+)->(\w+)", c)
     if m:
         return f"the {quote(m.group(2))} of {quote(m.group(1))}"
-    m = re.fullmatch(r"\$(\w+)\[(.*)\]", c)
-    if m:
-        return _index_phrase(quote(m.group(1)), m.group(2), 1)
+    chain = _split_subscripts(c)
+    if chain and all(chain[1]):
+        return _subscript_desc(chain[0], chain[1], 1)
     return _value(c, 1)
 
 
-def _string_parts(literal: str) -> tuple[str, list[str]]:
-    """'"Hi $name!"' -> ('Hi ___!', ["the value of 'name'"])."""
+def _string_parts(literal: str, keep_spacing: bool = False) -> tuple[str, list[str]]:
+    """'"Hi $name!"' -> ('Hi ___!', ["the value of 'name'"]).
+
+    ``keep_spacing`` leaves the text exactly as written and turns ``\\n`` and
+    friends into the real characters, for callers that must not lose a
+    separator; without it the layout is tidied up for reading aloud.
+    """
     lit = literal.strip()
     body = lit[1:-1]
     if lit.startswith("'"):
         text = body.replace("\\'", "'").replace("\\\\", "\\")
-        return " ".join(text.split()), []
+        return (text if keep_spacing else " ".join(text.split())), []
     parts: list[str] = []
     fills: list[str] = []
     buf, i = "", 0
@@ -397,7 +435,10 @@ def _string_parts(literal: str) -> tuple[str, list[str]]:
         ch = body[i]
         if ch == "\\" and i + 1 < len(body):
             nxt = body[i + 1]
-            buf += " " if nxt in "ntr" else nxt
+            if keep_spacing:
+                buf += {"n": "\n", "t": "\t", "r": "\r"}.get(nxt, nxt)
+            else:
+                buf += " " if nxt in "ntr" else nxt
             i += 2
             continue
         if ch == "{" and body.startswith("{$", i):
@@ -423,19 +464,50 @@ def _string_parts(literal: str) -> tuple[str, list[str]]:
         buf += ch
         i += 1
     parts.append(buf)
-    template = " ".join("".join(parts).split())
+    joined = "".join(parts)
+    template = joined if keep_spacing else " ".join(joined.split())
     return template, fills
+
+
+def _blank_desc(text: str) -> str:
+    """Name a text made only of spaces, tabs or line breaks.
+
+    Printed as "" — which is what collapsing its layout away produces — it
+    reads as nothing at all, the opposite of what a separator does.
+    """
+    named = {" ": "a space", "\t": "a tab space", "\n": "a line break",
+             "\r\n": "a line break", "\r": "a line break"}
+    if text in named:
+        return named[text]
+    if text == " " * len(text):
+        return f"{len(text)} spaces in a row"
+    if text.strip("\n\r") == "" and "\t" not in text:
+        return f"{text.count(chr(10))} line breaks"
+    return "blank space"
+
+
+def _show_controls(text: str) -> str:
+    """Make line breaks and tabs inside a quoted text visible to the reader."""
+    return (
+        text.replace("\r\n", "[new line]")
+        .replace("\n", "[new line]")
+        .replace("\r", "[new line]")
+        .replace("\t", "[tab]")
+    )
 
 
 def _string_desc(literal: str) -> str:
     """Terse description of one string literal, blanks explained."""
-    template, fills = _string_parts(literal)
+    template, fills = _string_parts(literal, keep_spacing=True)
     if not fills:
-        return f'"{template}"'
+        if template and not template.strip():
+            return _blank_desc(template)
+        return f'"{_show_controls(template)}"'
+    shown = _show_controls(template)
     if len(fills) == 1:
-        return f'the text "{template}", with the blank filled in by {fills[0]}'
+        return f'the text "{shown}", with the blank filled in by {fills[0]}'
     return (
-        f'the text "{template}", with the blanks filled in by '
+        f'the text "{shown}", with the blanks filled in by '
         + _join(fills)
         + " (in that order)"
     )
@@ -512,6 +584,89 @@ def _template_of(pieces: list[str]) -> tuple[str, list[str]] | None:
             return None
     template = " ".join("".join(parts).split())
     return template, fills
+
+
+def _split_subscripts(expr: str) -> tuple[str, list[str]] | None:
+    """Split ``$grid[$r][$c]`` into ``("$grid", ["$r", "$c"])``, or None.
+
+    Bracket-matched and scanned once left to right, so a table read is never
+    cut at the first ``]`` — doing that turned ``$grid[$r][$c]`` into an entry
+    labeled ``$r][$c``, a label no such table ever has.
+    """
+    masked = _mask(expr)
+    n = len(masked)
+    if not masked.endswith("]"):
+        return None
+    depth, start = 0, -1
+    for i, ch in enumerate(masked):
+        if ch in "({":
+            depth += 1
+        elif ch in ")}":
+            depth -= 1
+        elif ch == "[" and depth == 0:
+            start = i
+            break
+    if start <= 0:
+        return None
+    base = expr[:start].strip()
+    if not base:
+        return None
+    keys: list[str] = []
+    i = start
+    while i < n and masked[i] == "[":
+        d, j = 0, i
+        while j < n:
+            if masked[j] == "[":
+                d += 1
+            elif masked[j] == "]":
+                d -= 1
+                if d == 0:
+                    break
+            j += 1
+        if j >= n:
+            return None
+        keys.append(expr[i + 1 : j].strip())
+        i = j + 1
+    if i != n or not keys:
+        return None
+    return base, keys
+
+
+_ORDINALS = (
+    "first", "second", "third", "fourth", "fifth",
+    "sixth", "seventh", "eighth", "ninth", "tenth",
+)
+
+
+def _argv_item(idx: str) -> str | None:
+    """Name one command-line word, counting the way a person would.
+
+    PHP keeps the program's own name in slot 0, so slot 1 is the *first* word
+    the person typed — plain ordinals off the slot number would be off by one.
+    """
+    if not re.fullmatch(r"\d+", idx):
+        return None
+    n = int(idx)
+    if n == 0:
+        return "the name the program was started with"
+    if n <= len(_ORDINALS):
+        return f"the {_ORDINALS[n - 1]} word typed after the program's name"
+    return f"word number {n} typed after the program's name"
+
+
+def _subscript_desc(base: str, keys: list[str], d: int) -> str:
+    """Describe a whole ``base[k1][k2]...`` read, one layer at a time."""
+    if base == "$argv" and len(keys) == 1:
+        named = _argv_item(keys[0])
+        if named:
+            return named
+    if len(keys) > 6:  # absurdly deep: quote it rather than write a paragraph
+        return f"`{base}{''.join('[' + k + ']' for k in keys)}`"
+    desc = _value(base, d + 1)
+    for key in keys:
+        desc = _index_phrase(desc, key, d)
+        d += 1
+    return desc
 
 
 def _index_phrase(base_desc: str, idx: str, d: int) -> str:
@@ -842,13 +997,51 @@ def _call_value(target: str, argstr: str, d: int) -> str:
     if target == "json_encode" and n >= 1:
         return f"{v(0)} written out as one piece of structured text"
     if target == "substr" and n >= 2:
-        return f"a piece cut out of {v(0)}"
+        return _substr_desc(args, d)
     if target == "sort" and n == 1:
         return f"{v(0)} arranged in order"
     inputs = f" with {_join([_value(a, d + 1) for a in args])}" if args else ""
     if _IDENT_RE.match(target):
         return f"the answer from running {quote(target)}{inputs}"
     return f"the answer from running `{target}`{inputs}"
+
+
+def _whole_number(text: str) -> int | None:
+    return int(text) if re.fullmatch(r"-?\d+", text.strip()) else None
+
+
+def _substr_desc(args: list[str], d: int) -> str:
+    """Say which piece substr() cuts out — the positions are the whole point.
+
+    ``substr($t, -1)`` and ``substr($t, 0, -1)`` are opposite halves of the
+    same text; one sentence for both would leave the reader unable to tell
+    them apart. Shapes that are not recognized keep the positions verbatim.
+    """
+    src = _value(args[0], d + 1)
+    start = _whole_number(args[1])
+    length = _whole_number(args[2]) if len(args) > 2 else None
+
+    def chars(n: int) -> str:
+        return "character" if n == 1 else f"{n} characters"
+
+    if len(args) == 2 and start is not None:
+        if start == 0:
+            return f"the whole of {src}"
+        if start < 0:
+            return f"the last {chars(-start)} of {src}"
+        return f"all of {src} after its first {chars(start)}"
+    if len(args) == 3 and start is not None and length is not None:
+        if start == 0 and length < 0:
+            return f"all of {src} except its last {chars(-length)}"
+        if start == 0 and length > 0:
+            return f"the first {chars(length)} of {src}"
+        if start > 0 and length > 0:
+            return (
+                f"the {length} {'character' if length == 1 else 'characters'} of "
+                f"{src} that come after its first {chars(start)}"
+            )
+    detail = ", ".join(a.strip() for a in args[1:])
+    return f"a piece cut out of {src} (the part marked by `{detail}`)"
 
 
 def _fill_format(fmt_literal: str, args: list[str]) -> str | None:
@@ -964,20 +1157,43 @@ def _value(expr: str, d: int = 0) -> str:
                 f"{_value(rest[:c], d + 1)} if {_cond(expr[:q], d + 1)}, "
                 f"and otherwise {_value(rest[c + 1 :], d + 1)}"
             )
-    # indexing: $arr[...]
-    m = re.match(r"^(\$\w+(?:->\w+)?)\[(.+)\]$", expr, re.S)
-    if m and _mask(expr).endswith("]"):
-        return _index_phrase(_value(m.group(1), d + 1), m.group(2), d)
-    # Class::CONST, Class::$prop, self::..., parent::...
-    m = re.fullmatch(r"([\w\\]+)::(\w+)\s*\((.*)\)", expr)
-    if m:
-        owner = "this blueprint" if m.group(1) in ("self", "static") else quote(m.group(1))
-        args = _args_of(m.group(3))
+    # indexing: $arr[...], $grid[$r][$c], $this->rows[$i]["done"]
+    chain = _split_subscripts(expr)
+    if chain and all(chain[1]):
+        return _subscript_desc(chain[0], chain[1], d)
+    # calls used as values — the head is only described when the very last
+    # character closes the call, so a chain is quoted rather than mangled
+    call = _split_call(expr)
+    if call:
+        head, argstr = call
+        args = _args_of(argstr)
         inputs = f", giving it {_join([_value(a, d + 1) for a in args])}" if args else ""
-        return (
-            f"the answer from running the {quote(m.group(2))} instructions "
-            f"kept by {owner}{inputs}"
-        )
+        m = re.fullmatch(r"([\w\\]+)::(\w+)", head)
+        if m:
+            owner = (
+                "this blueprint" if m.group(1) in ("self", "static")
+                else quote(m.group(1))
+            )
+            return (
+                f"the answer from running the {quote(m.group(2))} instructions "
+                f"kept by {owner}{inputs}"
+            )
+        m = re.fullmatch(r"\$this->(\w+)", head)
+        if m:
+            return (
+                f"the answer from this object's own {quote(m.group(1))} "
+                f"instructions{inputs}"
+            )
+        m = re.fullmatch(r"\$(\w+)->(\w+)", head)
+        if m:
+            return (
+                f"the answer from asking {quote(m.group(1))} to carry out its "
+                f"{quote(m.group(2))} instructions{inputs}"
+            )
+        if _IDENT_RE.match(head):
+            return _call_value(head, argstr, d)
+
+    # Class::CONST, Class::$prop, self::..., parent::...
     m = re.fullmatch(r"([\w\\]+)::\$(\w+)", expr)
     if m:
         owner = "this blueprint" if m.group(1) in ("self", "static") else quote(m.group(1))
@@ -986,26 +1202,6 @@ def _value(expr: str, d: int = 0) -> str:
     if m:
         owner = "this blueprint" if m.group(1) in ("self", "static") else quote(m.group(1))
         return f"the fixed value {quote(m.group(2))} kept by {owner}"
-    # method calls as values
-    m = re.fullmatch(r"\$this->(\w+)\s*\((.*)\)", expr)
-    if m:
-        args = _args_of(m.group(2))
-        inputs = f", giving it {_join([_value(a, d + 1) for a in args])}" if args else ""
-        return f"the answer from this object's own {quote(m.group(1))} instructions{inputs}"
-    m = re.fullmatch(r"\$(\w+)->(\w+)\s*\((.*)\)", expr)
-    if m:
-        args = _args_of(m.group(3))
-        inputs = f", giving it {_join([_value(a, d + 1) for a in args])}" if args else ""
-        return (
-            f"the answer from asking {quote(m.group(1))} to carry out its "
-            f"{quote(m.group(2))} instructions{inputs}"
-        )
-    # ordinary function calls
-    m = re.match(r"^(\w+)\s*\(", expr)
-    if m:
-        inner, j = _extract_paren(expr, m.end() - 1)
-        if j == len(expr) - 1:
-            return _call_value(m.group(1), inner, d)
     if _IDENT_RE.match(expr):
         return quote(expr)
     return f"`{expr}`"
@@ -1242,6 +1438,11 @@ class _State:
         self.bonus: dict[int, int] = {}   # extra display indent (switch bodies)
         self.known: set[str] = set()      # variable names already introduced
         self.shapes: dict[str, str] = {}  # name -> "list" / "lookup table"
+        self.last_params: list[str] = []  # inputs of the header just read
+        # names in force outside each open function body, so a value created
+        # inside one is not mistaken for a change to a same-named value
+        # elsewhere: (body depth, outer known names, outer shapes)
+        self.saved: list[tuple[int, set[str], dict[str, str]]] = []
 
     def class_noun(self, depth: int) -> str | None:
         for d in range(depth, -1, -1):
@@ -1286,8 +1487,11 @@ class PhpTranslator(Translator):
             text = code if isinstance(code, str) else str(code)
         except Exception:  # pragma: no cover - defensive
             return exp
+        # join_wrapped_lines folds an Allman-style lone `{` back onto its
+        # header line — PSR-12, the standard PHP style, puts every class and
+        # function brace there, and left alone it reads as a step of its own.
         for clean in (_flatten_block_comments, _collapse_heredocs, _strip_tags,
-                      _join_continuations):
+                      join_wrapped_lines, _join_continuations):
             try:
                 text = clean(text)
             except Exception:  # pragma: no cover - defensive
@@ -1305,6 +1509,11 @@ class PhpTranslator(Translator):
     # ------------------------------------------------------------------
 
     def _handle_line(self, exp, depth: int, line: str, state: _State) -> None:
+        # back out to the enclosing set of names once a function body ends
+        while state.saved and state.saved[-1][0] > depth:
+            _, known, shapes = state.saved.pop()
+            state.known, state.shapes = known, shapes
+        outer_known, outer_shapes = set(state.known), dict(state.shapes)
         masked = _mask(line)
         comment = None
         ci = masked.find("//")
@@ -1406,6 +1615,15 @@ class PhpTranslator(Translator):
         if masked.count("{") - masked.count("}") > 0:
             state.kinds[depth + 1] = kind or "block"
             state.bonus[depth + 1] = bonus
+            if kind == "function":
+                # a fresh set of names: only this header's own inputs exist
+                state.saved.append((depth + 1, outer_known, outer_shapes))
+                state.known = set(state.last_params)
+                state.shapes = {}
+        elif kind == "function":
+            # a set of instructions that opened and closed on this one line:
+            # its inputs belong to it alone, not to the code that follows
+            state.known, state.shapes = outer_known, outer_shapes
 
     # ------------------------------------------------------------------
     # statement dispatch
@@ -1464,6 +1682,17 @@ class PhpTranslator(Translator):
         # ---- functions and methods -------------------------------------
         got = self._func_header(code, state, noun)
         if got:
+            # a whole one-line body: `function f($x) { return $x; }`. It
+            # opens and closes here, so no indented steps ever follow — left
+            # alone, "Here is what it does:" is followed by nothing at all.
+            masked = _mask(code)
+            if masked.count("{") == 1 and masked.rstrip(" ;").endswith("}"):
+                inside = code[masked.find("{") + 1 : code.rstrip(" ;").rfind("}")]
+                steps = self._inline_steps(inside, state, depth)
+                head = got[0].rstrip()
+                if steps:
+                    return f"{head} {steps[0].upper()}{steps[1:]}.", got[1]
+                return f"{head.rstrip(':')} — but there are no steps inside.", got[1]
             return got
 
         # ---- control flow ----------------------------------------------
@@ -1791,12 +2020,12 @@ class PhpTranslator(Translator):
             text = f"Explain how each new {noun} is set up the moment it is created"
             if needs:
                 text += needs.replace(". To work, it needs", ". Creating one needs", 1)
-            return text + ". The setup steps are:", "block"
+            return text + ". The setup steps are:", "function"
         if noun and name == "__toString":
             return (
                 f"Explain how {_a(noun)} describes itself whenever it is "
                 "shown as text:",
-                "block",
+                "function",
             )
         if noun:
             text = f"Give every {noun} a set of instructions called {quote(name)}{needs}{gives}"
@@ -1804,15 +2033,16 @@ class PhpTranslator(Translator):
                 text += f" (only the {noun}'s own code may use it)"
             if static:
                 text += f" (the blueprint itself carries these out, not any single {noun})"
-            return text + ". Here is what it does:", "block"
+            return text + ". Here is what it does:", "function"
         return (
             f"Define a set of instructions called {quote(name)}{needs}{gives}. "
             "Here is what it does:",
-            "block",
+            "function",
         )
 
     def _params_prose(self, params_str: str, state: _State) -> str:
         params = _args_of(params_str)
+        state.last_params = []
         if not params:
             return ""
         descs = []
@@ -1826,6 +2056,7 @@ class PhpTranslator(Translator):
                 continue
             byref, spread, pname, default = pm.groups()
             state.known.add(pname)
+            state.last_params.append(pname)
             desc = quote(pname)
             if default:
                 desc += f" (if no value is given, it starts as {_value(default)})"
@@ -2007,36 +2238,30 @@ class PhpTranslator(Translator):
             )
         if len(pieces) == 1:
             single = pieces[0]
-            m = re.match(r"^(\w+)\s*\(", single)
-            if m and _IDENT_RE.match(m.group(1)):
-                inner, j = _extract_paren(single, m.end() - 1)
-                if j == len(single) - 1:
-                    desc = _call_value(m.group(1), inner, 0)
-                    if not desc.startswith("the answer from running"):
-                        return f"Display {desc} on the screen."
-                    args = _args_of(inner)
-                    giving = (
-                        f", giving it {_join([_value_phrase(a) for a in args])},"
-                        if args
-                        else ""
-                    )
-                    return (
-                        f"Run the set of instructions called {quote(m.group(1))}"
-                        f"{giving} and display whatever it hands back on the screen."
-                    )
-            m = re.fullmatch(r"\$(\w+)->(\w+)\s*\((.*)\)", single)
-            if m:
-                args = _args_of(m.group(3))
+            call = _split_call(single)
+            if call:
+                head, inner = call
+                args = _args_of(inner)
                 giving = (
                     f", giving it {_join([_value_phrase(a) for a in args])},"
                     if args
                     else ""
                 )
-                return (
-                    f"Ask {quote(m.group(1))} to carry out its {quote(m.group(2))} "
-                    f"instructions{giving} and display whatever it hands back "
-                    "on the screen."
-                )
+                if _IDENT_RE.match(head):
+                    desc = _call_value(head, inner, 0)
+                    if not desc.startswith("the answer from running"):
+                        return f"Display {desc} on the screen."
+                    return (
+                        f"Run the set of instructions called {quote(head)}"
+                        f"{giving} and display whatever it hands back on the screen."
+                    )
+                m = re.fullmatch(r"\$(\w+)->(\w+)", head)
+                if m:
+                    return (
+                        f"Ask {quote(m.group(1))} to carry out its "
+                        f"{quote(m.group(2))} instructions{giving} and display "
+                        "whatever it hands back on the screen."
+                    )
             return f"Display {_value_phrase(single)} on the screen."
         return (
             f"Display {_join([_value_phrase(p) for p in pieces])}, all joined "
@@ -2054,9 +2279,9 @@ class PhpTranslator(Translator):
             return f"this object's own {quote(m.group(1))}"
         if _VAR_RE.match(target):
             return quote(target[1:])
-        m = re.fullmatch(r"\$(\w+)\[(.*)\]", target)
-        if m and m.group(2):
-            return _index_phrase(quote(m.group(1)), m.group(2), 0)
+        chain = _split_subscripts(target)
+        if chain and all(chain[1]):
+            return _subscript_desc(chain[0], chain[1], 0)
         m = re.fullmatch(r"\$(\w+)->(\w+)", target)
         if m:
             return f"the {quote(m.group(2))} of {quote(m.group(1))}"
@@ -2124,20 +2349,26 @@ class PhpTranslator(Translator):
             )
 
         # $arr[key] = value — store under a label
-        m = re.fullmatch(r"\$(\w+)\[(.+)\]", left)
-        if m:
-            key = m.group(2).strip()
-            if _STRING_LIT_RE.match(_mask(key)) or _VAR_RE.match(key):
-                keyd = _value(key) if not _VAR_RE.match(key) else (
-                    f"the label held in {quote(key[1:])}"
+        chain = _split_subscripts(left)
+        if chain and all(chain[1]):
+            base, keys = chain
+            key = keys[0]
+            if len(keys) == 1 and _VAR_RE.match(base) and (
+                _STRING_LIT_RE.match(_mask(key)) or _VAR_RE.match(key)
+            ):
+                keyd = (
+                    f"the label held in {quote(key[1:])}" if _VAR_RE.match(key)
+                    else "the label " + _value(key)
                 )
                 return (
-                    f"In {quote(m.group(1))}, store {_value_phrase(right)} "
-                    f"under {keyd if _VAR_RE.match(key) else 'the label ' + _value(key)}.",
+                    f"In {quote(base[1:])}, store {_value_phrase(right)} "
+                    f"under {keyd}.",
                     "block",
                 )
+            # a table of tables: every layer gets named, so no reader is told
+            # about an entry whose label is really two labels glued together
             return (
-                f"Change {_index_phrase(quote(m.group(1)), key, 0)} to "
+                f"Change {_subscript_desc(base, keys, 0)} to "
                 f"{_value_phrase(right)}.",
                 "block",
             )
@@ -2244,81 +2475,55 @@ class PhpTranslator(Translator):
     # ------------------------------------------------------------------
 
     def _call_stmt(self, code: str, state: _State) -> str | None:
+        # A chained call (`$a->one()->two()`) gives no head here, so it never
+        # gets described with an input it was never handed.
+        call = _split_call(code)
+        if not call:
+            return None
+        head, inner = call
+        args = _args_of(inner)
+        giving = (
+            f", giving it {_join([_value_phrase(a) for a in args])}" if args else ""
+        )
         # $obj->method(args) and $this->method(args)
-        m = re.fullmatch(r"\$this->(\w+)\s*\((.*)\)", code)
+        m = re.fullmatch(r"\$this->(\w+)", head)
         if m:
-            args = _args_of(m.group(2))
-            giving = (
-                f", giving it {_join([_value_phrase(a) for a in args])}"
-                if args
-                else ""
-            )
             return (
                 f"Have this object carry out its own {quote(m.group(1))} "
                 f"instructions{giving}."
             )
-        m = re.fullmatch(r"\$(\w+)->(\w+)\s*\((.*)\)", code)
+        m = re.fullmatch(r"\$(\w+)->(\w+)", head)
         if m:
-            args = _args_of(m.group(3))
-            giving = (
-                f", giving it {_join([_value_phrase(a) for a in args])}"
-                if args
-                else ""
-            )
             return (
                 f"Tell {quote(m.group(1))} to carry out its {quote(m.group(2))} "
                 f"instructions{giving}."
             )
         # parent:: / Class:: calls
-        m = re.fullmatch(r"parent::__construct\s*\((.*)\)", code)
-        if m:
-            args = _args_of(m.group(1))
-            giving = (
-                f", giving it {_join([_value_phrase(a) for a in args])}"
-                if args
-                else ""
-            )
+        if head == "parent::__construct":
             return (
                 "First do the setup steps from the blueprint this one builds "
                 f"on{giving}."
             )
-        m = re.fullmatch(r"parent::(\w+)\s*\((.*)\)", code)
+        m = re.fullmatch(r"parent::(\w+)", head)
         if m:
-            args = _args_of(m.group(2))
-            giving = (
-                f", giving it {_join([_value_phrase(a) for a in args])}"
-                if args
-                else ""
-            )
             return (
                 f"Do what the original {quote(m.group(1))} instructions (from "
                 f"the blueprint this one builds on) would do{giving}."
             )
-        m = re.fullmatch(r"([\w\\]+)::(\w+)\s*\((.*)\)", code)
+        m = re.fullmatch(r"([\w\\]+)::(\w+)", head)
         if m:
             owner = (
                 "this blueprint" if m.group(1) in ("self", "static")
                 else quote(m.group(1))
-            )
-            args = _args_of(m.group(3))
-            giving = (
-                f", giving it {_join([_value_phrase(a) for a in args])}"
-                if args
-                else ""
             )
             return (
                 f"Run the {quote(m.group(2))} instructions kept by "
                 f"{owner}{giving}."
             )
         # plain function calls, with friendlier wording for common ones
-        m = re.match(r"^(\w+)\s*\(", code)
-        if not m:
+        if not _IDENT_RE.match(head):
             return None
-        inner, j = _extract_paren(code, m.end() - 1)
-        if j != len(code) - 1:
-            return None
-        target = m.group(1)
-        args = _args_of(inner)
+        target = head
         n = len(args)
         if target == "array_push" and n >= 2:
             vals = _join([_value_phrase(a) for a in args[1:]])
@@ -2356,7 +2561,4 @@ class PhpTranslator(Translator):
                 f"Send the note {_value(args[0])} to the visitor's browser "
                 "before the page itself."
             )
-        giving = (
-            f", giving it {_join([_value_phrase(a) for a in args])}" if args else ""
-        )
         return f"Run the set of instructions called {quote(target)}{giving}."

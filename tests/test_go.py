@@ -578,5 +578,262 @@ class TestGoRegressions(unittest.TestCase):
         self.assertIn("Create a value called 'x'", out)
 
 
+class TestGoReadability(unittest.TestCase):
+    """Wordings a reader with no programming background got wrong or lost on."""
+
+    def test_returned_comparison_is_a_yes_no_answer_not_a_lookup(self):
+        # `names[i] < names[j]` used to be mis-read as one lookup whose
+        # position was the nonsense text `i] < names[j`.
+        out = go(
+            """
+            package main
+            func less(names []string, i, j int) bool {
+            \treturn names[i] < names[j]
+            }
+            """
+        )
+        self.assertIn(
+            "Hand back true if the item at position 'i' in 'names' is less than "
+            "the item at position 'j' in 'names', and false if not.",
+            out,
+        )
+        self.assertNotIn("i] < names[j", out)
+
+    def test_comparing_two_lookup_entries_is_not_one_position(self):
+        out = go(
+            """
+            package main
+            func main() {
+            \tchanged := m["a"] != m["b"]
+            \t_ = changed
+            }
+            """
+        )
+        self.assertIn('the entry stored under "a" in \'m\'', out)
+        self.assertIn('the entry stored under "b" in \'m\'', out)
+        self.assertNotIn('"a"] != m["b"', out)
+
+    def test_return_len_zero_reads_like_the_matching_if(self):
+        out = go(
+            """
+            package main
+            func blank(s string) bool {
+            \treturn len(s) == 0
+            }
+            """
+        )
+        self.assertIn("Hand back true if 's' is empty, and false if not.", out)
+        self.assertNotIn("`len(s) == 0`", out)
+
+    def test_wrapped_call_arguments_become_one_step(self):
+        out = go(
+            """
+            package main
+            func main() {
+            \ttotal := add(score,
+            \t\t10)
+            \tfmt.Printf("%d rounds\\n",
+            \t\tp.Rounds)
+            }
+            """
+        )
+        self.assertIn(
+            "Create a value called 'total' and set it to the answer from "
+            "running 'add' with 'score' and 10.",
+            out,
+        )
+        self.assertNotIn("`add(score,`", out)
+        self.assertNotIn("Run this instruction: `10)`", out)
+        self.assertIn('"[p.Rounds] rounds"', out)
+
+    def test_import_block_survives_the_line_joining_pass(self):
+        out = go(
+            """
+            package main
+
+            import (
+            \t"errors"
+            \t"fmt"
+            )
+            """
+        )
+        self.assertIn("Bring in some toolboxes of ready-made code:", out)
+        self.assertIn("toolbox called 'errors'", out)
+        self.assertIn("toolbox called 'fmt'", out)
+        self.assertNotIn('`import ( "errors"', out)
+
+    def test_sort_slice_leads_with_the_sorting(self):
+        out = go(
+            """
+            package main
+            func rank(ranked []Player) []Player {
+            \tsort.Slice(ranked, func(i, j int) bool {
+            \t\tif ranked[i].Points == ranked[j].Points {
+            \t\t\treturn ranked[i].Name < ranked[j].Name
+            \t\t}
+            \t\treturn ranked[i].Points > ranked[j].Points
+            \t})
+            \treturn ranked
+            }
+            """
+        )
+        self.assertIn("Put the items in 'ranked' into order.", out)
+        self.assertIn(
+            "To compare any two of them — the one at position 'i' and the one "
+            "at position 'j' — work through these steps:",
+            out,
+        )
+        self.assertIn(
+            "The one at position 'i' comes first if the 'Points' of the item at "
+            "position 'i' in 'ranked' is more than the 'Points' of the item at "
+            "position 'j' in 'ranked'.",
+            out,
+        )
+        # the comparison rule's answers must not read as the method's answer
+        self.assertNotIn("`ranked[i].Name < ranked[j].Name`", out)
+        self.assertNotIn(
+            "Hand back true if the 'Points' of the item at position 'i'", out
+        )
+        # the plain return after the block is unaffected
+        self.assertIn("Hand back the value of 'ranked' as the answer.", out)
+
+    def test_sort_slice_stable_mentions_ties_keeping_their_order(self):
+        out = go(
+            """
+            package main
+            func main() {
+            \tsort.SliceStable(names, func(a, b int) bool {
+            \t\treturn names[a] < names[b]
+            \t})
+            }
+            """
+        )
+        self.assertIn("Put the items in 'names' into order.", out)
+        self.assertIn("Items that tie keep the order they were already in.", out)
+        self.assertIn("The one at position 'a' comes first if", out)
+
+    def test_negating_a_field_or_call_avoids_the_double_negative(self):
+        out = go(
+            """
+            package main
+            func main() {
+            \tif !t.Done {
+            \t\tcount++
+            \t}
+            \tif !list[0].Done {
+            \t\tcount++
+            \t}
+            \tif !list.Complete("buy milk") {
+            \t\tcount++
+            \t}
+            }
+            """
+        )
+        self.assertIn("If 't.Done' is not true", out)
+        self.assertIn("If the 'Done' of the first item in 'list' is not true", out)
+        self.assertIn(
+            "If the answer from running 'list.Complete' with \"buy milk\" is "
+            "not true",
+            out,
+        )
+        self.assertNotIn("NOT true that", out)
+
+    def test_negating_a_compound_test_still_says_not_true_that(self):
+        out = go(
+            """
+            package main
+            func main() {
+            \tif !(ready && willing) {
+            \t\treturn
+            \t}
+            }
+            """
+        )
+        self.assertIn(
+            "If it is NOT true that 'ready' is true and 'willing' is true", out
+        )
+
+    def test_comparing_with_empty_text_says_empty(self):
+        out = go(
+            """
+            package main
+            func main() {
+            \tif title == "" {
+            \t\treturn
+            \t}
+            \tif line != "" {
+            \t\treturn
+            \t}
+            }
+            """
+        )
+        self.assertIn("If 'title' is empty, then do the following:", out)
+        self.assertIn("If 'line' is not empty, then do the following:", out)
+        self.assertNotIn('is equal to ""', out)
+
+    def test_indexed_field_reads_as_english_not_raw_code(self):
+        out = go(
+            """
+            package main
+            func (l *List) Complete(title string) bool {
+            \tfor i := range l.tasks {
+            \t\tif l.tasks[i].Title == title {
+            \t\t\tl.tasks[i].Done = true
+            \t\t\treturn true
+            \t\t}
+            \t}
+            \treturn false
+            }
+            """
+        )
+        self.assertIn(
+            "If the 'Title' of the item at position 'i' in 'l.tasks' is equal "
+            "to 'title'",
+            out,
+        )
+        self.assertIn(
+            "Change the 'Done' of the item at position 'i' in 'l.tasks' to true.",
+            out,
+        )
+        self.assertNotIn("`l.tasks[i]", out)
+
+    def test_pointer_value_is_not_described_as_multiplication(self):
+        out = go(
+            """
+            package main
+            func main() {
+            \tranked = append(ranked, *p)
+            }
+            """
+        )
+        self.assertIn("Add 'p' to the end of the list 'ranked'.", out)
+        self.assertNotIn("nothing times", out)
+
+    def test_last_item_idiom_is_said_plainly(self):
+        out = go(
+            """
+            package main
+            func main() {
+            \tlast := parts[len(parts)-1]
+            \t_ = last
+            }
+            """
+        )
+        self.assertIn("set it to the last item in 'parts'.", out)
+        self.assertNotIn("minus 1 in 'parts'", out)
+
+    def test_slicing_still_reads_as_a_part_of_the_list(self):
+        out = go(
+            """
+            package main
+            func main() {
+            \trest := items[1:]
+            \t_ = rest
+            }
+            """
+        )
+        self.assertIn("the part of 'items' from position 1 through the end", out)
+
+
 if __name__ == "__main__":
     unittest.main()

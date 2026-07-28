@@ -494,7 +494,8 @@ class TestRustRegressions(unittest.TestCase):
         )
         low = out.lower()
         # The filter must survive: this is NOT simply "how many items are in scores".
-        self.assertIn("keeping only the ones (each called 's')", low)
+        self.assertIn("(each called 's')", low)
+        self.assertIn("'s' is more than 5", low)
         self.assertNotIn("how many items are in 'scores'", low)
 
     def test_iterator_steps_are_not_dropped_before_sum(self):
@@ -629,6 +630,326 @@ class TestRustRegressions(unittest.TestCase):
         out = translate(code, language="rust")
         self.assertLess(time.perf_counter() - start, 3.0)
         self.assertTrue(out.strip())
+
+
+class TestRustReadabilityRound2(unittest.TestCase):
+    """Findings from reading whole Rust programs as a non-programmer."""
+
+    def test_one_line_function_bodies_are_not_swallowed(self):
+        out = rust(
+            """
+            impl Counter {
+                fn new() -> Counter { Counter { hits: 0 } }
+                fn get(&self) -> u32 { self.hits }
+                fn bump(&mut self) { self.hits += 1; }
+            }
+            """
+        )
+        low = out.lower()
+        # The body must appear, and must not have been read as a return type.
+        self.assertNotIn("hands back a `u32 { self.hits }`", low)
+        self.assertNotIn("`counter { counter { hits: 0 } }`", low)
+        self.assertIn("hands back a whole number", low)
+        self.assertIn("hand back a new 'counter' with 'hits' set to 0", low)
+        self.assertIn("hand back the value of 'self.hits'", low)
+        self.assertIn("increase 'self.hits' by 1", low)
+
+    def test_one_line_struct_definition_lists_its_fields(self):
+        out = rust("struct Counter { hits: u32 }")
+        low = out.lower()
+        self.assertNotIn("run this instruction", low)
+        self.assertIn("define a blueprint called 'counter'", low)
+        self.assertIn("'hits' — a whole number", low)
+
+    def test_one_line_if_else_becomes_two_blocks(self):
+        out = rust(
+            'fn main() {\n'
+            '    if x > 0 { println!("right"); } else { println!("left"); }\n'
+            "}"
+        )
+        low = out.lower()
+        self.assertNotIn("run this instruction", low)
+        self.assertIn("if 'x' is more than 0, then do the following", low)
+        self.assertIn('display the message "right"', low)
+        self.assertIn("otherwise, do the following instead", low)
+        self.assertIn('display the message "left"', low)
+
+    def test_empty_function_says_it_does_nothing(self):
+        out = rust("fn ping() {}\nfn main() {}")
+        low = out.lower()
+        self.assertIn("called 'ping'. it does nothing at all.", low)
+        self.assertIn("starting point of the program — it does nothing at all", low)
+
+    def test_struct_value_in_a_return_keeps_the_error_meaning(self):
+        out = rust(
+            """
+            impl Account {
+                fn withdraw(&mut self, amount: f64) -> Result<f64, BankError> {
+                    if amount > self.balance {
+                        return Err(BankError::InsufficientFunds {
+                            needed: amount,
+                            available: self.balance,
+                        });
+                    }
+                    Ok(self.balance)
+                }
+            }
+            """
+        )
+        low = out.lower()
+        self.assertIn("give up here and hand back an error answer", low)
+        self.assertIn("'needed' set to 'amount'", low)
+        self.assertIn("'available' set to 'self.balance'", low)
+        self.assertNotIn("run this instruction: `needed: amount,`", low)
+        self.assertNotIn("hand back the result of `err(", low)
+
+    def test_struct_value_as_a_call_argument_stays_one_step(self):
+        out = rust(
+            """
+            impl TaskList {
+                fn add(&mut self, title: &str) {
+                    self.tasks.push(Task {
+                        id: 1,
+                        title: title.to_string(),
+                        done: false,
+                    });
+                }
+            }
+            """
+        )
+        low = out.lower()
+        self.assertIn("add a new 'task' with", low)
+        self.assertIn("'done' set to false", low)
+        self.assertIn("to the end of the list 'self.tasks'", low)
+        self.assertNotIn("run this instruction: `done: false,`", low)
+
+    def test_bare_struct_value_written_over_several_lines(self):
+        out = rust(
+            """
+            impl Default for Config {
+                fn default() -> Self {
+                    Config {
+                        name: String::from("app"),
+                        retries: 3,
+                    }
+                }
+            }
+            """
+        )
+        low = out.lower()
+        self.assertIn("hand back a new 'config' with", low)
+        self.assertIn("'retries' set to 3", low)
+        self.assertNotIn("run this instruction: `config {`", low)
+
+    def test_match_that_decides_a_value_does_not_read_as_a_return(self):
+        out = rust(
+            """
+            fn parse_celsius(raw: &str) -> Result<f64, ConvertError> {
+                let value: f64 = match raw.parse() {
+                    Ok(v) => v,
+                    Err(_) => return Err(ConvertError::NotANumber),
+                };
+                Ok(value)
+            }
+            """
+        )
+        low = out.lower()
+        # The successful arm only decides 'value'; it does not end the function.
+        self.assertIn("the value is 'v'", low)
+        self.assertNotIn(
+            "hand back the value of 'v' as the answer of these steps", low
+        )
+        # The failing arm really does end the function, and still says so.
+        self.assertIn("give up here and hand back an error answer", low)
+
+    def test_struct_value_as_a_match_answer_stays_one_step(self):
+        out = rust(
+            """
+            fn pick(k: Kind) -> Shape {
+                match k {
+                    Kind::A => Shape {
+                        w: 1.0,
+                        h: 2.0,
+                    },
+                    _ => Shape::default(),
+                }
+            }
+            """
+        )
+        low = out.lower()
+        self.assertIn("hand back a new 'shape' with 'w' set to 1.0", low)
+        self.assertNotIn("run this instruction: `w: 1.0,`", low)
+
+    def test_struct_value_assigned_to_a_field_stays_one_step(self):
+        out = rust(
+            "fn set() {\n"
+            "    self.cfg = Config {\n"
+            "        retries: 2,\n"
+            "    };\n"
+            "}"
+        )
+        low = out.lower()
+        self.assertIn("change 'self.cfg' to a new 'config' with 'retries' set to 2", low)
+
+    def test_a_let_struct_value_keeps_its_step_by_step_wording(self):
+        out = rust(
+            "fn set() {\n"
+            "    let keep = Config {\n"
+            "        retries: 3,\n"
+            "    };\n"
+            "}"
+        )
+        low = out.lower()
+        self.assertIn("create a new 'config' called 'keep', filled in like this", low)
+        self.assertIn("its 'retries' is set to 3", low)
+
+    def test_a_call_deciding_a_value_is_not_read_as_an_action(self):
+        out = rust(
+            "fn f() {\n"
+            "    let s = match k {\n"
+            "        Kind::A => Shape::default(),\n"
+            "        _ => other(1),\n"
+            "    };\n"
+            "}"
+        )
+        low = out.lower()
+        self.assertIn("the value is the answer from running 'shape::default'", low)
+        self.assertNotIn(
+            "run the set of instructions called 'shape::default'", low
+        )
+
+    def test_path_qualified_trait_impl_is_recognised(self):
+        out = rust(
+            'impl fmt::Display for Task {\n'
+            "    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n"
+            '        write!(f, "#{} {}", self.id, self.title)\n'
+            "    }\n"
+            "}"
+        )
+        low = out.lower()
+        self.assertNotIn("run this instruction: `impl fmt::display for task {`", low)
+        self.assertIn("here is how a 'task' turns itself into text", low)
+        self.assertIn('write out the text "#[self.id] [self.title]"', low)
+
+    def test_other_path_qualified_traits_keep_the_role_wording(self):
+        out = rust("impl std::ops::Add for Money {\n    fn add(self) {}\n}")
+        low = out.lower()
+        self.assertIn("here is how every 'money' does the 'add' role", low)
+
+    def test_chained_arithmetic_is_spelled_out(self):
+        out = rust("fn c_to_f(c: f64) -> f64 {\n    c * 9.0 / 5.0 + 32.0\n}")
+        low = out.lower()
+        self.assertNotIn("run this instruction", low)
+        self.assertIn(
+            "hand back ('c' times 9.0 divided by 5.0) plus 32.0 as the answer",
+            low,
+        )
+
+    def test_bracketed_arithmetic_keeps_its_grouping(self):
+        out = rust("fn f_to_c(f: f64) -> f64 {\n    (f - 32.0) * 5.0 / 9.0\n}")
+        low = out.lower()
+        self.assertIn("('f' minus 32.0) times 5.0 divided by 9.0", low)
+
+    def test_single_remainder_still_reads_as_a_remainder(self):
+        out = rust("fn main() {\n    let r = n % 3;\n}")
+        self.assertIn("the remainder of dividing 'n' by 3", out)
+
+    def test_counting_filtered_items_reads_as_a_sentence(self):
+        out = rust(
+            """
+            impl TaskList {
+                fn pending(&self) -> usize {
+                    self.tasks.iter().filter(|t| !t.done).count()
+                }
+            }
+            """
+        )
+        low = out.lower()
+        self.assertIn(
+            "hand back the number of items in 'self.tasks' "
+            "(each called 't') where 't.done' is not true",
+            low,
+        )
+        self.assertNotIn("`!t.done`", low)
+        self.assertNotIn("do its 'count' behavior", low)
+
+    def test_entry_or_insert_reads_as_a_lookup_table_slot(self):
+        out = rust(
+            "fn main() {\n"
+            "    *counts.entry(key).or_insert(0) += 1;\n"
+            "}"
+        )
+        low = out.lower()
+        self.assertIn(
+            "increase the entry for 'key' in 'counts' "
+            "(starting it at 0 if it is not there yet) by 1",
+            low,
+        )
+        self.assertNotIn("the answer from having the answer from having", low)
+
+    def test_reading_lines_from_standard_input(self):
+        out = rust(
+            "fn main() {\n"
+            "    for line in stdin.lock().lines() {\n"
+            '        println!("{}", line);\n'
+            "    }\n"
+            "}"
+        )
+        low = out.lower()
+        self.assertIn("go through the lines of 'stdin' one at a time", low)
+        self.assertNotIn("the answer from having the answer from having", low)
+
+    def test_adding_up_the_values_of_a_lookup_table(self):
+        out = rust("fn main() {\n    let total: u32 = tally.values().sum();\n}")
+        low = out.lower()
+        self.assertIn("adding up the values in 'tally'", low)
+        self.assertNotIn("the answer from having the answer from having", low)
+
+    def test_unreadable_tail_expression_still_says_it_is_handed_back(self):
+        out = rust("fn weird() -> i32 {\n    a[b][c] ^ d\n}")
+        low = out.lower()
+        self.assertIn("hand back whatever `a[b][c] ^ d` works out to", low)
+        self.assertNotIn("run this instruction", low)
+
+    def test_wrapped_call_arguments_are_joined_into_one_step(self):
+        out = rust(
+            "fn main() {\n"
+            "    let total = compute(\n"
+            "        x,\n"
+            "        y,\n"
+            "    );\n"
+            "}"
+        )
+        low = out.lower()
+        self.assertIn("running 'compute' with 'x' and 'y'", low)
+        self.assertNotIn("`compute(`", low)
+
+    def test_a_closure_body_is_still_kept_as_separate_steps(self):
+        out = rust(
+            "fn main() {\n"
+            "    names.iter().for_each(|n| {\n"
+            '        println!("{}", n);\n'
+            '        println!("done");\n'
+            "    });\n"
+            "}"
+        )
+        low = out.lower()
+        self.assertIn('display the message "[n]" on the screen', low)
+        self.assertIn('display the message "done" on the screen', low)
+
+    def test_one_line_blocks_finish_fast(self):
+        code = "fn f() {" + "{" * 4000 + "}" * 4000 + "}"
+        start = time.perf_counter()
+        out = translate(code, language="rust")
+        self.assertLess(time.perf_counter() - start, 3.0)
+        self.assertTrue(out.strip())
+
+    def test_many_one_line_functions_finish_fast(self):
+        code = "\n".join(f"fn f{i}() -> i32 {{ {i} }}" for i in range(2000))
+        start = time.perf_counter()
+        out = translate(code, language="rust")
+        self.assertLess(time.perf_counter() - start, 3.0)
+        self.assertIn("hand back 0 as the answer of these steps", out.lower())
 
 
 if __name__ == "__main__":

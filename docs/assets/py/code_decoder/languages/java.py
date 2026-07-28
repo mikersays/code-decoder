@@ -53,6 +53,72 @@ _CHAR_TYPES = {"char", "Character"}
 _LIST_TYPES = {"ArrayList", "List", "LinkedList", "Collection", "Iterable"}
 _MAP_TYPES = {"HashMap", "Map", "TreeMap", "LinkedHashMap", "Hashtable"}
 
+# Library types that appear constantly in signatures. Saying what they are
+# for beats echoing the class name back at a reader who cannot read code.
+_KNOWN_TYPES = {
+    "InputStream": "a source of incoming data",
+    "OutputStream": "a place to send outgoing data",
+    "Reader": "a source of incoming text",
+    "BufferedReader": "a source of incoming text",
+    "Writer": "a place to send outgoing text",
+    "PrintWriter": "a place to send outgoing text",
+    "Duration": "a length of time",
+    "Instant": "a moment in time",
+    "LocalDate": "a calendar date",
+    "LocalTime": "a time of day",
+    "LocalDateTime": "a date and time",
+    "Date": "a calendar date",
+    "Path": "a file location",
+    "File": "a file",
+    "Scanner": "a reader for whatever is typed in",
+    "Random": "a maker of random numbers",
+    "Thread": "a separate line of work",
+    "Runnable": "a set of instructions to run later",
+    "Set": "a collection that keeps no repeats",
+    "HashSet": "a collection that keeps no repeats",
+    "LinkedHashSet": "a collection that keeps no repeats",
+    "TreeSet": "a collection that keeps no repeats, held in order",
+    "Queue": "a waiting line of items",
+    "Deque": "a waiting line of items",
+    "ArrayDeque": "a waiting line of items",
+    "Stack": "a pile of items, newest on top",
+    "Exception": "a report of something that went wrong",
+    "RuntimeException": "a report of something that went wrong",
+    "Throwable": "a report of something that went wrong",
+    "Error": "a report of something that went wrong",
+    "Map.Entry": "one label-and-value pair",
+    "Entry": "one label-and-value pair",
+    "Comparator": "a rule for putting things in order",
+    "Predicate": "a yes/no test kept for later",
+    "Supplier": "a set of instructions that produces a value",
+    "Consumer": "a set of instructions that takes a value and does something "
+                "with it",
+}
+
+# Caught exception kinds, said in words. Anything not listed keeps its name.
+_EXCEPTION_WORDS = {
+    "NumberFormatException": "the text could not be read as a number",
+    "InputMismatchException": "what was typed was not the kind of value expected",
+    "ArithmeticException": "a calculation failed (dividing by zero, for example)",
+    "NullPointerException": "something expected to hold a value held nothing",
+    "ArrayIndexOutOfBoundsException": "a position outside the list was used",
+    "IndexOutOfBoundsException": "a position outside the list was used",
+    "IllegalArgumentException": "a value was rejected as not allowed",
+    "IllegalStateException": "the program was asked to do this at the wrong time",
+    "FileNotFoundException": "the file could not be found",
+    "NoSuchFileException": "the file could not be found",
+    "IOException": "reading or writing failed",
+    "UncheckedIOException": "reading or writing failed",
+    "InterruptedException": "the waiting was cut short",
+    "ClassCastException": "a value turned out to be the wrong kind of thing",
+    "UnsupportedOperationException": "this action is not allowed here",
+    "ParseException": "the text could not be understood",
+    "ConcurrentModificationException": "the collection changed while it was "
+                                       "being read through",
+}
+# Catch-alls: these really do mean "anything at all".
+_ANY_EXCEPTIONS = {"Exception", "Throwable", "RuntimeException", "Error"}
+
 _SCANNER_READS = {
     "nextInt": "a whole number",
     "nextLong": "a whole number",
@@ -187,6 +253,40 @@ def _find_top(masked: str, token: str) -> int:
     return -1
 
 
+# One printf-style slot: %s, %d, %.2f, %n, %% ...
+_FORMAT_SLOT_RE = re.compile(r"%(?:(\d+)\$)?([-#+ 0,(]*)(\d+)?(?:\.(\d+))?([a-zA-Z%])")
+# Slots we can put into words with confidence. Anything else (hex, scientific
+# notation) keeps the old wording rather than being described wrongly.
+_SIMPLE_CONVERSIONS = set("sSdfbBcC")
+
+_ARITH_JOIN_RE = re.compile(r" (?:plus|minus|times|divided by) ")
+
+
+def _already_grouped(desc: str) -> bool:
+    """True when the whole description is already inside one pair of ()."""
+    if not (desc.startswith("(") and desc.endswith(")")):
+        return False
+    depth = 0
+    for i, ch in enumerate(desc):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i == len(desc) - 1
+    return False
+
+
+def _group(desc: str) -> str:
+    """Bracket a description that is itself a sum or a product.
+
+    "'a' times ('b' minus 'c')" can then never be read the other way round.
+    """
+    if not _ARITH_JOIN_RE.search(desc) or _already_grouped(desc):
+        return desc
+    return f"({desc})"
+
+
 def _join_words(items: list[str]) -> str:
     items = [i for i in items if i]
     if not items:
@@ -210,6 +310,26 @@ def _plural(name: str) -> str:
     if lowered.endswith(("s", "x", "z", "ch", "sh")):
         return lowered + "es"
     return lowered + "s"
+
+
+def _article(word: str) -> str:
+    """'a' or 'an', judged by the first letter of the word as it is read."""
+    # 'u' is left out on purpose: 'User', 'Unit' and 'UUID' all read as "a".
+    first = word.strip().lstrip("'\"`").strip()[:1].lower()
+    return "an" if first in "aeio" else "a"
+
+
+# A type phrase that already carries a clause of its own ("a lookup table
+# where names point to ages"): tacking "called 'x'" on the end of one of these
+# reads as if the last noun in the clause were the thing being named.
+_COMPOUND_TYPE_RE = re.compile(r"\b(?:that|where|which)\b|^either\b")
+
+
+def _named(type_s: str, name: str) -> tuple[str, bool]:
+    """Phrase naming a value of this type, plus whether it was reshaped."""
+    if _COMPOUND_TYPE_RE.search(type_s):
+        return f"{quote(name)}, which holds {type_s}", True
+    return f"{type_s} called {quote(name)}", False
 
 
 def _noun(name: str) -> str:
@@ -293,8 +413,21 @@ def _type_singular(t: str) -> str:
         return "a lookup table"
     if base in ("Object", "var") or (len(base) == 1 and base.isupper()):
         return "a value (of any kind)"
+    if base in ("Optional", "OptionalInt", "OptionalLong", "OptionalDouble"):
+        inner = _type_singular(args[0]) if len(args) == 1 else "a value"
+        return f"either {inner} or nothing at all"
+    if base in ("Function", "BiFunction", "UnaryOperator") and len(args) >= 2:
+        return (
+            f"a set of instructions that turns {_type_singular(args[0])} into "
+            f"{_type_singular(args[-1])}"
+        )
+    if base in ("Function", "BiFunction", "UnaryOperator"):
+        return "a set of instructions kept for later"
+    known = _KNOWN_TYPES.get(base) or _KNOWN_TYPES.get(base.split(".")[-1])
+    if known:
+        return known
     if base and base[0].isupper():
-        return f"a {quote(base)} object"
+        return f"{_article(base)} {quote(base)} object"
     return "a value"
 
 
@@ -378,6 +511,9 @@ class JavaTranslator(Translator):
             source = join_wrapped_lines(source)
         except Exception:  # pragma: no cover - defensive
             pass
+        # Depths at which a `do` block is still waiting for its closing
+        # `while (...);` — that line ends a loop, it does not start one.
+        self._do_depths = set()
         contexts: list[tuple[str, str, int]] = []  # (kind, name, depth)
         braceless_at: int | None = None  # depth of a brace-less loop header
         label_depths: set[int] = set()  # depths of classic `case X:` labels
@@ -439,9 +575,11 @@ class JavaTranslator(Translator):
                 if is_label:
                     label_depths.add(depth)
                 stripped_line = line.strip().rstrip(";").strip()
-                if re.match(r"^for\s*\(", _mask(stripped_line)) and _mask(
-                    stripped_line
-                ).rstrip().endswith(")"):
+                if (
+                    re.match(r"^(?:for|while)\s*\(", _mask(stripped_line))
+                    and _mask(stripped_line).rstrip().endswith(")")
+                    and not line.rstrip().endswith(";")
+                ):
                     braceless_at = depth
                 if sentence:
                     bare = bool(
@@ -494,20 +632,37 @@ class JavaTranslator(Translator):
         )
         if m:
             return (
-                "If anything went wrong above, do the following instead "
-                f"(the problem is called {quote(m.group(2))}):",
+                f"If {self._caught_phrase(m.group(1))}, do the following "
+                f"instead (the problem is called {quote(m.group(2))}):",
                 None,
             )
-        if re.fullmatch(r"\}?\s*catch\s*\([^)]*\)\s*\{?", smasked):
-            return ("If anything went wrong above, do the following instead:", None)
+        m = re.fullmatch(r"\}?\s*catch\s*\(([^)]*)\)\s*\{?", smasked)
+        if m:
+            return (
+                f"If {self._caught_phrase(m.group(1))}, do the following "
+                "instead:",
+                None,
+            )
         if re.fullmatch(r"\}?\s*finally\s*\{?", stripped):
             return (
                 "Afterwards, whether or not something went wrong, do the following:",
                 None,
             )
-        m = re.match(r"^\}\s*while\s*\((.*)\)$", smasked)
+        # The tail of a do-loop: `} while (c);`, or `while (c);` on its own
+        # line under an Allman-style closing brace.
+        tail_of_do = bool(re.match(r"^\}\s*while\s*\(", smasked))
+        if not tail_of_do and depth in self._do_depths:
+            tail_of_do = bool(re.fullmatch(r"while\s*\([^;]*\)\s*;", _mask(line.strip())))
+        m = re.match(r"^\}?\s*while\s*\((.*)\)$", smasked) if tail_of_do else None
         if m:
+            self._do_depths.discard(depth)
             cond = self._inner(stripped, "(", ")")
+            if cond.strip() == "true":
+                return (
+                    "Repeat all of the steps above forever (a step inside "
+                    "must stop it).",
+                    None,
+                )
             return (
                 f"Repeat all of the steps above as long as {self._condition(cond)}.",
                 None,
@@ -598,6 +753,7 @@ class JavaTranslator(Translator):
             )
 
         if re.fullmatch(r"do", head):
+            self._do_depths.add(depth)
             return (
                 "Do the following at least once (a check at the end decides "
                 "whether to repeat):",
@@ -1022,6 +1178,15 @@ class JavaTranslator(Translator):
             args = self._inner(line, "(", ")")
             if kind == "printf":
                 parts = _split_args(args)
+                if parts:
+                    pieces = self._describe_format(parts[0], parts[1:])
+                    if pieces and len(pieces) == 1:
+                        return f"Display {pieces[0]} on the screen."
+                    if pieces:
+                        return (
+                            f"Join together {_join_words(pieces)} into one "
+                            "message, and display it on the screen."
+                        )
                 fmt = self._value(parts[0]) if parts else "nothing"
                 rest = _join_words([self._value(a) for a in parts[1:]])
                 if rest:
@@ -1327,6 +1492,45 @@ class JavaTranslator(Translator):
             body = self._inline_actions(rest, depth, contexts)
             return f"{header} {body}"
 
+        # a brace-less or one-line while loop -------------------------------
+        m = re.match(r"^while\s*\(", masked)
+        if m:
+            close = self._matching_paren(line)
+            cond = self._inner(line, "(", ")")
+            rest = line[close + 1:].strip() if close != -1 else ""
+            if cond.strip() == "true":
+                header = (
+                    "Keep repeating the following forever (a step inside "
+                    "must stop it):"
+                )
+            else:
+                header = (
+                    f"As long as {self._condition(cond)}, keep repeating the "
+                    "following:"
+                )
+            if not rest:
+                return header
+            return f"{header} {self._inline_actions(rest, depth, contexts)}"
+
+        # a one-line do { ... } while (...) loop ------------------------------
+        if re.match(r"^do\b", masked):
+            close = self._matching_brace(line)
+            tail = line[close + 1:].strip() if close != -1 else ""
+            wm = re.match(r"^while\s*\(.*\)$", _mask(tail))
+            if close != -1 and wm:
+                body = line[_mask(line).find("{"):close + 1]
+                cond = self._inner(tail, "(", ")")
+                actions = self._inline_actions(body, depth, contexts)
+                if cond.strip() == "true":
+                    return (
+                        "Keep repeating the following forever (a step inside "
+                        f"must stop it): {actions}"
+                    )
+                return (
+                    "Do the following at least once, and then keep repeating "
+                    f"it as long as {self._condition(cond)}: {actions}"
+                )
+
         # single-line if (with or without braces), possibly with an else ----
         m = re.match(r"^if\s*\(", masked)
         if m:
@@ -1548,11 +1752,9 @@ class JavaTranslator(Translator):
 
     def _declaration_sentence(self, type_text, name, value):
         type_s = _type_singular(type_text)
+        named, reshaped = _named(type_s, name)
         if value is None:
-            return (
-                f"Set aside {type_s} called {quote(name)}; it has nothing in "
-                "it yet."
-            )
+            return f"Set aside {named}; it has nothing in it yet."
         vmask = _mask(value)
 
         # new Scanner(System.in): get ready to read the keyboard
@@ -1601,21 +1803,22 @@ class JavaTranslator(Translator):
             )
 
         return (
-            f"Create {type_s} called {quote(name)} and set it to "
+            f"Create {named}{',' if reshaped else ''} and set it to "
             f"{self._value(value)}."
         )
 
     def _field_sentence(self, mods, type_text, name, value):
         type_s = _type_singular(type_text)
+        named, _reshaped = _named(type_s, name)
         static = "static" in mods
         final = "final" in mods
         if static:
             sentence = (
-                f"The blueprint itself keeps {type_s} called {quote(name)} "
+                f"The blueprint itself keeps {named} "
                 "(one shared copy for everything made from it)"
             )
         else:
-            sentence = f"Each one keeps {type_s} called {quote(name)}"
+            sentence = f"Each one keeps {named}"
         if value is not None:
             sentence += f", starting as {self._value(value)}"
         sentence += "."
@@ -1641,6 +1844,7 @@ class JavaTranslator(Translator):
     # ------------------------------------------------------------------
 
     _value_depth = 0  # recursion depth of _value, to cap pathological nesting
+    _do_depths: set = set()  # replaced with a fresh set on every translate()
 
     def _value(self, expr: str) -> str:
         """Describe an expression that produces a value."""
@@ -1660,6 +1864,10 @@ class JavaTranslator(Translator):
         expr = expr.strip().rstrip(";").strip()
         if not expr:
             return "nothing"
+
+        # `(a + b)` — brackets that only group. Peel a few layers off (a cap,
+        # so a line of three thousand brackets cannot turn this into a crawl).
+        expr = self._unwrap_parens(expr)
         masked = _mask(expr)
 
         if expr == "null":
@@ -1828,6 +2036,15 @@ class JavaTranslator(Translator):
         m = re.fullmatch(r"String\.format\((.+)\)", masked)
         if m:
             parts = _split_args(self._inner(expr, "(", ")"))
+            if len(parts) > 1:
+                pieces = self._describe_format(parts[0], parts[1:])
+                if pieces and len(pieces) == 1:
+                    return pieces[0]
+                if pieces:
+                    return (
+                        "a message made by joining together "
+                        + _join_words(pieces)
+                    )
             if parts:
                 fmt = self._value(parts[0])
                 rest = _join_words([self._value(a) for a in parts[1:]])
@@ -1902,6 +2119,11 @@ class JavaTranslator(Translator):
                 if op != "%":
                     return f" {word} ".join(self._operand(p) for p in parts)
 
+        # `a * b / c` — one product worked through from left to right
+        chain = self._muldiv_chain(expr, masked)
+        if chain:
+            return chain
+
         # mixed arithmetic like `subtotal + subtotal*TAX`
         mixed = self._mixed_arith(expr, masked)
         if mixed:
@@ -1971,6 +2193,10 @@ class JavaTranslator(Translator):
         expr = expr.strip()
         if not expr:
             return "nothing"
+        inner = self._unwrap_parens(expr)
+        if inner != expr:
+            # Keep the brackets visible in the prose when they matter.
+            return _group(self._operand(inner))
         if _NUMBER_RE.fullmatch(expr):
             return expr.rstrip("LlFfDd")
         if expr in ("true", "false"):
@@ -2042,6 +2268,9 @@ class JavaTranslator(Translator):
                     f"{self._operand(m.group(1))} is not the same as "
                     f"{self._value(arg)}"
                 )
+            called = self._call_condition(inner)
+            if called:
+                return f"{called} is not true"
             return f"it is NOT the case that {self._condition(inner)}"
 
         m = re.fullmatch(r"([\w$][\w$.]*)\.equals\((.+)\)", masked)
@@ -2121,7 +2350,24 @@ class JavaTranslator(Translator):
         m = re.fullmatch(r"([\w$][\w$.]*)\.hasNext\w*\(\s*\)", masked)
         if m:
             return "there is still more input to read"
+        called = self._call_condition(cond)
+        if called:
+            return f"{called} is true"
         return f"`{cond}` is true"
+
+    def _call_condition(self, cond: str):
+        """Describe a lone call used as a yes/no test, or None.
+
+        `if (done.get(i))` deserves the same words as `x = done.get(i)`; a
+        reader should never meet the same call translated one way in one
+        sentence and dumped as code in the next.
+        """
+        cond = cond.strip()
+        m = re.fullmatch(r"([\w$][\w$.]*)\s*\((.*)\)", _mask(cond))
+        if not m or m.group(1).split(".")[0] in _KEYWORDS:
+            return None
+        desc = self._value(cond)
+        return None if desc.startswith("`") else desc
 
     # ------------------------------------------------------------------
     # small utilities
@@ -2146,6 +2392,107 @@ class JavaTranslator(Translator):
                 self._find_comparison(masked, op) != -1 for op in ("<", ">")
             )
         return False
+
+    def _describe_format(self, fmt_expr: str, args: list[str]):
+        """Fill a printf-style text in with its values, in plain words.
+
+        Returns the pieces of the finished message, or None when the text
+        holds anything we cannot place with certainty — `%d. %s %s%n` means
+        nothing to the reader, but a wrong guess would be worse.
+        """
+        fmt_expr = fmt_expr.strip()
+        if not (
+            len(fmt_expr) >= 2
+            and fmt_expr[0] == '"'
+            and fmt_expr[-1] == '"'
+            and _STRING_RE.fullmatch(fmt_expr)
+        ):
+            return None
+        text = fmt_expr[1:-1]
+        tokens: list[list] = []
+
+        def push_text(chunk: str) -> None:
+            for k, piece in enumerate(chunk.split("\\n")):
+                if k:
+                    tokens.append(["break", None])
+                if piece:
+                    tokens.append(["text", piece])
+
+        pos = 0
+        used = 0
+        for m in _FORMAT_SLOT_RE.finditer(text):
+            conv = m.group(5)
+            if m.group(1):
+                return None  # `%1$s` reuses values out of order
+            if conv == "%":
+                push_text(text[pos:m.start()] + "%")
+                pos = m.end()
+                continue
+            if conv == "n":
+                push_text(text[pos:m.start()])
+                tokens.append(["break", None])
+                pos = m.end()
+                continue
+            if conv not in _SIMPLE_CONVERSIONS or used >= len(args):
+                return None
+            push_text(text[pos:m.start()])
+            desc = self._value(args[used])
+            if conv == "f" and m.group(4):
+                digits = m.group(4)
+                plural = "" if digits == "1" else "s"
+                desc += (
+                    f" (shown with {digits} digit{plural} after the decimal "
+                    "point)"
+                )
+            tokens.append(["slot", desc])
+            used += 1
+            pos = m.end()
+        push_text(text[pos:])
+        if used != len(args):
+            return None
+        while tokens and tokens[-1][0] == "break":
+            tokens.pop()
+        merged: list[list] = []
+        for tok in tokens:
+            if tok[0] == "text" and merged and merged[-1][0] == "text":
+                merged[-1][1] += tok[1]
+            else:
+                merged.append(list(tok))
+        pieces = []
+        for kind, val in merged:
+            if kind == "break":
+                pieces.append("a new line")
+            elif kind == "slot":
+                pieces.append(val)
+            elif val.strip() == "":
+                pieces.append("a space" if len(val) == 1 else f"{len(val)} spaces")
+            else:
+                pieces.append(f'the text "{val}"')
+        return pieces or None
+
+    def _caught_phrase(self, types: str) -> str:
+        """What a `catch (...)` clause actually guards against, in words.
+
+        Only the broad catch-alls really mean "anything went wrong"; saying
+        that about `catch (NumberFormatException e)` would promise the reader
+        a protection the program does not have.
+        """
+        names = [
+            t.strip().split("<")[0].split(".")[-1].strip()
+            for t in types.split("|")
+        ]
+        names = [n for n in names if re.fullmatch(r"[A-Za-z_$][\w$]*", n)]
+        if not names or any(n in _ANY_EXCEPTIONS for n in names):
+            return "anything went wrong above"
+        phrases = []
+        for n in names:
+            phrases.append(
+                _EXCEPTION_WORDS.get(n)
+                or f"something went wrong of the kind called {quote(n)}"
+            )
+        if len(phrases) == 1:
+            return phrases[0]
+        return ", ".join(phrases[:-1]) + " or " + phrases[-1]
 
     def _note(self, text: str) -> str:
         return f'Note from the programmer: "{text.strip()}"'
@@ -2183,6 +2530,19 @@ class JavaTranslator(Translator):
                 if depth == 0:
                     return line[start + 1:i]
         return line[start + 1:]
+
+    def _unwrap_parens(self, expr: str, limit: int = 4) -> str:
+        """Drop brackets that wrap the whole expression, up to `limit` layers."""
+        for _ in range(limit):
+            if not (expr.startswith("(") and expr.endswith(")")):
+                return expr
+            if self._matching_paren(expr) != len(expr) - 1:
+                return expr
+            inner = expr[1:-1].strip()
+            if not inner:
+                return expr
+            expr = inner
+        return expr
 
     def _matching_paren(self, line: str) -> int:
         masked = _mask(line)
@@ -2300,6 +2660,46 @@ class JavaTranslator(Translator):
         parts.append(expr[start:].strip())
         return parts if all(parts) else None
 
+    def _muldiv_chain(self, expr: str, masked: str):
+        """`c * 9 / 5` -> "('c' times 9) divided by 5".
+
+        Only for a top level made of `*` and `/` mixed together — a run of one
+        operator is already handled by :meth:`_binary_parts`, and `%` keeps its
+        own "the remainder of dividing" wording.
+        """
+        depth = 0
+        positions: list[tuple[int, str]] = []
+        for i, ch in enumerate(masked):
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            elif depth == 0 and ch in "+-*/%":
+                before = masked[i - 1] if i > 0 else ""
+                after = masked[i + 1] if i + 1 < len(masked) else ""
+                if ch in "+-" and _is_exponent_sign(masked, i):
+                    continue
+                if before in "+-*/%=<>!&|(" or before == "" or after in "+-=>":
+                    return None  # unary sign, ++, +=, -> and friends
+                if ch not in "*/":
+                    return None  # a sum or a remainder: not our shape
+                positions.append((i, ch))
+        if len(positions) < 2 or not any(ch == "/" for _i, ch in positions):
+            return None
+        parts, ops, start = [], [], 0
+        for i, ch in positions:
+            parts.append(expr[start:i].strip())
+            ops.append(ch)
+            start = i + 1
+        parts.append(expr[start:].strip())
+        if not all(parts):
+            return None
+        out = self._operand(parts[0])
+        for ch, part in zip(ops, parts[1:]):
+            word = "times" if ch == "*" else "divided by"
+            out = f"{_group(out)} {word} {self._operand(part)}"
+        return out
+
     def _mixed_arith(self, expr: str, masked: str):
         """`a + b*c` -> "'a' plus 'b' times 'c'": split on the loosest-binding
         top-level + and - and describe each piece on its own."""
@@ -2314,7 +2714,11 @@ class JavaTranslator(Translator):
         parts.append(expr[start:].strip())
         if not all(parts):
             return None
-        out = self._value(parts[0])
+        # Each piece is bracketed if it is a calculation of its own; the
+        # running sum is not, because "a minus b plus c" already reads
+        # correctly from left to right.
+        out = _group(self._value(parts[0]))
         for ch, part in zip(ops, parts[1:]):
-            out += (" plus " if ch == "+" else " minus ") + self._value(part)
+            word = " plus " if ch == "+" else " minus "
+            out += word + _group(self._value(part))
         return out

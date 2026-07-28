@@ -678,6 +678,194 @@ class TestBashReadOptions(unittest.TestCase):
                       "'last'", out)
 
 
+class TestBashPipeDoesNotClaimTheScreen(unittest.TestCase):
+    """On the left of a `|` nothing reaches the screen."""
+
+    def test_echo_into_a_program_does_not_say_on_the_screen(self):
+        out = bash('echo "scale=2; ($degrees - 32) * 5 / 9" | bc')
+        self.assertNotIn("on the screen", out)
+        self.assertIn('Take the message "scale=2; (___ - 32) * 5 / 9"', out)
+        self.assertIn("filling the blank in with the value of 'degrees'", out)
+        self.assertIn("run the program 'bc'", out)
+
+    def test_cat_into_grep_does_not_say_on_the_screen(self):
+        out = bash('cat file.txt | grep "x"')
+        self.assertNotIn("on the screen", out)
+        self.assertIn("Take the entire contents of the file 'file.txt'", out)
+
+    def test_last_link_of_a_pipe_still_reaches_the_screen(self):
+        out = bash('cat a.txt | head -n 3')
+        self.assertIn("on the screen", out)
+
+    def test_plain_echo_still_reaches_the_screen(self):
+        self.assertIn(
+            'Display the message "hi" on the screen', bash('echo "hi"')
+        )
+
+    def test_middle_link_of_a_three_step_pipe_is_also_silent(self):
+        out = bash('cat a.txt | sort | wc -l')
+        self.assertNotIn("and display them", out)
+        self.assertIn("count how many lines its input holds", out.lower())
+
+
+class TestBashLookupTables(unittest.TestCase):
+    """`declare -A` tables, and keys that must never grow an extra `$`."""
+
+    def test_variable_key_is_not_read_as_a_process_number(self):
+        out = bash('printf "%s\\n" "${counts[$word]}"')
+        self.assertNotIn("process number", out)
+        self.assertNotIn("___word", out)
+        self.assertIn("the value of 'word'", out)
+
+    def test_declared_table_names_its_entries(self):
+        out = bash('declare -A counts\necho "${counts[$word]}"')
+        self.assertIn("Create an empty lookup table called 'counts'", out)
+        self.assertIn("the entry named by 'word' in the lookup table 'counts'", out)
+        self.assertNotIn("process number", out)
+
+    def test_bare_key_in_a_declared_table_is_a_literal_name(self):
+        out = bash('declare -A counts\necho "${counts[cat]}"')
+        self.assertIn('the entry named "cat" in the lookup table \'counts\'', out)
+        self.assertNotIn("the value of 'cat'", out)
+
+    def test_writing_one_entry_is_translated_not_dumped(self):
+        out = bash(
+            'declare -A counts\ncounts["$word"]=$(( ${counts["$word"]:-0} + 1 ))'
+        )
+        self.assertNotIn("Run this instruction", out)
+        self.assertIn("Set the entry named by 'word' in the lookup table "
+                      "'counts' to", out)
+        self.assertIn("(or 0 if it is empty) plus 1", out)
+
+    def test_loop_over_the_entry_names_of_a_table(self):
+        out = bash(
+            'declare -A counts\nfor word in "${!counts[@]}"; do\n  echo "$word"\ndone'
+        )
+        self.assertIn("Go through every entry name in the lookup table 'counts'",
+                      out)
+        self.assertNotIn("`${!counts[@]}`", out)
+
+
+class TestBashDeclaredKinds(unittest.TestCase):
+    """`declare -i` means `+=` is arithmetic, not gluing text on the end."""
+
+    def test_declare_int_says_whole_number(self):
+        out = bash("declare -i total_words=0")
+        self.assertIn("Create a whole number called 'total_words', starting at 0",
+                      out)
+
+    def test_declare_int_without_a_value_still_starts_at_zero(self):
+        self.assertIn(
+            "Create a whole number called 'files_read', starting at 0",
+            bash("declare -i files_read"),
+        )
+
+    def test_plus_equals_on_a_whole_number_increases_it(self):
+        out = bash("declare -i total=0\ntotal+=1")
+        self.assertIn("Increase 'total' by 1", out)
+        self.assertNotIn("onto the end of 'total'", out)
+
+    def test_plus_equals_on_plain_text_still_glues_on_the_end(self):
+        out = bash('msg="hi"\nmsg+=" there"')
+        self.assertIn('Add the text " there" onto the end of \'msg\'', out)
+
+    def test_declare_array_says_list(self):
+        self.assertIn("Create an empty list called 'items'", bash("declare -a items"))
+
+    def test_local_table_keeps_its_inside_only_note(self):
+        out = bash("g() {\n  local -A m\n}")
+        self.assertIn("Create an empty lookup table called 'm'", out)
+        self.assertIn("only inside these instructions", out)
+
+    def test_numbered_slot_of_a_list_is_written_in_words(self):
+        self.assertIn("Set the first item in the list 'arr' to 5", bash("arr[0]=5"))
+
+
+class TestBashLocalScope(unittest.TestCase):
+    """A name that only lived inside a function is new again outside it."""
+
+    def test_top_level_name_reused_after_a_function_local_is_created(self):
+        out = bash(
+            """
+            f() {
+                local unit="$1"
+                echo "$unit"
+            }
+            unit="$2"
+            other="$3"
+            """
+        )
+        self.assertIn("Create a value called 'unit' and set it to the second "
+                      "input given to the program", out)
+        self.assertNotIn("Change 'unit'", out)
+
+    def test_top_level_name_is_still_changed_when_it_really_existed(self):
+        out = bash('count=0\ncount=5')
+        self.assertIn("Change 'count' to 5", out)
+
+
+class TestBashFileArgumentsReadAsEnglish(unittest.TestCase):
+    def test_mv_with_two_values_names_the_files(self):
+        out = bash('mv "$tmp" "$TODO_FILE"')
+        self.assertIn("Move (or rename) the file named in 'tmp' to the file "
+                      "named in 'TODO_FILE'", out)
+
+    def test_cp_with_two_values_names_the_files(self):
+        self.assertIn(
+            "Copy the file named in 'a' to the file named in 'b'",
+            bash('cp "$a" "$b"'),
+        )
+
+    def test_plain_file_names_are_left_alone(self):
+        self.assertIn(
+            "Move (or rename) 'old.txt' to 'new.txt'", bash("mv old.txt new.txt")
+        )
+
+    def test_setting_an_existing_name_from_a_command_reads_as_set_to(self):
+        out = bash("local tmp\ntmp=$(mktemp)")
+        self.assertIn("Set 'tmp' to the name of a brand-new scratch file", out)
+        self.assertNotIn("Set 'tmp' holding", out)
+
+
+class TestBashHeadTailAndSortFlags(unittest.TestCase):
+    def test_head_line_count_from_a_value_is_not_a_file(self):
+        out = bash('head -n "$TOP_N"')
+        self.assertNotIn("the file named in 'TOP_N'", out)
+        self.assertNotIn('"$TOP_N"', out)
+        self.assertIn("as many lines as the value of 'TOP_N' says", out)
+        self.assertIn("of its input", out)
+
+    def test_head_with_a_number_and_a_file_still_works(self):
+        self.assertIn(
+            "only the first 5 lines of the file 'log.txt'", bash("head -5 log.txt")
+        )
+        self.assertIn(
+            "only the first 3 lines of the file 'log.txt'",
+            bash("head -n 3 log.txt"),
+        )
+
+    def test_tail_reads_its_input_when_only_a_count_is_given(self):
+        self.assertIn("only the last 3 lines of its input", bash("tail -n 3"))
+
+    def test_sort_reverse_numeric_says_biggest_first(self):
+        self.assertIn("in order from the biggest number down", bash("sort -rn"))
+
+    def test_sort_numeric_says_smallest_first(self):
+        self.assertIn("in order from the smallest number up", bash("sort -n"))
+
+    def test_sort_reverse_alone_is_alphabetical(self):
+        self.assertIn("in reverse alphabetical order", bash("sort -r"))
+
+    def test_plain_sort_is_unchanged(self):
+        self.assertIn(
+            "Arrange the lines of its input in order and display them",
+            bash("sort"),
+        )
+
+    def test_sort_unique_mentions_dropping_repeats(self):
+        self.assertIn("dropping repeats", bash("sort -u"))
+
+
 class TestBashPathologicalInput(unittest.TestCase):
     def test_stacked_redirects_finish_quickly(self):
         code = "cmd " + "> a.log " * 4000
