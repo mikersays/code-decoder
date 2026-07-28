@@ -210,6 +210,29 @@ def _is_exponent_sign(masked: str, i: int) -> bool:
     return j < 0 or not (masked[j].isalpha() or masked[j] in "_$")
 
 
+def _any_top_arith(masked: str) -> bool:
+    """True if any arithmetic operator sits at the top level of this expression.
+
+    Keeps "Multiply 'total' by ..." honest: it may only fold in a single value,
+    because `total * a + b` and `total / a / b` do not regroup that way.
+    """
+    depth = 0
+    for i, ch in enumerate(masked):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and ch in "+-*/%":
+            before = masked[i - 1] if i else ""
+            after = masked[i + 1] if i + 1 < len(masked) else ""
+            if ch in "+-" and _is_exponent_sign(masked, i):
+                continue
+            if before in "+-*/%=<>!&|(" or before == "" or after in "+-=>":
+                continue
+            return True
+    return False
+
+
 def _addsub_positions(masked: str) -> list[tuple[int, str]]:
     """Positions of genuine top-level + / - operators in a masked expression.
 
@@ -1476,15 +1499,29 @@ class JavaTranslator(Translator):
                         f"store it in {self._target(target)}."
                     )
                 m_grow = re.match(
-                    rf"^{re.escape(target)}\s*([+\-])\s*(.+)$", _mask(value)
+                    rf"^{re.escape(target)}\s*([+\-*/])\s*(.+)$", _mask(value)
                 )
                 if m_grow:
                     extra = value[m_grow.start(2):].strip()
+                    op = m_grow.group(1)
                     # `total = total - discount + shipping` is NOT "decrease
                     # total by (discount plus shipping)" — only take the
                     # shortcut when regrouping cannot change the arithmetic.
-                    if m_grow.group(1) == "+" or not _addsub_positions(_mask(extra)):
-                        verb = "Increase" if m_grow.group(1) == "+" else "Decrease"
+                    # Times and divided-by bind tighter still, so they may only
+                    # fold in a single value: `total * a + b`, `total / a / b`.
+                    if op in "*/":
+                        safe = not _any_top_arith(_mask(extra))
+                    elif op == "+":
+                        safe = True
+                    else:
+                        safe = not _addsub_positions(_mask(extra))
+                    if safe:
+                        verb = {
+                            "+": "Increase",
+                            "-": "Decrease",
+                            "*": "Multiply",
+                            "/": "Divide",
+                        }[op]
                         return (
                             f"{verb} {self._target(target)} by "
                             f"{self._value(extra)}."

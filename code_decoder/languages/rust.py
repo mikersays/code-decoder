@@ -145,6 +145,15 @@ _BLOCK_HEAD_RE = re.compile(
     r"(fn|struct|enum|trait|impl|mod|if|else|for|while|loop|match)\b"
 )
 
+#: `let x = match … {`, `total = if … {`, `return match … {` — a '{' that opens a
+#: body of steps whose job is to decide a *value*, not to run a block.
+_VALUE_BLOCK_HEAD_RE = re.compile(
+    r"^(?:return\s+|let\s+(?:mut\s+)?[^=;]*?=\s*|[\w.\[\]]+\s*=\s*)(match|if)\b"
+)
+
+#: `impl Foo {` on a line of its own (possibly Allman-joined already).
+_IMPL_OPEN_RE = re.compile(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?impl\b.*\{\s*$")
+
 #: `... Foo {` / `... some::Path {` — a struct or enum-variant value opening.
 _LITERAL_OPEN_RE = re.compile(r"(?:^|[^\w:])([A-Z]\w*(?:::\w+)*)\s*\{$")
 
@@ -180,6 +189,117 @@ def _matching_brace(line: str, i: int) -> int:
     return -1
 
 
+#: How many branches an if/else chain may have and still fit in one sentence.
+#: Longer than this and it is laid out as steps instead.
+_MAX_INLINE_BRANCHES = 4
+
+
+def _if_value_chain(expr: str, limit: int = 32) -> list[tuple[str | None, str]] | None:
+    """Break a value-producing if/else chain into (condition, answer) pairs.
+
+    ``if a { 1 } else if b { 2 } else { 3 }`` becomes
+    ``[('a', '1'), ('b', '2'), (None, '3')]`` — the last pair is the ``else``,
+    so its condition is None. Returns None unless the whole expression is one
+    complete chain ending in a plain ``else``: without that there is no single
+    value to talk about, so no honest sentence to write. ``if let`` chains are
+    refused too — their wording belongs to :meth:`_if_let`.
+    """
+    rest = expr.strip().rstrip(";").strip()
+    out: list[tuple[str | None, str]] = []
+    for _ in range(limit):
+        if rest.startswith("{"):  # the closing `else { … }`
+            close = _matching_brace(rest, 0)
+            if close == -1 or rest[close + 1 :].strip():
+                return None
+            body = rest[1:close].strip()
+            if not body or not out:
+                return None
+            out.append((None, body))
+            return out
+        if not re.match(r"^if\s+(?!let\b)", rest):
+            return None
+        open_i = _first_brace(rest)
+        if open_i == -1:
+            return None
+        close = _matching_brace(rest, open_i)
+        cond = rest[2:open_i].strip()
+        if close == -1 or not cond:
+            return None
+        body = rest[open_i + 1 : close].strip()
+        if not body:
+            return None
+        out.append((cond, body))
+        after = rest[close + 1 :].strip()
+        if not re.match(r"^else\b", after):
+            return None  # an `if` with no `else` cannot produce a value
+        rest = after[4:].strip()
+    return None
+
+
+def _simple_value_body(body: str) -> bool:
+    """Is this branch of a value-deciding if/else a single, sayable value?
+
+    One value fits in one sentence; several steps, or another block, has to be
+    laid out as steps instead.
+    """
+    body = body.strip()
+    if not body:
+        return False
+    if _find_top(body, ";") != -1:
+        return False
+    masked = _mask(body)
+    if "{" in masked or "}" in masked:
+        # `Point { x: 1 }` still reads as one value; a block of steps does not
+        return _struct_literal(_strip_parens(body), 0) is not None
+    if re.match(r"^(if|match|loop|while|for|unsafe)\b", body):
+        return False
+    return True
+
+
+def _one_line_match_arms_simple(inner: str) -> bool:
+    """Does every arm of a match written on one line answer with one value?
+
+    Arms that open a block of their own would need their steps split onto
+    lines of their own, which this pre-pass does not attempt — such a match
+    stays quoted verbatim rather than becoming a promise of steps that never
+    arrive.
+    """
+    pieces = _split_keeping(inner, ",")
+    if not pieces:
+        return False
+    for piece in pieces:
+        ai = _find_top(piece, "=>")
+        if ai == -1:
+            return False
+        body = piece[ai + 2 :].strip().rstrip(",").strip()
+        if not body or "{" in _mask(body) or _find_top(body, ";") != -1:
+            return False
+    return True
+
+
+def _unpack_value_block(rhs: str, keyword: str) -> bool:
+    """Should a one-line value-deciding block be split into steps?
+
+    A `match` reads best as one step per case. An `if` chain whose branches are
+    each a single value reads best as one sentence, so leave that one alone and
+    let :meth:`_let_stmt` say it; anything more tangled becomes steps.
+    """
+    if keyword == "match":
+        open_i = _first_brace(rhs)
+        if open_i == -1:
+            return False
+        close = _matching_brace(rhs, open_i)
+        if close == -1:
+            return False
+        return _one_line_match_arms_simple(rhs[open_i + 1 : close].strip())
+    chain = _if_value_chain(rhs)
+    if chain is None:
+        return False  # not a shape we can split reliably — keep it quoted whole
+    if len(chain) > _MAX_INLINE_BRANCHES:
+        return True  # too many branches to read in one breath
+    return not all(_simple_value_body(body) for _, body in chain)
+
+
 def _split_keeping(inner: str, sep: str) -> list[str]:
     """Split at top-level *sep*, putting the separator back on each piece."""
     parts = _split_top(inner, sep)
@@ -208,9 +328,18 @@ def _unpack_one_line_block(line: str, depth: int = 0) -> list[str]:
     if masked.count("{") != masked.count("}"):
         return [line]
     head_match = _BLOCK_HEAD_RE.match(stripped)
-    if not head_match:
-        return [line]
-    keyword = head_match.group(1)
+    if head_match:
+        keyword = head_match.group(1)
+    else:
+        # `let kind = match code { … };` — the braces open steps that decide a
+        # value, so they deserve splitting too, but only when the result reads
+        # better as steps than as one sentence.
+        value_head = _VALUE_BLOCK_HEAD_RE.match(_mask(stripped))
+        if not value_head:
+            return [line]
+        keyword = value_head.group(1)
+        if not _unpack_value_block(stripped[value_head.start(1) :], keyword):
+            return [line]
     open_i = _first_brace(stripped)
     if open_i == -1:
         return [line]
@@ -245,6 +374,30 @@ def _unpack_one_line_blocks(code: str) -> str:
             out.append(raw)
             continue
         out.extend(_unpack_one_line_block(raw))
+    return "\n".join(out)
+
+
+def _close_empty_impls(code: str) -> str:
+    """`impl Foo {` followed by nothing but `}` holds no abilities at all.
+
+    Putting the pair back on one line lets it get its own plain sentence
+    instead of promising a list of abilities that never arrives.
+    """
+    lines = code.splitlines()
+    out: list[str] = []
+    i, total = 0, len(lines)
+    while i < total:
+        line = lines[i]
+        if (
+            i + 1 < total
+            and lines[i + 1].strip() == "}"
+            and _IMPL_OPEN_RE.match(_mask(line))
+        ):
+            out.append(line.rstrip() + "}")
+            i += 2
+            continue
+        out.append(line)
+        i += 1
     return "\n".join(out)
 
 
@@ -1040,6 +1193,41 @@ def _value_phrase(expr: str) -> str:
     return v
 
 
+def _value_word(expr: str) -> str:
+    """Like _value, but never leaves bare backticks sitting mid-sentence."""
+    v = _value(expr)
+    if v.startswith("`"):
+        return f"whatever {v} works out to"
+    return v
+
+
+def _if_value_clauses(chain: list[tuple[str | None, str]]) -> str:
+    """One sentence for a whole if/else chain that decides a value.
+
+    'If 'total' is more than 3, it is "big"; otherwise it is "small".'
+    """
+    parts: list[str] = []
+    for i, (cond, body) in enumerate(chain):
+        answer = _value_word(body)
+        if cond is None:
+            parts.append(f"otherwise it is {answer}")
+        elif i == 0:
+            parts.append(f"If {_cond(cond)}, it is {answer}")
+        else:
+            parts.append(f"otherwise, if {_cond(cond)}, it is {answer}")
+    return "; ".join(parts) + "."
+
+
+def _sayable_if_value(expr: str) -> str | None:
+    """The one-sentence wording for a value-deciding if/else, or None."""
+    chain = _if_value_chain(expr)
+    if not chain or len(chain) > _MAX_INLINE_BRANCHES:
+        return None
+    if not all(_simple_value_body(body) for _, body in chain):
+        return None
+    return _if_value_clauses(chain)
+
+
 def _amount_phrase(expr: str) -> str:
     """Like _value_phrase, but reads well after 'Increase ... by ...'."""
     e = _strip_refs((expr or "").strip())
@@ -1292,7 +1480,12 @@ class RustTranslator(Translator):
             text = _flatten_block_comments(text)
         except Exception:  # pragma: no cover - defensive
             pass
-        for prepass in (join_wrapped_lines, _fold_literals, _unpack_one_line_blocks):
+        for prepass in (
+            join_wrapped_lines,
+            _close_empty_impls,
+            _fold_literals,
+            _unpack_one_line_blocks,
+        ):
             try:
                 text = prepass(text)
             except Exception:  # pragma: no cover - defensive
@@ -1344,15 +1537,23 @@ class RustTranslator(Translator):
 
         # lines that begin by closing a block
         if code.startswith("}"):
+            # the block that just closed tells us whether this chain is deciding
+            # a value or simply doing things
+            deciding = state.kinds.get(depth + 1, "") == "if:value"
             m = re.match(r"^\}\s*else\s+if\s+(?:let\s+(.+?)\s*=\s*)?(.+?)\s*\{$", code)
             if m:
                 if m.group(1):
                     sentence, _ = self._if_let(m.group(1), m.group(2), otherwise=True)
                 else:
-                    sentence, _ = self._if_header(m.group(2), otherwise=True)
+                    sentence, _ = self._if_header(
+                        m.group(2), otherwise=True, value=deciding
+                    )
                 exp.add(depth, sentence)
             elif re.match(r"^\}\s*else\s*\{$", code):
-                exp.add(depth, "Otherwise, do the following instead:")
+                if deciding:
+                    exp.add(depth, "Otherwise, work the value out like this instead:")
+                else:
+                    exp.add(depth, "Otherwise, do the following instead:")
             elif comment:
                 exp.add(depth, f'Note from the programmer: "{comment}"')
             return
@@ -1377,6 +1578,9 @@ class RustTranslator(Translator):
     def _statement(self, code: str, state: _State, depth: int) -> tuple[str, str]:
         """Return (plain-English sentence, kind of block this line opens)."""
         enclosing = state.kinds.get(depth, "")
+        # a branch of an if/match whose job is to decide a value, so its final
+        # expression reads as "The value is …" rather than as a handing back
+        value_ctx = enclosing in ("valuearm", "if:value")
         code = code.strip()
         opens_block = _mask(code).count("{") > _mask(code).count("}")
         ends_statement = code.endswith(";")
@@ -1471,6 +1675,30 @@ class RustTranslator(Translator):
                 f"Define a role called {quote(name)}: any kind of value counts "
                 f"as a {quote(name)} as long as it can do all of the following:",
                 "trait",
+            )
+
+        # an impl block with nothing in it: `impl Foo {}`
+        m = re.match(
+            r"^impl(?:<[^>]*>)?\s+((?:\w+::)*\w+)(?:<[^>]*>)?\s+for\s+"
+            r"((?:\w+::)*\w+)(?:<[^>]*>)?\s*\{\s*\}$",
+            code,
+        )
+        if m:
+            role = m.group(1).split("::")[-1]
+            owner = m.group(2).split("::")[-1]
+            return (
+                f"Every {quote(owner)} takes on the {quote(role)} role exactly "
+                "as it comes, with nothing of its own to add.",
+                "block",
+            )
+
+        m = re.match(r"^impl(?:<[^>]*>)?\s+((?:\w+::)*\w+)(?:<[^>]*>)?\s*\{\s*\}$", code)
+        if m:
+            owner = m.group(1).split("::")[-1]
+            return (
+                f"Set aside a place for the things every {quote(owner)} knows "
+                "how to do — for now there is nothing in it.",
+                "block",
             )
 
         m = re.match(
@@ -1618,10 +1846,10 @@ class RustTranslator(Translator):
         if is_tail:
             tail = _value(code)
             if not tail.startswith("`"):
-                # An arm of a match that is deciding a value always reads as a
-                # value; elsewhere, leave a plain call to be read as an action.
-                if enclosing == "valuearm":
-                    return f"the value is {tail}.", "block"
+                # A branch of an if/match that is deciding a value always reads
+                # as a value; elsewhere, leave a plain call to read as an action.
+                if value_ctx:
+                    return f"The value is {tail}.", "block"
                 if not tail.startswith("the answer from "):
                     return (
                         f"Hand back {_value_phrase(code)} as the answer of "
@@ -1636,8 +1864,8 @@ class RustTranslator(Translator):
         # a bare expression at the end of a block hands its value back
         tail = _value(code)
         if not tail.startswith("`"):
-            if enclosing == "valuearm":
-                return f"the value is {tail}.", "block"
+            if enclosing == "valuearm" or (value_ctx and is_tail):
+                return f"The value is {tail}.", "block"
             return (
                 f"Hand back {_value_phrase(code)} as the answer of these steps.",
                 "block",
@@ -1647,8 +1875,8 @@ class RustTranslator(Translator):
         # surrounding steps give back. Say so even when the expression itself
         # is too gnarly to put into words.
         if is_tail:
-            if enclosing == "valuearm":
-                return f"the value is whatever `{code}` works out to.", "block"
+            if value_ctx:
+                return f"The value is whatever `{code}` works out to.", "block"
             return (
                 f"Hand back whatever `{code}` works out to as the answer of "
                 "these steps.",
@@ -1756,12 +1984,20 @@ class RustTranslator(Translator):
         if gi != -1:
             guard = f" and {_cond(pat[gi + 4 :])}"
             pat = pat[:gi].strip()
+        # a match that is deciding a value keeps deciding it inside an arm that
+        # opens a block of its own, so that arm's last expression is the value
+        deciding = state.kinds.get(depth, "").startswith("match:value")
+        block_kind = "valuearm" if deciding else "block"
         intro = f"If {_pattern_words(pat)}{guard}"
         if body in ("{", ""):
-            return f"{intro}, then do the following:", "block"
+            return f"{intro}, then do the following:", block_kind
         body = body.rstrip(",").strip()
         if _mask(body).startswith("{") and _mask(body).endswith("}"):
-            return f"{intro}, then do the following:", "block"
+            return f"{intro}, then do the following:", block_kind
+        # an arm that answers with a small if/else of its own
+        clauses = _sayable_if_value(body)
+        if clauses:
+            return f"{intro}: {clauses[0].lower()}{clauses[1:]}", "block"
         sub = _State()
         if state.kinds.get(depth, "").startswith("match:value"):
             # This match is deciding a value, not ending the function: a bare
@@ -1888,8 +2124,14 @@ class RustTranslator(Translator):
     # if / if let / for headers
     # ------------------------------------------------------------------
 
-    def _if_header(self, cond: str, otherwise: bool = False) -> tuple[str, str]:
+    def _if_header(
+        self, cond: str, otherwise: bool = False, value: bool = False
+    ) -> tuple[str, str]:
         lead = "Otherwise, if" if otherwise else "If"
+        if value:
+            # part of an if/else chain that is deciding a value, not a block of
+            # things to do
+            return f"{lead} {_cond(cond)}, work the value out like this:", "if:value"
         return f"{lead} {_cond(cond)}, then do the following:", "block"
 
     def _if_let(self, pat: str, expr: str, otherwise: bool = False) -> tuple[str, str]:
@@ -2062,9 +2304,22 @@ class RustTranslator(Translator):
             if m:
                 return (
                     f"Create a value called {quote(name)}{mut_note}. To decide "
-                    f"what it holds: if {_cond(m.group(1))}, then:",
-                    "block",
+                    f"what it holds: if {_cond(m.group(1))}, work it out like "
+                    "this:",
+                    "if:value",
                 )
+
+        # let label = if total > 3 { "big" } else { "small" };
+        clauses = _sayable_if_value(expr)
+        if clauses:
+            if fresh:
+                lead = (
+                    f"Create a fresh value called {quote(name)} — from here on, "
+                    f"{quote(name)} means this new one."
+                )
+            else:
+                lead = f"Create a value called {quote(name)}{twords}{mut_note}."
+            return f"{lead} {clauses}", "block"
 
         verb = (
             f"Create a fresh value called {quote(name)} — from here on, "
@@ -2091,10 +2346,11 @@ class RustTranslator(Translator):
             return f"Increase {t} by {_amount_phrase(val)}."
         if op == "-=":
             return f"Decrease {t} by {_amount_phrase(val)}."
+        # The same wording as `total = total * 3`, so both spellings read alike.
         if op == "*=":
-            return f"Multiply {t} by {v}."
+            return f"Multiply {t} by {_amount_phrase(val)}."
         if op == "/=":
-            return f"Divide {t} by {v}."
+            return f"Divide {t} by {_amount_phrase(val)}."
         return f"Replace {t} with the remainder of dividing it by {v}."
 
     def _plain_assign(self, left: str, right: str) -> tuple[str, str]:
@@ -2122,15 +2378,25 @@ class RustTranslator(Translator):
         acc = self._accumulate(left, right)
         if acc:
             return acc, "block"
+        clauses = _sayable_if_value(right)
+        if clauses:
+            return (
+                f"Change {_value(left)} to a value worked out like this: "
+                f"{clauses[0].lower()}{clauses[1:]}",
+                "block",
+            )
         return f"Change {_value(left)} to {_value_phrase(right)}.", "block"
 
     @staticmethod
     def _accumulate(left: str, right: str) -> str | None:
-        """`total = total + price` really means "Increase 'total' by 'price'."
+        """`total = total + price` really means "Increase 'total' by 'price'",
+        and `total = total * 3` means "Multiply 'total' by 3."
 
-        Only fires when the target is the first thing being added up, and
-        only for adding (any number of times) or a single subtraction:
-        `total = total - a - b` is *not* a decrease by "a minus b".
+        Only fires when the target is the first thing being worked on, and only
+        for adding (any number of times) or a single subtraction, times or
+        divided-by: `total = total - a - b` is *not* a decrease by "a minus b",
+        and `total = total * 3 + 5` multiplies before it adds, so it is no
+        multiply by "3 + 5" either.
         """
         ops = _top_arith_ops(right)
         if not ops:
@@ -2139,7 +2405,7 @@ class RustTranslator(Translator):
         if op == "+":
             if any(o != "+" for _, o in ops):
                 return None
-        elif op == "-":
+        elif op in "-*/":
             if len(ops) != 1:
                 return None
         else:
@@ -2151,6 +2417,10 @@ class RustTranslator(Translator):
         t = _value(left)
         if op == "-":
             return f"Decrease {t} by {_amount_phrase(rest)}."
+        if op == "*":
+            return f"Multiply {t} by {_amount_phrase(rest)}."
+        if op == "/":
+            return f"Divide {t} by {_amount_phrase(rest)}."
         if rest.startswith('"'):
             return f"Add {_amount_phrase(rest)} onto the end of {t}."
         return f"Increase {t} by {_amount_phrase(rest)}."
@@ -2173,6 +2443,12 @@ class RustTranslator(Translator):
             return (
                 f"Give up here and hand back an error answer holding "
                 f"{_value(m.group(1))}, so whoever asked knows it failed."
+            )
+        clauses = _sayable_if_value(rest)
+        if clauses:
+            return (
+                "Hand back an answer worked out like this: "
+                f"{clauses[0].lower()}{clauses[1:]}"
             )
         return f"Hand back {_value_phrase(rest)} as the answer."
 

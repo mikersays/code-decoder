@@ -68,6 +68,24 @@ _COMPARE_WORDS = {
     ast.IsNot: "is not exactly",
 }
 
+# The plain-English opposite of each comparison above, so that "not (a == b)"
+# can be read out as one smooth phrase instead of a negated one. Each entry is
+# the literal English negation of its counterpart ("is at most" -> "is more
+# than"), never a swap of the code operator, so it stays true even for values
+# that compare in unusual ways.
+_NEGATED_COMPARE_WORDS = {
+    ast.Eq: "is not equal to",
+    ast.NotEq: "is equal to",
+    ast.Lt: "is not less than",
+    ast.LtE: "is more than",
+    ast.Gt: "is not greater than",
+    ast.GtE: "is less than",
+    ast.In: "is not one of the items in",
+    ast.NotIn: "is one of the items in",
+    ast.Is: "is not exactly",
+    ast.IsNot: "is exactly",
+}
+
 _BINOP_WORDS = {
     ast.Add: "plus",
     ast.Sub: "minus",
@@ -214,19 +232,65 @@ class _Walker:
         if self._is_value_expr(node):
             return f"{self.describe(node)} is not empty or zero"
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-            if self._is_number_expr(node.operand):
-                return f"{self.describe(node.operand)} is zero"
-            if self._is_value_expr(node.operand):
-                return f"{self.describe(node.operand)} is empty or zero"
-            if isinstance(node.operand, ast.BoolOp):
-                return (
-                    "it is not the case that "
-                    f"({self._condition(node.operand)})"
-                )
+            return self._negated_condition(node.operand)
         if isinstance(node, ast.BoolOp):
             word = " and " if isinstance(node.op, ast.And) else " or "
             return word.join(self._grouped_condition(v) for v in node.values)
         return self.describe(node)
+
+    def _negated_condition(self, operand) -> str:
+        """Describe the yes/no test "this expression is false"."""
+        if self._is_number_expr(operand):
+            return f"{self.describe(operand)} is zero"
+        if self._is_value_expr(operand):
+            return f"{self.describe(operand)} is empty or zero"
+        if isinstance(operand, ast.BoolOp):
+            return f"it is not the case that ({self._condition(operand)})"
+        if isinstance(operand, ast.UnaryOp) and isinstance(operand.op, ast.Not):
+            # "not not x" only asks whether x has something in it; saying
+            # "not the case that not the case that" would be unreadable.
+            return self._condition(operand.operand)
+        return f"it is not the case that {self._condition(operand)}"
+
+    def _describe_not_value(self, operand) -> str:
+        """Describe "not X" where the yes/no answer is itself the value used.
+
+        A test can be introduced with "if it is not the case that ...", but
+        stored or handed back it would stutter ("set it to it is not the case
+        that ..."), so word it as the answer to a question instead.
+        """
+        if isinstance(operand, ast.Constant):
+            # "not True" is simply false, and "not 0" is simply true.
+            return "false" if operand.value else "true"
+        if self._is_number_expr(operand):
+            return f"whether {self.describe(operand)} is zero"
+        if isinstance(operand, ast.UnaryOp) and isinstance(operand.op, ast.Not):
+            # "not not x" only asks whether x has something in it.
+            return f"whether {self._condition(operand.operand)}"
+        if isinstance(operand, ast.Compare):
+            flipped = self._describe_negated_compare(operand)
+            if flipped is not None:
+                return f"whether {flipped}"
+            inner = self._condition(operand)
+            if len(operand.ops) > 1:
+                # A chain such as 0 < n < 9 reads as two joined tests, so keep
+                # it visibly inside the "opposite of".
+                inner = f"({inner})"
+            return f"the opposite of whether {inner}"
+        if isinstance(operand, ast.BoolOp):
+            return f"the opposite of whether ({self._condition(operand)})"
+        return f"whether {self.describe(operand)} is empty or zero"
+
+    def _describe_negated_compare(self, node: ast.Compare) -> str | None:
+        """Say the opposite of a single comparison, or None if we cannot."""
+        if len(node.ops) != 1:
+            return None
+        word = _NEGATED_COMPARE_WORDS.get(type(node.ops[0]))
+        if word is None:
+            return None
+        left = self.describe(node.left)
+        right = self.describe(node.comparators[0])
+        return f"{left} {word} {right}"
 
     def verbatim(self, node) -> str:
         try:
@@ -293,11 +357,7 @@ class _Walker:
 
         if isinstance(node, ast.UnaryOp):
             if isinstance(node.op, ast.Not):
-                inner = self.describe(node.operand)
-                if isinstance(node.operand, ast.BoolOp):
-                    # Keep "not (A or B)" apart from "not A, or B".
-                    inner = f"({inner})"
-                return f"it is not the case that {inner}"
+                return self._describe_not_value(node.operand)
             if isinstance(node.op, ast.USub):
                 if isinstance(node.operand, ast.Constant) and isinstance(
                     node.operand.value, (int, float)
@@ -1179,11 +1239,17 @@ class _Walker:
                     depth, text + " and display whatever it hands back on the screen."
                 )
                 return
-            self.exp.add(
-                depth,
-                f"Display {self.describe(arg)} on the screen"
-                f"{self._print_tail(call)}.",
-            )
+            described = self.describe(arg)
+            tail = self._print_tail(call)
+            # "Display the text "…", with the blank filled in by 'total' on the
+            # screen" strands the destination behind the fill-in clause, so it
+            # reads as though the blank were filled in by "'total' on the
+            # screen". Long or comma-carrying descriptions go after the colon
+            # instead, the same shape the JavaScript translator uses.
+            if "," in described or len(described) > 60:
+                self.exp.add(depth, f"Display this on the screen{tail}: {described}.")
+            else:
+                self.exp.add(depth, f"Display {described} on the screen{tail}.")
             return
         args = _join([self.describe(a) for a in call.args])
         kwargs = {kw.arg: kw.value for kw in call.keywords if kw.arg}

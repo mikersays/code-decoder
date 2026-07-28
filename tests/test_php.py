@@ -929,5 +929,113 @@ class TestPhpSharedWording(unittest.TestCase):
         self.assertIn("Hand back 42 as the answer.", out)
 
 
+class TestPhpOneLineBlocks(unittest.TestCase):
+    """A block squeezed onto one line gets read the same as a spelled-out one.
+
+    Small PHP holders are routinely written ``class C { ... }`` on a single
+    line. That used to be quoted whole ("Run this instruction: ...") so
+    nothing at all about the class was explained.
+    """
+
+    def test_one_line_class_with_a_method_is_fully_explained(self):
+        out = php("<?php\nclass Counter { public function bump($a) { return $a + 1; } }")
+        self.assertNotIn("Run this instruction", out)
+        self.assertIn("Define a blueprint called 'Counter'", out)
+        self.assertIn("Give every counter an ability called 'bump'", out)
+        self.assertIn("To use it, you give it 'a'", out)
+        self.assertIn("Hand back 'a' plus 1 as the answer.", out)
+
+    def test_one_line_class_of_only_values_lists_them(self):
+        out = php("<?php\nclass Point { public $x = 0; public $y = 0; }")
+        self.assertNotIn("Run this instruction", out)
+        self.assertIn("Each one keeps track of:", out)
+        self.assertIn("Every point keeps track of its own 'x', starting as 0.", out)
+        self.assertIn("Every point keeps track of its own 'y', starting as 0.", out)
+
+    def test_one_line_class_steps_are_nested_under_their_headings(self):
+        out = php(
+            "<?php\n"
+            "final class Money { private $cents = 0;"
+            " public function add($n) { $this->cents += $n; } }"
+        )
+        lines = [l for l in out.splitlines() if l.strip()]
+        indent = lambda l: len(l) - len(l.lstrip())  # noqa: E731
+        blueprint = next(l for l in lines if "blueprint called 'Money'" in l)
+        ability = next(l for l in lines if "ability called 'add'" in l)
+        body = next(l for l in lines if "Increase" in l)
+        self.assertLess(indent(blueprint), indent(ability))
+        self.assertLess(indent(ability), indent(body))
+
+    def test_one_line_interface_and_trait_are_read_too(self):
+        out = php("<?php\ninterface Shape { public function area(): float; }")
+        self.assertIn("Define a role called 'Shape'", out)
+        self.assertIn("Be asked to 'area'", out)
+        out = php('<?php\ntrait Greet { public function hi() { echo "hi"; } }')
+        self.assertIn("reusable bundle of abilities called 'Greet'", out)
+        self.assertIn('Display the message "hi" on the screen.', out)
+
+    def test_one_line_function_holding_a_block_no_longer_loses_its_body(self):
+        out = php('<?php\nfunction outer($x) { if ($x > 1) { echo "big"; } }')
+        self.assertIn("Define a set of instructions called 'outer'", out)
+        # the heading promised steps, so the steps have to appear
+        self.assertIn("If 'x' is more than 1, then do the following:", out)
+        self.assertIn('Display the message "big" on the screen.', out)
+
+    def test_one_line_nested_ifs_nest_instead_of_stacking_conditions(self):
+        out = php("<?php\nif ($a) { if ($b) { echo 1; } }")
+        self.assertIn("If 'a' is true, then do the following:", out)
+        self.assertIn("If 'b' is true, then do the following:", out)
+        self.assertIn("Display 1 on the screen.", out)
+
+    def test_one_line_try_with_a_block_inside_keeps_both_halves(self):
+        out = php('<?php\ntry { if ($x) { a(); } } catch (Exception $e) { b(); }')
+        self.assertIn("Try the following steps", out)
+        self.assertIn("Run the set of instructions called 'a'.", out)
+        self.assertIn("If anything went wrong in the part above", out)
+        self.assertIn("Run the set of instructions called 'b'.", out)
+
+    def test_a_note_after_a_one_line_class_is_read_before_it(self):
+        out = php("<?php\nclass Tiny { public $n = 1; } // a small holder\n$z = 2;")
+        lines = [l for l in out.splitlines() if l.strip()]
+        note = next(i for i, l in enumerate(lines) if "a small holder" in l)
+        head = next(i for i, l in enumerate(lines) if "blueprint called 'Tiny'" in l)
+        field = next(i for i, l in enumerate(lines) if "its own 'n'" in l)
+        self.assertLess(note, head)
+        self.assertLess(head, field)
+
+    def test_braces_inside_quoted_text_are_not_treated_as_blocks(self):
+        out = php("""<?php\nclass Weird { public $s = "a } b { c"; }""")
+        self.assertIn('starting as "a } b { c"', out)
+        self.assertIn("Define a blueprint called 'Weird'", out)
+
+    def test_a_one_line_loop_body_still_reads_as_one_sentence(self):
+        # taking these apart would undo the friendlier folded wording
+        out = php("<?php\nwhile ($i < 3) { echo $i; }").lower()
+        self.assertIn("each time: display the value of 'i' on the screen.", out)
+        out = php("<?php\nif ($x) { echo 1; } else { echo 2; }").lower()
+        self.assertIn("if 'x' is true, then: display 1 on the screen.", out)
+        self.assertIn("otherwise: display 2 on the screen.", out)
+
+    def test_a_value_holding_a_choice_table_is_left_whole(self):
+        # `match (...) { ... }` braces belong to an expression, not to a block
+        out = php('<?php\n$r = match ($x) { 1 => "a", 2 => "b" };')
+        self.assertIn('`match ($x) { 1 => "a", 2 => "b" }`', out)
+
+    def test_a_list_of_named_choices_stays_quoted_whole(self):
+        # nothing reads PHP's named-choice lists yet, so it must not be
+        # chopped into pieces that each say nothing
+        out = php("<?php\nenum Suit { case Hearts; case Spades; }")
+        self.assertIn(
+            "Run this instruction: `enum Suit { case Hearts; case Spades; }`", out
+        )
+
+    def test_hundreds_of_blocks_on_one_line_stay_fast(self):
+        code = "<?php\nclass C {" + "{}" * 50_000 + "}"
+        start = time.perf_counter()
+        out = translate(code, language="php")
+        self.assertLess(time.perf_counter() - start, 2.0)
+        self.assertTrue(out.strip())
+
+
 if __name__ == "__main__":
     unittest.main()

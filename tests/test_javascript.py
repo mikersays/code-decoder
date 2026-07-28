@@ -468,17 +468,22 @@ class TestJavaScriptRegressions(unittest.TestCase):
 
     def test_chained_map_filter_is_not_mangled(self):
         out = js("const names = users.map(u => u.name).filter(Boolean);")
-        self.assertIn("`users.map(u => u.name).filter(Boolean)`", out)
+        self.assertIn("taking 'users' and running these steps on it", out)
+        self.assertIn("`map(u => u.name)`, then `filter(Boolean)`", out)
         self.assertNotIn("u.name).filter(Boolean`", out)
 
     def test_chained_filter_map_is_not_mangled(self):
         out = js("const x = nums.filter(n => n > 1).map(n => n * 2);")
-        self.assertIn("`nums.filter(n => n > 1).map(n => n * 2)`", out)
+        self.assertIn("taking 'nums' and running these steps on it", out)
+        self.assertIn("`filter(n => n > 1)`, then `map(n => n * 2)`", out)
         self.assertNotIn("keeps only the items", out)
 
     def test_chained_map_reduce_is_not_described_as_a_list(self):
         out = js("const t = items.map(i => i.price).reduce((a, b) => a + b, 0);")
-        self.assertIn("`items.map(i => i.price).reduce((a, b) => a + b, 0)`", out)
+        self.assertIn("taking 'items' and running these steps on it", out)
+        self.assertIn(
+            "`map(i => i.price)`, then `reduce((a, b) => a + b, 0)`", out
+        )
         self.assertNotIn("Make a new list", out)
 
     def test_unchained_map_filter_reduce_still_read_plainly(self):
@@ -767,6 +772,41 @@ class TestSharedGlossary(unittest.TestCase):
         self.assertEqual(out.count("Decrease 'total' by the value of 'price'."), 2)
         self.assertNotIn("Change 'total' to", out)
 
+    def test_scaling_into_itself_reads_the_shared_way(self):
+        out = js(
+            "total = total * 3;\ntotal *= 3;\ntotal /= 3;\ntotal = total / 3;\n"
+        )
+        self.assertEqual(out.count("Multiply 'total' by 3."), 2)
+        self.assertEqual(out.count("Divide 'total' by 3."), 2)
+        self.assertNotIn("Change 'total' to", out)
+        self.assertNotIn("'total' times 3", out)
+        self.assertNotIn("'total' divided by 3", out)
+
+    def test_multiply_and_divide_reach_properties(self):
+        out = js("this.total = this.total * 3;\ncart.total = cart.total / 2;\n")
+        self.assertIn("Multiply this object's 'total' by 3.", out)
+        self.assertIn("Divide the 'total' of 'cart' by 2.", out)
+
+    def test_a_longer_product_is_not_folded_into_multiply(self):
+        # `total * 3 + 5` multiplies before it adds, and `total / a / b` divides
+        # by both — neither is "by 3 + 5" or "by 'a' divided by 'b'".
+        out = js("total = total * 3 + 5;\nn = n / a / b;\n")
+        self.assertNotIn("Multiply 'total'", out)
+        self.assertNotIn("Divide 'n'", out)
+        self.assertIn("'n' divided by 'a' divided by 'b'", out)
+
+    def test_scaling_something_else_keeps_the_ordinary_wording(self):
+        out = js("total = other * 3;\nn = 3 * n;\n")
+        self.assertNotIn("Multiply", out)
+        self.assertIn("Change 'total' to 'other' times 3.", out)
+        self.assertIn("Change 'n' to 3 times 'n'.", out)
+
+    def test_a_longer_subtraction_is_not_folded_into_decrease(self):
+        # `total - a - b` takes both away; it is no decrease by "a minus b".
+        out = js("total = total - a - b;")
+        self.assertNotIn("Decrease", out)
+        self.assertIn("Change 'total' to 'total' minus 'a' minus 'b'.", out)
+
     def test_text_accumulation_adds_onto_the_end(self):
         out = js('note += "!";\nnote = note + "?";\n')
         self.assertIn('Add the text "!" onto the end of \'note\'.', out)
@@ -812,6 +852,137 @@ class TestSharedGlossary(unittest.TestCase):
         out = js('if (typeof x === "string") {\n  ok();\n}\n')
         self.assertIn("'x' is some text", out)
         self.assertNotIn("a piece of text", out)
+
+
+class TestCallsInsideCalls(unittest.TestCase):
+    """A call handed to another call used to stack "giving it ..." clauses, so
+    the reader could not tell which call was handed what."""
+
+    def assertNoStackedGiving(self, out):
+        for stacked in (
+            "giving it the result of using",
+            "giving it the answer from running",
+            "giving it the result of taking",
+        ):
+            self.assertNotIn(stacked, out)
+
+    def test_call_handed_to_a_call_is_quoted_not_stacked(self):
+        out = js("const r = Math.max(Math.min(a, b), c);")
+        self.assertIn("the result of using the 'max' ability of 'Math'", out)
+        self.assertIn("giving it `Math.min(a, b)` and the value of 'c'", out)
+        self.assertNoStackedGiving(out)
+
+    def test_calls_nested_four_deep_still_read_as_one_sentence(self):
+        out = js("const e = foo(bar(baz(qux(1))));")
+        self.assertIn("the answer from running the instructions called 'foo'", out)
+        self.assertIn("giving it `bar(baz(qux(1)))`", out)
+        self.assertEqual(out.count("giving it"), 1)
+        self.assertNoStackedGiving(out)
+
+    def test_statement_that_hands_a_call_to_a_call_is_not_stacked(self):
+        out = js("a.b(c.d(1));\nsave(load(1));\n")
+        self.assertIn("Use the 'b' ability of 'a', giving it `c.d(1)`.", out)
+        self.assertIn(
+            "Run the set of instructions called 'save', giving it `load(1)`.", out
+        )
+        self.assertNoStackedGiving(out)
+
+    def test_one_call_on_its_own_still_reads_in_full(self):
+        out = js('const v = names.join(", ");\nconst n = f(a, b);\n')
+        self.assertIn(
+            "the result of using the 'join' ability of 'names', giving it "
+            'the text ", "',
+            out,
+        )
+        self.assertIn(
+            "the answer from running the instructions called 'f', giving it "
+            "the value of 'a' and the value of 'b'",
+            out,
+        )
+
+    def test_a_call_in_a_list_of_things_keeps_the_items_apart(self):
+        out = js("const arr = [f(1), g(2)];\nel.setAttribute('t', names.join(''));")
+        self.assertIn("containing `f(1)` and `g(2)`", out)
+        self.assertIn("giving it the text \"t\" and `names.join('')`", out)
+        self.assertNoStackedGiving(out)
+
+    def test_a_two_way_choice_handed_to_a_call_is_bracketed(self):
+        out = js("report(a > b ? f(1) : g(2), 3);")
+        self.assertIn(
+            "giving it (`f(1)` if 'a' is more than 'b', otherwise `g(2)`) and 3",
+            out,
+        )
+
+    def test_a_small_set_of_instructions_is_still_spelled_out(self):
+        # its wording is fenced off by brackets of its own, so nesting is fine
+        out = js("items.map(x => f(x, 1));")
+        self.assertIn(
+            "a small set of instructions (given 'x', it works out and hands "
+            "back the answer from running the instructions called 'f', giving "
+            "it the value of 'x' and 1)",
+            out,
+        )
+
+
+class TestChainsReadAsSteps(unittest.TestCase):
+    """One call after another on the same starting value is told as a sequence,
+    the way the Java translator tells it — never as nested "the result of ...
+    of the result of ..." wording."""
+
+    def test_chain_reads_as_steps_one_after_another(self):
+        out = js('const b = items.map(x => x.n).join(", ");')
+        self.assertIn(
+            "the result of taking 'items' and running these steps on it, "
+            'one after another: `map(x => x.n)`, then `join(", ")`',
+            out,
+        )
+        self.assertNotIn("the result of using the 'join' ability", out)
+
+    def test_every_step_of_a_long_chain_survives(self):
+        out = js('const x = items.filter(isActive).map(toName).join(", ");')
+        self.assertIn(
+            '`filter(isActive)`, then `map(toName)`, then `join(", ")`', out
+        )
+
+    def test_a_chain_on_something_named_in_two_parts_keeps_the_owner(self):
+        out = js("const names = data.items.map(i => i.name).sort();")
+        self.assertIn("taking the 'items' of 'data' and running these steps", out)
+        self.assertIn("`map(i => i.name)`, then `sort()`", out)
+
+    def test_a_chain_inside_a_test_stays_quoted(self):
+        # mid-sentence the step list would run on into "is exactly equal to"
+        out = js('if (str.trim().toLowerCase() === "yes") {\n  go();\n}\n')
+        self.assertIn("`str.trim().toLowerCase()` is exactly equal to", out)
+        self.assertNotIn("one after another", out)
+
+    def test_a_chain_handed_to_a_call_stays_quoted(self):
+        out = js('el.setAttribute("title", names.map(f).join(", "));')
+        self.assertIn('giving it the text "title" and `names.map(f).join(", ")`', out)
+        self.assertNotIn("one after another", out)
+
+    def test_a_chain_that_is_rounded_off_keeps_the_rounding_plain(self):
+        out = js("const g = cart.getItems().count().toFixed(2);")
+        self.assertIn("`cart.getItems().count()`, rounded to 2 decimal places", out)
+
+    def test_a_single_call_is_not_dressed_up_as_a_sequence(self):
+        out = js("const y = cart.getItems();")
+        self.assertIn("the result of using the 'getItems' ability of 'cart'", out)
+        self.assertNotIn("one after another", out)
+
+    def test_a_safe_chain_with_question_marks_stays_verbatim(self):
+        # `?.` can stop part-way through; a step list would not say that
+        out = js("const x = obj?.b(1).c(2);")
+        self.assertIn("`obj?.b(1).c(2)`", out)
+        self.assertNotIn("one after another", out)
+
+    def test_a_chain_thousands_of_calls_long_finishes_quickly(self):
+        import time
+
+        code = "const x = a" + ".b(1)" * 20000 + ";"
+        started = time.monotonic()
+        out = js(code)
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertIn("'x'", out)
 
 
 if __name__ == "__main__":

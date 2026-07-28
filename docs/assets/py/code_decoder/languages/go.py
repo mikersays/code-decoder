@@ -461,13 +461,22 @@ def _arith(expr: str, d: int) -> str | None:
     return word.join(descs)
 
 
+_SELF_OP_VERBS = {
+    "+": "Increase",
+    "-": "Decrease",
+    "*": "Multiply",
+    "/": "Divide",
+}
+
+
 def _accum_parts(left: str, right: str) -> tuple[str, list[str]] | None:
     """For ``total = total + price``, return ``("+", ["price"])`` — or None.
 
     Spelling that out as "change 'total' to 'total' plus 'price'" restates the
     code instead of explaining it, so the caller says "Increase ... by ..."
-    instead. Only ``+`` and ``-`` qualify, and only when the target really is
-    one of the values being added up.
+    instead. ``total = total * 3`` reads as "Multiply ... by ..." the same way.
+    Only ``+ - * /`` qualify, and only when the target really is the first of
+    the values being worked on.
     """
     left = left.strip()
     if not left:
@@ -497,13 +506,20 @@ def _accum_parts(left: str, right: str) -> tuple[str, list[str]] | None:
     if len(kinds) != 1:
         return None
     op = kinds.pop()
-    if op not in "+-":
+    if op not in "+-*/":
         return None
     pieces, start = [], 0
     for i in ops:
         pieces.append(right[start:i].strip())
         start = i + 1
     pieces.append(right[start:].strip())
+    if op in "*/":
+        # Only one extra piece is safe here: `total / a / b` divides by both,
+        # which is not the same as dividing by `a / b`, and whole-number
+        # division makes even `total * a / b` a different sum from `a / b`.
+        if len(pieces) == 2 and pieces[0] == left:
+            return op, pieces[1:]
+        return None
     if pieces[0] == left:
         return op, pieces[1:]
     # `total = 1 + total` adds up to the same thing; subtracting does not.
@@ -1882,10 +1898,11 @@ class GoTranslator(Translator):
             return f"Increase {t} by {_value(val)}."
         if op == "-=":
             return f"Decrease {t} by {_value(val)}."
+        # The same wording as `total = total * 3`, so both spellings read alike.
         if op == "*=":
-            return f"Multiply {t} by {v}."
+            return f"Multiply {t} by {_value(val)}."
         if op == "/=":
-            return f"Divide {t} by {v}."
+            return f"Divide {t} by {_value(val)}."
         return f"Replace {t} with the remainder of dividing it by {v}."
 
     def _plain_assign(self, left: str, right: str) -> tuple[str, str]:
@@ -1922,8 +1939,7 @@ class GoTranslator(Translator):
             vals = _join([_value(r) for r in rest])
             if op == "+" and any(r.startswith(('"', "`")) for r in rest):
                 return f"Add {vals} onto the end of {t}.", "block"
-            word = "Increase" if op == "+" else "Decrease"
-            return f"{word} {t} by {vals}.", "block"
+            return f"{_SELF_OP_VERBS[op]} {t} by {vals}.", "block"
         # m[key] = value, xs[i] = value, l.tasks[i].Done = value
         parts = _index_parts(left)
         if parts:

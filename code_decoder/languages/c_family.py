@@ -238,6 +238,27 @@ def _join_stream_continuations(code: str) -> str:
     return "\n".join(out)
 
 
+def _split_top_arith(masked: str) -> bool:
+    """True if any arithmetic operator sits at the top level of this expression.
+
+    Used to keep "Multiply 'total' by ..." honest: it may only fold in a single
+    value, because `total * a + b` and `total / a / b` do not regroup.
+    """
+    depth = 0
+    for i, ch in enumerate(masked):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and ch in "+-*/%":
+            before = masked[i - 1] if i else ""
+            after = masked[i + 1] if i + 1 < len(masked) else ""
+            if before in "+-*/%=<>!&|(" or before == "" or after in "+-=>":
+                continue  # a sign, ++, +=, -> and friends, not an operator here
+            return True
+    return False
+
+
 def _split_top(expr: str, sep: str) -> list[str]:
     """Split on a single character at nesting depth 0, ignoring strings."""
     masked = _mask(expr)
@@ -328,6 +349,66 @@ _DECL_TYPE_RE = re.compile(
 _DECLARATOR_RE = re.compile(r"^(\**)\s*(\w+)\s*(?:\[([^\]]*)\])?\s*(?:=\s*(.+))?$")
 
 
+# ----------------------------------------------------------------------
+# What is this name?  A look-up table keyed by anything, or a numbered list?
+#
+# `totals[name] += 1` only reads correctly once we know whether the brackets
+# hold a key or a position, and that is decided by the declaration, not by the
+# line itself.  These helpers do one cheap sweep over the file up front.
+# ----------------------------------------------------------------------
+
+# std::map / unordered_map / multimap / flat_map — anything keyed.
+_MAP_TYPE_RE = re.compile(r"\b(?:std\s*::\s*)?(?:unordered_|flat_)?(?:multi)?map\s*<")
+
+# Containers held in a numbered order, and the kind of thing they hold.
+_LIST_TYPE_RE = re.compile(r"\b(?:std\s*::\s*)?(vector|deque|list|array)\s*<")
+
+# `using Ages = ` in front of a type.
+_USING_ALIAS_RE = re.compile(r"^using\s+(\w+)\s*=$")
+# `auto ages = ` / `Ages ages = ` in front of a type.
+_ASSIGNED_NAME_RE = re.compile(r"^(?:\w+\s+)?(\w+)\s*=$")
+
+# How far a template's `<` is allowed to look for its matching `>`, and how
+# many types one line may declare. Real code stays far inside both; the caps
+# keep a pathological 100k-character line from turning the sweep into a crawl.
+_ANGLE_WINDOW = 400
+_MATCHES_PER_LINE = 40
+
+
+def _angle_end(masked: str, start: int) -> int:
+    """Position of the `>` that closes the `<` at *start*, or -1 if there is none."""
+    depth = 0
+    for i in range(start, min(len(masked), start + _ANGLE_WINDOW)):
+        ch = masked[i]
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _declared_name(tail: str, allow_call: bool = False) -> str:
+    """The name being declared right after a type: `& totals) ...` -> `totals`.
+
+    Empty when the type is not followed by a name at all, or — unless
+    *allow_call* says otherwise — when the name is followed by `(`, which is
+    either a set of instructions handing the type back or a set-up call.
+    """
+    m = re.match(r"^[\s&*]*([A-Za-z_]\w*)", tail)
+    if not m or m.group(1) in _KEYWORDS:
+        return ""
+    if not allow_call and tail[m.end():].lstrip()[:1] == "(":
+        return ""
+    return m.group(1)
+
+
+def _strip_comment(masked: str) -> str:
+    cut = masked.find("//")
+    return masked if cut == -1 else masked[:cut]
+
+
 @register
 class CTranslator(Translator):
     name = "c"
@@ -386,6 +467,14 @@ class CTranslator(Translator):
             self._lines = list(iter_code_lines(source))
         except Exception:  # pragma: no cover - defensive
             self._lines = []
+        # One sweep over the declarations before translating a single line, so
+        # `totals[name]` can say "entry" and `arr[i]` can say "position".
+        try:
+            self._scan_declarations()
+        except Exception:  # pragma: no cover - defensive
+            self._lookup_names = set()
+            self._list_item_types = {}
+            self._blueprint_fields = {}
         for self._index, (depth, line) in enumerate(self._lines):
             try:
                 self._handle_line(exp, depth, line)
@@ -395,6 +484,188 @@ class CTranslator(Translator):
                 except Exception:  # pragma: no cover - defensive
                     pass
         return exp
+
+    # ------------------------------------------------------------------
+    # what the declarations say about each name
+    # ------------------------------------------------------------------
+
+    # Safe defaults, so a helper called on its own never trips over missing
+    # state. Every run of translate() replaces all three.
+    _lookup_names: set = frozenset()
+    _list_item_types: dict = {}
+    _blueprint_fields: dict = {}
+
+    # A file with more declarations than this is not being read by a human
+    # anyway; the cap keeps the sweep quick on generated input.
+    _MAX_DECL_SCAN = 5000
+    # How far into one blueprint body the sweep will read looking for its
+    # pieces. No blueprint a person can follow lists more than this, and the cap
+    # keeps thousands of blueprints inside each other from becoming a crawl.
+    _MAX_FIELD_PEEK = 500
+
+    def _scan_declarations(self) -> None:
+        """Note which names hold a look-up table, which hold a numbered list of
+        what, and which blueprints can be filled in by position."""
+        lines = [
+            _strip_comment(_mask(raw))[:4000]
+            for _d, raw in self._lines[: self._MAX_DECL_SCAN]
+        ]
+        names: set[str] = set()
+        aliases: set[str] = set()
+        item_types: dict[str, str] = {}
+        for masked in lines:
+            for count, m in enumerate(_MAP_TYPE_RE.finditer(masked)):
+                if count >= _MATCHES_PER_LINE:
+                    break
+                end = _angle_end(masked, m.end() - 1)
+                if end == -1:
+                    continue
+                head = masked[: m.start()].strip()
+                alias = _USING_ALIAS_RE.match(head)
+                if alias:                      # using Ages = std::map<...>;
+                    aliases.add(alias.group(1))
+                    continue
+                name = _declared_name(masked[end + 1:])
+                if not name:
+                    # auto ages = std::map<...>{};
+                    assigned = _ASSIGNED_NAME_RE.match(head)
+                    if assigned and assigned.group(1) not in _KEYWORDS:
+                        names.add(assigned.group(1))
+                    continue
+                if head.startswith("typedef"):  # typedef std::map<...> Ages;
+                    aliases.add(name)
+                else:
+                    names.add(name)
+            for count, m in enumerate(_LIST_TYPE_RE.finditer(masked)):
+                if count >= _MATCHES_PER_LINE:
+                    break
+                end = _angle_end(masked, m.end() - 1)
+                if end == -1:
+                    continue
+                # `std::vector<Task> tasks(3);` sets a list up with a call, and
+                # naming a set of instructions here can do no harm: nothing is
+                # ever added to the end of a set of instructions.
+                name = _declared_name(masked[end + 1:], allow_call=True)
+                if not name:
+                    continue
+                inner = masked[m.end():end].strip()
+                if m.group(1) == "array":       # array<Task, 3>: the kind first
+                    inner = _split_top(inner, ",")[0].strip()
+                item_types[name] = inner
+        # A name declared with an alias for a look-up table is one too.
+        for alias in sorted(aliases):
+            pat = re.compile(rf"\b{re.escape(alias)}\s*[&*]?\s*(\w+)\s*(?=[;,=)])")
+            for masked in lines:
+                for m in pat.finditer(masked):
+                    if m.group(1) not in _KEYWORDS:
+                        names.add(m.group(1))
+        self._lookup_names = names
+        self._list_item_types = item_types
+        self._blueprint_fields = self._scan_blueprint_fields(lines)
+
+    def _scan_blueprint_fields(self, lines: list[str]) -> dict:
+        """For each blueprint that is only a bundle of values, the names of
+        those values in the order braces would fill them in.
+
+        A blueprint with set-up steps of its own, or one built on another
+        blueprint, is left out: there the order of the values in braces is the
+        order that set-up step asks for, which nobody can read off the list of
+        pieces. Better vague than wrong.
+        """
+        fields: dict[str, list[str]] = {}
+        depths = [d for d, _raw in self._lines[: self._MAX_DECL_SCAN]]
+        for i, masked in enumerate(lines):
+            m = re.match(r"^(struct|class)\s+(\w+)\s*(:[^{]*)?\{", masked.strip())
+            if not m:
+                continue
+            name = m.group(2)
+            if m.group(3):        # built on another blueprint: leave it alone
+                fields[name] = []
+                continue
+            # A `class` keeps its pieces to itself until it says `public:`, and
+            # pieces out of reach are never the ones braces fill in.
+            visible = m.group(1) == "struct"
+            fields[name] = self._blueprint_body_fields(
+                lines, depths, i, name, visible
+            )
+        return {k: v for k, v in fields.items() if v}
+
+    def _blueprint_body_fields(
+        self,
+        lines: list[str],
+        depths: list[int],
+        start: int,
+        name: str,
+        visible: bool,
+    ) -> list[str]:
+        """The pieces listed straight inside one blueprint body, or [] if the
+        body holds anything that makes filling in by position unreadable."""
+        body_depth = depths[start] + 1
+        found: list[str] = []
+        ended = False
+        for i in range(start + 1, min(len(lines), start + self._MAX_FIELD_PEEK)):
+            if depths[i] < body_depth:
+                ended = True
+                break
+            if depths[i] > body_depth:
+                continue
+            piece = lines[i].strip().rstrip(";").strip()
+            if not piece or piece.startswith("#"):
+                continue
+            if re.fullmatch(r"public\s*:", piece):
+                visible = True
+                continue
+            if re.fullmatch(r"(?:private|protected)\s*:", piece):
+                return []       # pieces kept out of reach: not filled in by braces
+            if re.match(r"^(?:typedef|using|enum|template|friend|static)\b", piece):
+                continue
+            if re.match(r"^(?:struct|class|union)\b", piece):
+                return []       # a blueprint inside a blueprint: too tangled
+            if "(" in piece:
+                # Set-up steps decide their own order of values, so a blueprint
+                # that has any cannot be filled in by position.
+                if re.match(rf"^(?:explicit\s+)?~?{re.escape(name)}\s*\(", piece):
+                    return []
+                if "virtual" in piece or "= 0" in piece:
+                    return []
+                continue        # an ability, not a value the object keeps
+            if "," in piece:
+                return []       # `int x, y;` — too easy to miscount
+            field = re.search(r"([A-Za-z_]\w*)\s*(?:\[[^\]]*\])*$", piece.split("=")[0])
+            if not field or field.group(1) in _KEYWORDS:
+                return []
+            if not piece[: field.start(1)].strip():
+                return []       # no type in front of it: not a piece after all
+            if not visible:
+                return []
+            found.append(field.group(1))
+        # A body we never saw the end of might have more pieces than we counted,
+        # and a miscount would put the wrong value against the wrong piece.
+        return found if ended else []
+
+    def _is_lookup_key(self, base: str, idx: str) -> bool:
+        """True when `base[idx]` picks out an entry rather than a position.
+
+        Text in the brackets is a key whatever holds it, and a name declared as
+        a look-up table is keyed even when the brackets hold a plain name or a
+        number. Everything else keeps reading as a numbered position.
+        """
+        idx = idx.strip()
+        if idx[:1] in "\"'":
+            return True
+        return base.split(".")[-1].strip() in self._lookup_names
+
+    def _entry_in(self, where: str, idx: str) -> str:
+        """One entry of a look-up table, given words for the table itself."""
+        key = self._operand(idx.strip())
+        if " in " in key or len(key.split()) > 6:
+            # A long key leaves "in 'totals'" stranded so far from "the entry"
+            # that the sentence reads as a garden path; name the table first.
+            return f"the entry in {where} for {key}"
+        return f"the entry for {key} in {where}"
+
+    def _entry_phrase(self, base: str, idx: str) -> str:
+        return self._entry_in(quote(base), idx)
 
     # ------------------------------------------------------------------
     # one line at a time
@@ -1670,15 +1941,24 @@ class CTranslator(Translator):
         if malloc:
             return malloc
         # x = x + item  ->  Increase 'x' by item
-        m_grow = re.match(rf"^{re.escape(target)}\s*([+\-])\s*(.+)$", _mask(value))
+        m_grow = re.match(rf"^{re.escape(target)}\s*([+\-*/])\s*(.+)$", _mask(value))
         if m_grow:
             extra = value[m_grow.start(2):].strip()
-            verb = "Increase" if m_grow.group(1) == "+" else "Decrease"
+            op = m_grow.group(1)
+            verb = {"+": "Increase", "-": "Decrease", "*": "Multiply", "/": "Divide"}[op]
             # `total = total - discount + tax` takes tax away too if we say
             # "decrease total by discount plus tax", so only use the shortcut
             # when nothing further is added or taken away. (After a leading
             # `+` the rest is safe: t + (a - b) really is (t + a) - b.)
-            if verb == "Increase" or not self._addsub_positions(_mask(extra)):
+            # Times and divided-by bind tighter still: `total * a + b` and
+            # `total / a / b` only work out if the rest is a single value.
+            if op in "*/":
+                safe = not _split_top_arith(_mask(extra))
+            elif op == "+":
+                safe = True
+            else:
+                safe = not self._addsub_positions(_mask(extra))
+            if safe:
                 return f"{verb} {self._target(target)} by {self._operand(extra)}."
         m = re.fullmatch(r"\*\s*(\w+)", target)
         if m:
@@ -1701,11 +1981,11 @@ class CTranslator(Translator):
         m = re.fullmatch(r"(\w+)\s*\[(.+)\]", _mask(target))
         if m and "][" not in _mask(target):
             pos = target[m.start(2):m.end(2)]
-            if pos.strip()[:1] in "\"'":
-                # a look-up table keyed by text, not a numbered position
+            if self._is_lookup_key(m.group(1), pos):
+                # a look-up table reached by key, not a numbered position
                 return (
-                    f"Change the entry for {self._value(pos.strip())} in "
-                    f"{quote(m.group(1))} to {self._value(value)}."
+                    f"Change {self._entry_phrase(m.group(1), pos)} to "
+                    f"{self._value(value)}."
                 )
             value_desc = self._value(value)
             note = "" if "(positions start at 0)" in value_desc else " (positions start at 0)"
@@ -1966,8 +2246,8 @@ class CTranslator(Translator):
         m = re.fullmatch(r"(\w+)\[(.+)\]", masked)
         if m and "][" not in masked:
             pos = expr[m.start(2):m.end(2)]
-            if pos.strip()[:1] in "\"'":
-                return f"the entry for {self._value(pos.strip())} in {quote(m.group(1))}"
+            if self._is_lookup_key(m.group(1), pos):
+                return self._entry_phrase(m.group(1), pos)
             return (
                 f"the item at position {self._operand(pos)} in {quote(m.group(1))} "
                 "(positions start at 0)"
@@ -2205,8 +2485,8 @@ class CTranslator(Translator):
         m = re.fullmatch(r"(\w+)\s*\[(.+)\]", _mask(target))
         if m and "][" not in _mask(target):
             pos = target[m.start(2):m.end(2)]
-            if pos.strip()[:1] in "\"'":
-                return f"the entry for {self._value(pos.strip())} in {quote(m.group(1))}"
+            if self._is_lookup_key(m.group(1), pos):
+                return self._entry_phrase(m.group(1), pos)
             return f"the item at position {self._operand(pos)} in {quote(m.group(1))}"
         if _IDENT_RE.fullmatch(target):
             return quote(target)
@@ -2352,6 +2632,9 @@ class CTranslator(Translator):
         desc = quote(base)
         i = m.end(1)
         hops = 0
+        # Which name the next pair of brackets belongs to, so `stock.totals[k]`
+        # can tell a keyed look-up from a numbered position.
+        holder = base
         # special-case a 2-D index: grid[r][c]
         m2 = re.fullmatch(r"\w+\[([^\][]+)\]\[([^\][]+)\]", masked)
         if m2:
@@ -2365,12 +2648,14 @@ class CTranslator(Translator):
             m2 = re.match(r"\.(\w+)", masked[i:])
             if m2:
                 desc = f"the {quote(m2.group(1))} of {desc}"
+                holder = m2.group(1)
                 i += m2.end()
                 hops += 1
                 continue
             m2 = re.match(r"->(\w+)", masked[i:])
             if m2:
                 desc = f"the {quote(m2.group(1))} of the bundle {desc} points to"
+                holder = m2.group(1)
                 i += m2.end()
                 hops += 1
                 continue
@@ -2388,8 +2673,8 @@ class CTranslator(Translator):
                 if j >= len(masked):
                     return None
                 idx = expr[i + 1:j]
-                if idx.strip()[:1] in "\"'":
-                    desc = f"the entry for {self._value(idx.strip())} in {desc}"
+                if self._is_lookup_key(holder, idx):
+                    desc = self._entry_in(desc, idx)
                 else:
                     desc = f"the item at position {self._operand(idx)} in {desc}"
                 i = j + 1
@@ -2888,6 +3173,12 @@ class CppTranslator(CTranslator):
         # push_back ------------------------------------------------------------
         m = re.match(r"^([\w.]+)\.push_back\s*\(", masked)
         if m:
+            built = self._braced_item(m.group(1), self._inner(line, "(", ")"))
+            if built:
+                head, tail = built
+                return (
+                    f"Add {head} to the end of the list {quote(m.group(1))}{tail}."
+                )
             what = self._value(self._inner(line, "(", ")"))
             # A long description would push "to the end of the list …" so far
             # from "Add" that the sentence reads as a garden path, so name the
@@ -3246,3 +3537,51 @@ class CppTranslator(CTranslator):
         if m:
             return "growable lists of " + self._item_plural(m.group(1).strip())
         return _type_plural(item_type)
+
+    def _braced_item(self, list_name: str, raw: str):
+        """Describe `{"Buy milk", false, 1}` added to a list of known things.
+
+        Hands back the two halves of the sentence — what is being added, and any
+        clause that has to come after the name of the list — or None when the
+        values in braces cannot be explained without guessing, in which case the
+        caller quotes them as they were written.
+        """
+        raw = raw.strip()
+        if not (raw.startswith("{") and raw.endswith("}")):
+            return None
+        item_type = self._list_item_types.get(list_name.split(".")[-1], "")
+        if not item_type:
+            return None                     # nothing says what the list holds
+        parts = [p.strip() for p in _split_top(raw[1:-1], ",") if p.strip()]
+        if not parts:
+            return None
+        if any(p.startswith(".") for p in parts):
+            # `{.title = "x"}` names the pieces itself and may skip some, so
+            # position tells us nothing: quote it as written.
+            return None
+        m = re.fullmatch(r"(?:std::)?vector\s*<.+>", item_type)
+        if m:
+            values = _join_words([self._value(p) for p in parts])
+            return (f"a new growable list holding {values}", "")
+        if _type_word(item_type) is not None:
+            # A list of plain numbers or letters: `{7}` is simply 7.
+            if len(parts) == 1:
+                return (self._value(parts[0]), "")
+            return None
+        blueprint = re.sub(r"^(?:const\s+)?(?:std::)?", "", item_type).strip()
+        if not re.fullmatch(r"[A-Za-z_]\w*", blueprint):
+            return None                     # a kind we cannot name in words
+        one = _one_of(blueprint)
+        pieces = self._blueprint_fields.get(blueprint) or []
+        if len(pieces) == len(parts):
+            filled = _join_words(
+                [
+                    f"its {quote(name)} set to {self._value(value)}"
+                    for name, value in zip(pieces, parts)
+                ]
+            )
+            return (f"a new {one}", f", with {filled}")
+        # We know what kind of thing is being built but not which value fills
+        # which piece, so say only what is certain.
+        values = _join_words([self._value(p) for p in parts])
+        return (f"a new {one}", f", built from {values}")

@@ -1083,6 +1083,44 @@ class TestRustSharedVoice(unittest.TestCase):
         self.assertIn("Change 'total' to 'total' minus 'a' minus 'b'.", out)
         self.assertNotIn("Decrease 'total' by 'a' minus 'b'.", out)
 
+    def test_a_value_that_scales_into_itself(self):
+        out = rust(
+            """
+            fn main() {
+                total *= 3;
+                total = total * 3;
+                total = total / 3;
+                total /= 3;
+            }
+            """
+        )
+        self.assertEqual(out.count("Multiply 'total' by 3."), 2)
+        self.assertEqual(out.count("Divide 'total' by 3."), 2)
+        self.assertNotIn("Change 'total' to 'total' times", out)
+        self.assertNotIn("Change 'total' to 'total' divided by", out)
+
+    def test_multiply_and_divide_reach_this_object_s_own_values(self):
+        out = rust(
+            "fn main() {\n    self.total = self.total * 3;\n"
+            "    self.count = self.count / 2;\n}"
+        )
+        self.assertIn("Multiply 'self.total' by 3.", out)
+        self.assertIn("Divide 'self.count' by 2.", out)
+
+    def test_a_longer_product_is_not_claimed_to_be_one_multiply(self):
+        # `total * 3 + 5` multiplies before it adds, and `total / a / b` divides
+        # by both — neither may be folded into "Multiply/Divide … by …".
+        out = rust("fn main() {\n    total = total * 3 + 5;\n    n = n / a / b;\n}")
+        self.assertNotIn("Multiply 'total'", out)
+        self.assertNotIn("Divide 'n'", out)
+        self.assertIn("Change 'n' to 'n' divided by 'a' divided by 'b'.", out)
+
+    def test_scaling_something_else_keeps_the_ordinary_wording(self):
+        out = rust("fn main() {\n    total = other * 3;\n    n = 3 * n;\n}")
+        self.assertNotIn("Multiply", out)
+        self.assertIn("Change 'total' to 'other' times 3.", out)
+        self.assertIn("Change 'n' to 3 times 'n'.", out)
+
     def test_text_accumulation_reads_as_adding_onto_the_end(self):
         out = rust(
             'fn main() {\n    name = name + "!";\n    name += "?";\n}'
@@ -1113,6 +1151,306 @@ class TestRustSharedVoice(unittest.TestCase):
     def test_handing_a_value_back(self):
         out = rust("fn answer() -> i32 {\n    return 42;\n}")
         self.assertIn("Hand back 42 as the answer.", out)
+
+
+class TestRustValueDecidingBlocks(unittest.TestCase):
+    """`if` and `match` used to *produce* a value, not to run a block."""
+
+    def test_one_line_if_else_value_reads_as_one_sentence(self):
+        out = rust(
+            """
+            fn main() {
+                let label = if total > 3 { "big" } else { "small" };
+            }
+            """
+        )
+        self.assertIn(
+            "Create a value called 'label'. If 'total' is more than 3, it is "
+            '"big"; otherwise it is "small".',
+            out,
+        )
+        self.assertNotIn("`if total > 3", out)
+
+    def test_one_line_if_else_if_chain_keeps_every_branch(self):
+        out = rust(
+            """
+            fn main() {
+                let band = if n > 10 { "high" } else if n > 5 { "middle" } else { "low" };
+            }
+            """
+        )
+        self.assertIn(
+            "Create a value called 'band'. If 'n' is more than 10, it is "
+            '"high"; otherwise, if \'n\' is more than 5, it is "middle"; '
+            'otherwise it is "low".',
+            out,
+        )
+
+    def test_value_if_keeps_the_type_and_mutability_notes(self):
+        out = rust(
+            """
+            fn main() {
+                let mut score: i32 = if won { 3 } else { 0 };
+            }
+            """
+        )
+        self.assertIn(
+            "Create a value called 'score' (a whole number) (it is allowed to "
+            "change later). If 'won' is true, it is 3; otherwise it is 0.",
+            out,
+        )
+
+    def test_one_line_match_value_becomes_one_step_per_case(self):
+        out = rust(
+            """
+            fn main() {
+                let kind = match code { 1 => "one", 2 => "two", _ => "other" };
+            }
+            """
+        )
+        self.assertIn(
+            "Create a value called 'kind'. To decide what it holds, look at the "
+            "value of 'code' and pick whichever of the following cases matches:",
+            out,
+        )
+        self.assertIn('If it is 1: the value is "one".', out)
+        self.assertIn('If it is 2: the value is "two".', out)
+        self.assertIn('If it is anything else: the value is "other".', out)
+        self.assertNotIn("`match code", out)
+
+    def test_multi_line_value_if_nests_as_steps_that_name_the_value(self):
+        out = rust(
+            """
+            fn main() {
+                let fee = if express {
+                    log("fast");
+                    base * 2
+                } else {
+                    base
+                };
+            }
+            """
+        )
+        self.assertIn(
+            "Create a value called 'fee'. To decide what it holds: if 'express' "
+            "is true, work it out like this:",
+            out,
+        )
+        self.assertIn("The value is 'base' times 2.", out)
+        self.assertIn("Otherwise, work the value out like this instead:", out)
+        self.assertIn("The value is 'base'.", out)
+        # it is not a return: nothing is handed back out of the function here
+        self.assertNotIn("as the answer of these steps", out)
+
+    def test_multi_line_value_if_else_if_says_otherwise_if(self):
+        out = rust(
+            """
+            fn main() {
+                let tier = if n > 10 {
+                    3
+                } else if n > 5 {
+                    2
+                } else {
+                    1
+                };
+            }
+            """
+        )
+        self.assertIn(
+            "Otherwise, if 'n' is more than 5, work the value out like this:", out
+        )
+        self.assertIn("The value is 2.", out)
+        self.assertIn("Otherwise, work the value out like this instead:", out)
+
+    def test_a_plain_if_else_still_reads_as_things_to_do(self):
+        out = rust(
+            """
+            fn main() {
+                if ready {
+                    go();
+                } else {
+                    wait();
+                }
+            }
+            """
+        )
+        self.assertIn("If 'ready' is true, then do the following:", out)
+        self.assertIn("Otherwise, do the following instead:", out)
+        self.assertNotIn("work the value out", out)
+
+    def test_value_match_arm_with_its_own_steps_names_the_value(self):
+        out = rust(
+            """
+            fn f(x: Option<i32>) -> i32 {
+                let out = match x {
+                    Some(v) => {
+                        log(v);
+                        v * 2
+                    }
+                    None => 0,
+                };
+            }
+            """
+        )
+        self.assertIn("The value is 'v' times 2.", out)
+        self.assertNotIn("Hand back 'v' times 2", out)
+
+    def test_a_match_arm_answering_with_an_if_else_is_spelled_out(self):
+        out = rust(
+            """
+            fn f(x: i32) -> i32 {
+                let v = match x {
+                    1 => if wide { 10 } else { 20 },
+                    _ => 0,
+                };
+            }
+            """
+        )
+        self.assertIn("If it is 1: if 'wide' is true, it is 10; otherwise it is 20.", out)
+        self.assertNotIn("run this instruction", out.lower())
+
+    def test_a_match_arm_whose_branches_are_steps_keeps_the_fallback(self):
+        out = rust(
+            """
+            fn f(x: i32) {
+                match x {
+                    1 => if wide { go(); } else { stop(); },
+                    _ => {}
+                }
+            }
+            """
+        )
+        self.assertIn("`if wide { go(); } else { stop(); }`", out)
+
+    def test_returning_a_value_if_spells_out_both_answers(self):
+        out = rust(
+            """
+            fn f() -> i32 {
+                return if ready { 1 } else { 0 };
+            }
+            """
+        )
+        self.assertIn(
+            "Hand back an answer worked out like this: if 'ready' is true, it "
+            "is 1; otherwise it is 0.",
+            out,
+        )
+
+    def test_assigning_a_value_if_to_an_existing_value(self):
+        out = rust(
+            """
+            fn main() {
+                total = if ready { 1 } else { 0 };
+            }
+            """
+        )
+        self.assertIn(
+            "Change 'total' to a value worked out like this: if 'ready' is "
+            "true, it is 1; otherwise it is 0.",
+            out,
+        )
+
+    def test_a_long_if_chain_becomes_steps_instead_of_one_breath(self):
+        out = rust(
+            """
+            fn main() {
+                let g = if a { 1 } else if b { 2 } else if c { 3 } else if d { 4 } else if e { 5 } else { 6 };
+            }
+            """
+        )
+        self.assertIn("To decide what it holds: if 'a' is true", out)
+        self.assertIn("Otherwise, if 'e' is true, work the value out like this:", out)
+        self.assertIn("The value is 6.", out)
+
+    def test_an_if_let_value_keeps_the_honest_fallback(self):
+        # `if let` in value position is deliberately left quoted verbatim
+        out = rust(
+            """
+            fn main() {
+                let n = if let Some(v) = found { v } else { 0 };
+            }
+            """
+        )
+        self.assertIn("Create a value called 'n'", out)
+        self.assertIn("`if let Some(v) = found { v } else { 0 }`", out)
+
+    def test_a_match_value_with_block_arms_keeps_the_honest_fallback(self):
+        out = rust(
+            """
+            fn main() {
+                let n = match x { Some(v) => { log(v); v }, None => 0 };
+            }
+            """
+        )
+        self.assertIn("Create a value called 'n'", out)
+        self.assertIn("`match x {", out)
+
+    def test_a_value_branch_we_cannot_word_says_so_honestly(self):
+        out = rust(
+            """
+            fn main() {
+                let d = if a { x ^ y } else { 0 };
+            }
+            """
+        )
+        self.assertIn(
+            "Create a value called 'd'. If 'a' is true, it is whatever `x ^ y` "
+            "works out to; otherwise it is 0.",
+            out,
+        )
+
+    def test_value_deciding_blocks_finish_fast(self):
+        code = "fn f() {\n    let x = " + "if a { 1 } else " * 4000 + "{ 0 };\n}"
+        start = time.time()
+        translate(code, language="rust")
+        self.assertLess(time.time() - start, 3.0)
+
+
+class TestRustEmptyImplBlocks(unittest.TestCase):
+    def test_empty_impl_on_one_line_gets_a_plain_sentence(self):
+        out = rust("impl Counter { }")
+        self.assertIn(
+            "Set aside a place for the things every 'Counter' knows how to do — "
+            "for now there is nothing in it.",
+            out,
+        )
+        self.assertNotIn("Run this instruction", out)
+
+    def test_empty_impl_with_no_gap_between_the_braces(self):
+        out = rust("impl Counter {}")
+        self.assertIn("Set aside a place for the things every 'Counter'", out)
+        self.assertNotIn("Run this instruction", out)
+
+    def test_empty_impl_written_over_two_lines(self):
+        out = rust("impl Counter {\n}")
+        self.assertIn("Set aside a place for the things every 'Counter'", out)
+        # it must not promise a list of abilities that never arrives
+        self.assertNotIn("Here are the things every 'Counter' knows how to do:", out)
+
+    def test_empty_trait_impl_says_the_role_is_taken_on_as_is(self):
+        out = rust("impl Greet for Counter {}")
+        self.assertIn(
+            "Every 'Counter' takes on the 'Greet' role exactly as it comes, "
+            "with nothing of its own to add.",
+            out,
+        )
+
+    def test_empty_impl_with_generics_still_names_the_blueprint(self):
+        out = rust("impl<T> Holder<T> {\n}")
+        self.assertIn("Set aside a place for the things every 'Holder'", out)
+
+    def test_a_non_empty_impl_still_lists_its_abilities(self):
+        out = rust(
+            """
+            impl Counter {
+                fn bump(&mut self) {
+                    self.hits += 1;
+                }
+            }
+            """
+        )
+        self.assertIn("Here are the things every 'Counter' knows how to do:", out)
+        self.assertNotIn("Set aside a place", out)
 
 
 if __name__ == "__main__":

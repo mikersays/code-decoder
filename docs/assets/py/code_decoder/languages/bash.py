@@ -151,6 +151,15 @@ def _split_words(text: str) -> list[str]:
     return words
 
 
+def _tidy_text(text: str) -> str:
+    """Tidy a piece of text for quoting back at the reader: a `\\n` stands for
+    the line break it produces, and the gap a trailing line break leaves is
+    dropped. Spacing *inside* the text is the program's own — a run of spaces
+    is there because the programmer put it there — so it is left alone.
+    """
+    return text.replace("\\n", " ").rstrip()
+
+
 def _strip_comment(line: str):
     """Split a line into (code, comment). A '#' starts a comment only when it
     begins the line or follows whitespace, and is not part of $# or ${#…}."""
@@ -367,8 +376,15 @@ class BashTranslator(Translator):
         except Exception:  # pragma: no cover - defensive
             return exp
         walker = _Walker(exp)
+        walker.lines = text.splitlines()
+        # cheap check first: without a closing `done` that pipes or redirects
+        # the whole loop onwards there is nothing to look ahead for
+        walker.has_diverted_closer = bool(
+            re.search(r"(?:\b(?:done|fi|esac)\b|\})[^\n]*[|>]", text)
+        )
         try:
-            for raw in text.splitlines():
+            for pos, raw in enumerate(walker.lines):
+                walker.index = pos
                 try:
                     walker.feed(raw)
                 except Exception:
@@ -398,6 +414,17 @@ class _Walker:
         self._note = ""                # comment waiting to ride along
         self._swallow_brace = False    # a '{' belonging to a function header
         self._pipe_head = False        # this command is feeding a `|`, not the screen
+        # where this one command's normal output is being sent, if not the
+        # screen: (mode, file description, complaints too) — see _sink_sentence
+        self._sink: tuple[str, str, bool] | None = None
+        self._sink_used = False        # did the sentence already say where it goes?
+        # blocks we are inside whose whole output is redirected away from the
+        # screen, innermost last: (stack depth, reason)
+        self._out_blocks: list[tuple[int, str]] = []
+        self.lines: list[str] = []     # the whole script, for looking ahead
+        self.index = 0                 # which of those lines we are on
+        self.has_diverted_closer = False   # any closer with a `|` or a `>` ?
+        self._look_budget = 20_000     # total look-ahead work allowed
 
     @property
     def depth(self) -> int:
@@ -406,15 +433,83 @@ class _Walker:
     def _in_func(self) -> bool:
         return any(kind == "func" for kind, _ in self.stack)
 
+    @property
+    def _out_mode(self) -> str:
+        """Where this command's normal output lands: ``"screen"``, ``"pipe"``
+        (handed straight to another command) or ``"sink"`` (a file, or thrown
+        away). A `|`, a `>` on the command, or a `>` / `|` written on the
+        enclosing block's closing line all take it off the screen."""
+        if self._sink is not None:
+            return "sink"
+        if self._pipe_head:
+            return "pipe"
+        if self._out_blocks:
+            return "pipe" if self._out_blocks[-1][1] == "pipe" else "sink"
+        return "screen"
+
+    @property
+    def _to_screen(self) -> bool:
+        """True only when this command's normal output really does show up on
+        the screen."""
+        return self._out_mode == "screen"
+
     def _emit(self, what: str, tail: str = "") -> str:
         """Sentence for a command that prints ``what``.
 
-        On the left of a pipe nothing reaches the screen — the text is handed
-        straight to the next command — so the wording must not claim it does.
+        Where the text ends up comes first, because a reader who stops after
+        the opening words must not be left with the wrong idea. On the left of
+        a pipe, or with the output redirected, nothing reaches the screen.
         """
+        if self._sink is not None:
+            return self._sink_sentence(what, tail)
         if self._pipe_head:
             return f"Take {what}{tail}"
+        if self._out_blocks:
+            if self._out_blocks[-1][1] == "pipe":
+                return (
+                    f"Hand {what} on to the next command instead of the "
+                    f"screen{tail}"
+                )
+            return f"Send {what} out, but not to the screen{tail}"
         return f"Display {what} on the screen{tail}"
+
+    def _sink_sentence(self, what: str, tail: str = "") -> str:
+        """Sentence for a command whose own output is redirected: it opens with
+        the file (or the wastebasket), never with the screen."""
+        self._sink_used = True
+        mode, pd, both = self._sink or ("null", "", False)
+        extra = ", complaints and all," if both else ""
+        if mode == "append":
+            return f"Add {what}{extra} onto the end of the file {pd}{tail}"
+        if mode == "write":
+            return (
+                f"Write {what}{extra} into the file {pd} (replacing anything "
+                f"already there){tail}"
+            )
+        return f"Throw {what}{extra} away instead of showing it{tail}"
+
+    def _out_clause(self, sink: tuple[str, str, bool]) -> str:
+        """Trailing clause for a redirection the sentence never mentioned —
+        used when the sentence did not claim the screen in the first place."""
+        mode, pd, both = sink
+        what = (
+            "everything it prints (complaints included)"
+            if both
+            else "whatever it prints"
+        )
+        if mode == "null":
+            hidden = (
+                "any messages or complaints it prints"
+                if both
+                else "whatever it prints"
+            )
+            return f", hiding {hidden}"
+        if mode == "append":
+            return f", adding {what} onto the end of the file {pd}"
+        return (
+            f", saving {what} into the file {pd} "
+            "(replacing anything already there)"
+        )
 
     def _declare_local(self, name: str) -> None:
         """Record a name as belonging to the function currently being read, so
@@ -491,6 +586,7 @@ class _Walker:
         tok = tok.strip()
         if not tok:
             return
+        self._prune_out_blocks()   # anything closed since the last statement
         if tok == ";;" or tok == ";&" or tok == ";;&":
             if self.stack and self.stack[-1][0] == "casearm":
                 self.stack.pop()
@@ -565,7 +661,9 @@ class _Walker:
                 self._swallow_brace = False
                 return
             self._add(self.depth, "Do the following steps together, as one group:")
+            was = len(self.stack)
             self.stack.append(("group", None))
+            self._mark_block_output(tok, was)
             return
         if masked.startswith("{ "):
             if self._swallow_brace:
@@ -574,14 +672,18 @@ class _Walker:
                 self._add(
                     self.depth, "Do the following steps together, as one group:"
                 )
+                was = len(self.stack)
                 self.stack.append(("group", None))
+                self._mark_block_output(tok, was)
             self._token(tok[1:].strip())
             return
 
         # ---- structure openers -----------------------------------------
         m = re.match(r"^if\s+(.+)$", masked)
         if m:
+            was = len(self.stack)
             self._open_if(tok[m.start(1) :], otherwise=False)
+            self._mark_block_output(tok, was)
             return
         m = re.match(r"^elif\s+(.+)$", masked)
         if m:
@@ -592,11 +694,15 @@ class _Walker:
             return
         m = re.match(r"^for\s+(.+)$", masked)
         if m:
+            was = len(self.stack)
             self._open_for(tok[m.start(1) :])
+            self._mark_block_output(tok, was)
             return
         m = re.match(r"^(while|until)\s+(.+)$", masked)
         if m:
+            was = len(self.stack)
             self._open_while(m.group(1), tok[m.start(2) :])
+            self._mark_block_output(tok, was)
             return
         m = re.match(r"^case\s+(.+?)(?:\s+in)?$", masked)
         if m:
@@ -606,7 +712,9 @@ class _Walker:
                 f"Look at {self._operand(subject)} and pick whichever of the "
                 "following cases matches it:",
             )
+            was = len(self.stack)
             self.stack.append(("case", None))
+            self._mark_block_output(tok, was)
             return
 
         # ---- function definitions --------------------------------------
@@ -628,6 +736,124 @@ class _Walker:
         # ---- ordinary statements ---------------------------------------
         sentence = self._statement(tok)
         self._add(self.depth, sentence)
+
+    # ------------------------------------------------------------------
+    # looking ahead to a block's closing line
+    # ------------------------------------------------------------------
+
+    def _prune_out_blocks(self) -> None:
+        """Forget blocks that have since been closed."""
+        while self._out_blocks and self._out_blocks[-1][0] > len(self.stack):
+            self._out_blocks.pop()
+
+    def _mark_block_output(self, header: str, was: int) -> None:
+        """A block has just been opened. If its closing line hands the whole
+        block's output to another command, or sends it to a file, the steps
+        inside must not claim they print on the screen — so settle that now,
+        before the body is translated."""
+        if len(self.stack) <= was or not self.has_diverted_closer:
+            return
+        reason = self._block_output_elsewhere(header.strip())
+        if reason:
+            self._out_blocks.append((len(self.stack), reason))
+
+    def _block_output_elsewhere(self, header: str) -> str | None:
+        """Find the `done` / `fi` / `esac` that closes the block starting on
+        this line and say where it sends the block's output: ``"pipe"``,
+        ``"away"``, or None for the screen as usual. None is also the answer
+        whenever the closer cannot be found with confidence — a plain sentence
+        beats a confident wrong one."""
+        opened = 0
+        counting = False
+        swallow_brace = False
+        # a window plus a shared budget: a real block closes within a few dozen
+        # lines, and this way a huge file of unclosed block openers cannot turn
+        # the look-ahead into a crawl
+        for offset, raw in enumerate(self.lines[self.index : self.index + 200]):
+            if self._look_budget <= 0:
+                return None
+            code, _ = _strip_comment(raw.strip())
+            code = code.strip()
+            if not code:
+                continue
+            self._look_budget -= 1
+            for piece in _split_statements(code):
+                # `do`/`then` glue is not part of the statement it introduces,
+                # and the walker strips it too before looking at the statement
+                piece = re.sub(r"^(?:then|do|else)\s+", "", piece.strip())
+                if not counting:
+                    # skip anything sitting before our own header on this same
+                    # line; a header split over several lines ends on this one,
+                    # so start counting from the next line either way
+                    if offset == 0 and piece != header:
+                        continue
+                    counting = True
+                    opened = 1
+                    continue
+                masked = _mask(piece)
+                m = re.match(r"^(?:done|fi|esac)\b\s*(.*)$", masked)
+                if m:
+                    opened -= 1
+                    if opened <= 0:
+                        return self._closer_output(piece[m.start(1) :].strip())
+                    continue
+                if masked.startswith("}"):
+                    opened -= 1
+                    if opened <= 0:
+                        return self._closer_output(piece[1:].strip())
+                    continue
+                if re.match(r"^(?:if|for|while|until|select|case)\b", masked):
+                    opened += 1
+                    continue
+                # function headers open a body too, and the `{` of a header
+                # written Allman-style belongs to it rather than starting a
+                # group of its own — the walker treats it the same way
+                fm = re.match(
+                    r"^(?:function\s+[\w.-]+\s*(?:\(\s*\))?|[\w.-]+\s*\(\s*\))"
+                    r"\s*(\{)?",
+                    masked,
+                )
+                if fm:
+                    opened += 1
+                    swallow_brace = not fm.group(1)
+                    continue
+                if masked.startswith("{"):
+                    if swallow_brace:
+                        swallow_brace = False
+                    else:
+                        opened += 1
+                    continue
+            if not counting:
+                counting = True
+                opened = 1
+        return None
+
+    def _closer_output(self, rest: str) -> str | None:
+        """Read the text written after a closer: does it take the whole block's
+        output off the screen, and how?"""
+        guard = 0
+        while rest and guard < 12:
+            guard += 1
+            masked = _mask(rest)
+            if re.match(r"^\|(?!\|)", masked):
+                return "pipe"
+            m = re.match(r"^2\s*(?:>>|>)\s*\S+\s*", masked)  # complaints only
+            if m:
+                rest = rest[m.end() :].strip()
+                continue
+            m = re.match(r"^(?:2>&1|<(?!<)\s*\S+)\s*", masked)
+            if m:
+                rest = rest[m.end() :].strip()
+                continue
+            m = re.match(r"^(?:1|&)?(?:>>|>)\s*(\S+)\s*", masked)
+            if m:
+                # `>&2` still lands on the screen; anything else does not
+                if m.group(1) in ("&1", "&2"):
+                    rest = rest[m.end() :].strip()
+                    continue
+                return "away"
+            return None
+        return None
 
     # ------------------------------------------------------------------
     # if / while / for / case headers
@@ -1071,13 +1297,23 @@ class _Walker:
         if m and "<<<" not in masked:
             self.heredoc = tok[m.start(2) : m.end(2)]
             head = tok[: m.start()].strip()
+            # a redirection can ride along after the closing word, as in
+            # `cat <<EOF > notes.txt`, and it decides where the text lands
+            trailing = tok[m.end() :].strip()
+            cmd, suffix, sink = self._extract_redirects(
+                f"{head} {trailing}".strip() if trailing else head
+            )
             block = (
                 "the block of text written on the lines just below (down to "
                 f"the line that says {self.heredoc})"
             )
-            if re.match(r"^cat\s*$", head or "cat"):
-                return self._emit(block) + "."
-            return f"Run `{head}`, feeding it {block}."
+            if re.match(r"^cat\s*$", cmd or "cat"):
+                return self._with_sink(
+                    sink, suffix, lambda: self._emit(block) + "."
+                )
+            return self._with_sink(
+                sink, suffix, lambda: f"Run `{cmd}`, feeding it {block}."
+            )
 
         # && / || chains
         chain = _split_chain(tok, ("&&", "||"))
@@ -1118,12 +1354,33 @@ class _Walker:
             )
 
         # redirections
-        tok, suffix = self._extract_redirects(tok)
+        tok, suffix, sink = self._extract_redirects(tok)
         masked = _mask(tok)
         if not tok:
+            if sink is not None:
+                suffix = self._out_clause(sink) + suffix
             return f"Run this instruction: `{suffix.strip()}`" if suffix else ""
 
-        sentence = self._plain_statement(tok, masked)
+        return self._with_sink(
+            sink, suffix, lambda: self._plain_statement(tok, masked)
+        )
+
+    def _with_sink(self, sink, suffix: str, describe) -> str:
+        """Build a sentence while the output destination is known.
+
+        _emit() uses it to lead with where the text goes; a sentence that never
+        mentioned it (because it never claimed the screen either) gets the
+        plain trailing clause instead.
+        """
+        outer_sink, outer_used = self._sink, self._sink_used
+        self._sink, self._sink_used = sink, False
+        try:
+            sentence = describe()
+            said_where = self._sink_used
+        finally:
+            self._sink, self._sink_used = outer_sink, outer_used
+        if sink is not None and not said_where:
+            suffix = self._out_clause(sink) + suffix
         if suffix:
             return sentence.rstrip(".") + suffix + "."
         return sentence
@@ -1152,6 +1409,8 @@ class _Walker:
         Usually a redirection, and it applies to the whole block above, so it
         gets its own follow-up step instead of being quietly thrown away.
         """
+        # the block has just been popped, so its steps are behind us
+        self._prune_out_blocks()
         rest = rest.strip()
         if not rest:
             return
@@ -1243,9 +1502,16 @@ class _Walker:
             return
         self._add(self.depth, f"Run this instruction: `{rest}`")
 
-    def _extract_redirects(self, tok: str) -> tuple[str, str]:
-        """Peel common redirections off the end; return (command, suffix)."""
+    def _extract_redirects(self, tok: str):
+        """Peel common redirections off the end.
+
+        Returns (command, suffix, sink). ``sink`` describes where the command's
+        *normal* output goes when that is no longer the screen, so the sentence
+        can open with it; ``suffix`` holds the clauses that do not change where
+        the normal output goes (complaints, input files, `>&2`).
+        """
         suffix = ""
+        sink: tuple[str, str, bool] | None = None
         changed = True
         rounds = 0
         # real commands never stack more than a couple of redirections; the
@@ -1256,20 +1522,21 @@ class _Walker:
             changed = False
             masked = _mask(tok)
             m = re.search(
-                r"(?<![0-9])\s*(&>|2>&1\s*>|>)\s*/dev/null\s*(2>&1)?\s*$", masked
+                r"(?<![0-9>])\s*(&>>?|2>&1\s*>>?|>>?)\s*/dev/null\s*(2>&1)?\s*$",
+                masked,
             )
             if m:
-                everything = bool(m.group(2)) or m.group(1) == "&>"
-                what = (
-                    "any messages or complaints it prints"
-                    if everything
-                    else "whatever it prints"
-                )
-                suffix = f", hiding {what}" + suffix
+                everything = bool(m.group(2)) or m.group(1).startswith("&>")
+                # the rightmost redirection is the one that wins, and it is the
+                # one peeled first, so an earlier one stays a plain clause
+                if sink is None:
+                    sink = ("null", "", everything)
+                else:
+                    suffix = self._out_clause(("null", "", everything)) + suffix
                 tok = tok[: m.start()].strip()
                 changed = True
                 continue
-            m = re.search(r"\s*2>\s*/dev/null\s*$", masked)
+            m = re.search(r"\s*2>>?\s*/dev/null\s*$", masked)
             if m:
                 suffix = ", hiding any complaints it prints" + suffix
                 tok = tok[: m.start()].strip()
@@ -1289,19 +1556,26 @@ class _Walker:
             if m and m.group(3) not in ("&1", "&2"):
                 target = tok[m.start(3) : m.end(3)]
                 pd = self._path_desc(target)
-                what = {
-                    "2": "any complaints it prints",
-                    "1": "whatever it prints",
-                    "&": "everything it prints (complaints included)",
-                }[m.group(1)]
-                if m.group(2) == ">>":
-                    suffix = (
-                        f", adding {what} onto the end of the file {pd}" + suffix
-                    )
+                mode = "append" if m.group(2) == ">>" else "write"
+                if m.group(1) == "2":
+                    # only the complaints move; the normal messages are
+                    # unaffected, so this stays a trailing clause
+                    what = "any complaints it prints"
+                    if mode == "append":
+                        suffix = (
+                            f", adding {what} onto the end of the file {pd}"
+                            + suffix
+                        )
+                    else:
+                        suffix = (
+                            f", saving {what} into the file {pd} "
+                            "(replacing anything already there)" + suffix
+                        )
+                elif sink is None:
+                    sink = (mode, pd, m.group(1) == "&")
                 else:
                     suffix = (
-                        f", saving {what} into the file {pd} "
-                        "(replacing anything already there)" + suffix
+                        self._out_clause((mode, pd, m.group(1) == "&")) + suffix
                     )
                 tok = tok[: m.start()].strip()
                 changed = True
@@ -1310,16 +1584,11 @@ class _Walker:
             if m and m.group(2) != "&2":
                 target = tok[m.start(2) : m.end(2)]
                 pd = self._path_desc(target)
-                if m.group(1) == ">>":
-                    suffix = (
-                        f", adding whatever it prints onto the end of the "
-                        f"file {pd}" + suffix
-                    )
+                mode = "append" if m.group(1) == ">>" else "write"
+                if sink is None:
+                    sink = (mode, pd, False)
                 else:
-                    suffix = (
-                        f", saving whatever it prints into the file {pd} "
-                        "(replacing anything already there)" + suffix
-                    )
+                    suffix = self._out_clause((mode, pd, False)) + suffix
                 tok = tok[: m.start()].strip()
                 changed = True
                 continue
@@ -1340,7 +1609,7 @@ class _Walker:
         if m:
             suffix = ", as an error message" + suffix
             tok = tok[: m.start()].strip()
-        return tok, suffix
+        return tok, suffix, sink
 
     # ------------------------------------------------------------------
     # plain statements (no chains, no redirects)
@@ -1595,35 +1864,44 @@ class _Walker:
         return self._operand(value)
 
     @staticmethod
-    def _single_term(expr: str) -> bool:
-        """True when ``expr`` carries no top-level + or -.
+    def _single_term(expr: str, ops: str = "+-") -> bool:
+        """True when ``expr`` carries no top-level arithmetic of its own.
 
         ``total - a + b`` is not ``total`` decreased by ``a + b``, so a sum with
-        more parts than one must not be folded into "Increase … by …"."""
+        more parts than one must not be folded into "Increase … by …". Times and
+        divided-by bind tighter still, so they pass a wider set of ``ops``:
+        ``total * 3 + 5`` multiplies first and is no "multiply by 3 + 5", and
+        ``total / a / b`` divides by both, not by ``a / b``."""
         depth = 0
         for ch in expr.strip():
             if ch in "({[":
                 depth += 1
             elif ch in ")}]":
                 depth -= 1
-            elif depth == 0 and ch in "+-":
+            elif depth == 0 and ch in ops:
                 return False
         return True
 
     def _accumulation(self, name: str, expr: str) -> str | None:
-        """``total = total + price`` reads as "Increase 'total' by 'price'".
+        """``total = total + price`` reads as "Increase 'total' by 'price'", and
+        ``total = total * 3`` as "Multiply 'total' by 3".
 
         Saying "Change 'total' to 'total' plus 'price'" only restates the code;
-        this spots the value that grows (or shrinks) into itself. Multiplying
-        and dividing keep their own wording. Returns None when the sum is not a
-        plain two-part one, so the caller falls back to spelling it out."""
+        this spots the value that grows, shrinks, or scales into itself.
+        Returns None when the sum is not a plain two-part one, so the caller
+        falls back to spelling it out."""
         expr = (expr or "").strip()
         if not expr or len(expr) > 200:
             return None
         ref = r"(?:%s|\$%s|\$\{%s\})" % ((re.escape(name),) * 3)
-        for op, verb in (("+", "Increase"), ("-", "Decrease")):
+        for op, verb, blockers in (
+            ("+", "Increase", "+-"),
+            ("-", "Decrease", "+-"),
+            ("*", "Multiply", "+-*/%"),
+            ("/", "Divide", "+-*/%"),
+        ):
             m = re.fullmatch(r"%s\s*\%s\s*(.+)" % (ref, op), expr, re.S)
-            if m and self._single_term(m.group(1)):
+            if m and self._single_term(m.group(1), blockers):
                 return f"{verb} {quote(name)} by {self._arith_value(m.group(1))}"
         # `total = price + total` grows it too; taking away does not commute
         m = re.fullmatch(r"(.+?)\s*\+\s*%s" % ref, expr, re.S)
@@ -1733,8 +2011,11 @@ class _Walker:
                 if plain
                 else " in the current folder"
             )
-            if self._pipe_head:
+            mode = self._out_mode
+            if mode == "pipe":
                 return f"Take a list of the files{where}."
+            if mode == "sink":
+                return f"Make a list of the files{where}."
             return f"List the files{where} on the screen."
         if cmd == "grep":
             return self._grep_sentence(args, flags, plain)
@@ -1790,12 +2071,13 @@ class _Walker:
                 f"{self._path_desc(plain[-1])} (using the setting `{plain[0]}`)."
             )
         if cmd == "wc" and "l" in flags:
+            shown = " and display the count" if self._to_screen else ""
             if plain:
                 return (
                     f"Count how many lines the file {self._path_desc(plain[0])} "
-                    "holds and display the count."
+                    f"holds{shown}."
                 )
-            return "Count how many lines its input holds and display the count."
+            return f"Count how many lines its input holds{shown}."
         if cmd in ("head", "tail"):
             # `-n N` swallows the count that follows it: that word is a number
             # of lines, never a file to read
@@ -1844,7 +2126,7 @@ class _Walker:
             else:
                 order = " in order"
             dedup = ", dropping repeats" if "u" in flags else ""
-            if self._pipe_head:
+            if not self._to_screen:
                 return f"Arrange the lines of{src}{order}{dedup}."
             return f"Arrange the lines of{src}{order}{dedup} and display them."
         if cmd == "uniq":
@@ -1967,12 +2249,12 @@ class _Walker:
                 lambda _: "[" + self._operand(next(it)) + "]",
                 template,
             )
-            filled = filled.replace("\\n", " ").strip()
+            filled = _tidy_text(filled)
             return self._emit(
                 f'the message "{filled}"',
                 " — each part in [square brackets] is filled in with that value",
             ) + "."
-        cleaned = template.replace("\\n", " ").strip()
+        cleaned = _tidy_text(template)
         if not rest and not verbs:
             extra = f", filling the blanks with {_join(fills)}" if fills else ""
             return self._emit(f'the message "{cleaned}"', extra) + "."
@@ -2057,9 +2339,11 @@ class _Walker:
             fdesc = _join([f"the file {self._path_desc(f)}" for f in files])
             if "c" in flags:
                 return f"Count how many lines of {fdesc} contain {pdesc}."
-            shown = "pass on" if self._pipe_head else "display"
+            shown = {"screen": "display", "pipe": "pass on"}.get(
+                self._out_mode, "pick out"
+            )
             if "v" in flags:
-                lead = "Pass on" if self._pipe_head else "Display"
+                lead = shown[0].upper() + shown[1:]
                 return (
                     f"{lead} every line of {fdesc} that does NOT contain "
                     f"{pdesc}."
@@ -2105,7 +2389,10 @@ class _Walker:
         kind = "files or folders"
         name_pat = None
         age = None
-        action = "display each one it finds"
+        action = {
+            "screen": "display each one it finds",
+            "pipe": "pass on each one it finds",
+        }.get(self._out_mode, "write out each one it finds")
         i = 0
         while i < len(args):
             a = args[i]

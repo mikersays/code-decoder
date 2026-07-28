@@ -82,7 +82,7 @@ This is a JavaScript program. In plain English, here is what it does:
 5. Create a value called 'total' and start it at the answer from running the instructions called 'calculateTotal', giving it the value of 'cart'.
 6. Note from the programmer: "Big orders get 10% off."
 7. If 'total' is more than 10, then:
-   a) Change 'total' to 'total' times 0.9.
+   a) Multiply 'total' by 0.9.
    b) Display the text "Discount applied!" on the screen.
 ...
 10. Display this on the screen: the text "You owe $[1]", where [1] is filled in with the value of 'total', rounded to 2 decimal places.
@@ -140,7 +140,7 @@ That's it — every module in `code_decoder/languages/` is imported automaticall
 python3 -m unittest discover -q
 ```
 
-863 tests should pass in a few seconds. Most of them check one language's
+1017 tests should pass in a few seconds. Most of them check one language's
 phrasing; `tests/test_invariants.py` additionally throws malformed, truncated
 and outright hostile input at every language at once, to make sure the decoder
 always answers with something readable and never stalls.
