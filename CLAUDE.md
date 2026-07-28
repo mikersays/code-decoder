@@ -40,4 +40,23 @@ Per-language translators (`code_decoder/languages/*.py`) are large (1.3–2.3k l
 - Tests assert on plain-English **substrings** of the output. If you reword a translator's phrasing, the corresponding `tests/test_<module>.py` assertions need updating (never delete tests to make them pass).
 - `examples/` files double as end-to-end and auto-detection fixtures; keep them translating cleanly.
 - `translate()` must also never *hang*: expression splitters must stay roughly linear on pathological input (100k-char lines, thousands of nested parens). `ruby.py`, `rust.py`, and `java.py` use recursion-depth caps that degrade to verbatim backtick fallbacks — keep that convention when adding recursive expression describers. `tests/test_invariants.py` enforces never-raise and never-crawl for **every** registered language automatically, so a new language module is covered the moment it registers; the classic offenders are lazy regexes with two variable-length runs (`/\*+(.*?)\*+/` on an unterminated comment went cubic in four translators) and per-line rescans of a multi-line literal.
-- The GitHub Pages site (`docs/`) embeds the decoder twice: `docs/assets/py/` is a byte-for-byte vendored copy of `code_decoder/` (listed in `manifest.txt`, loaded by Pyodide) and `docs/assets/demos.js` holds pre-rendered translations of every `examples/` file. **Any change to a translator or example requires re-vendoring the copy and regenerating demos.js** (build it with a small script calling `code_decoder.translate` + `json.dumps`); verify with `diff -r code_decoder docs/assets/py/code_decoder`.
+- The GitHub Pages site (`docs/`) embeds the decoder twice: `docs/assets/py/` is a byte-for-byte vendored copy of `code_decoder/` (listed in `manifest.txt`, loaded by Pyodide) and `docs/assets/demos.js` holds pre-rendered translations of every `examples/` file. **Any change to a translator or example requires re-vendoring the copy and regenerating demos.js** — run `python3 tools/build_site.py` from the repo root. This is no longer a thing to remember: `tests/test_docs.py` fails until you do, and it also pins the hardcoded hero translation in `docs/assets/app.js` and the README's quoted source, quoted output and language table to what the code actually produces.
+
+## One voice: the shared glossary
+
+All ten languages describe the same idea with the same words — the site's promise is "Ten languages, one voice", and a reader who decodes a Python file then a Go file must not have to learn the vocabulary twice. Before rewording anything, check what the other nine already say (`translate()` the equivalent snippet in each); when adding a language, adopt these:
+
+| Idea | Wording |
+| --- | --- |
+| function | `Define a set of instructions called 'greet'.` + `To use it, you give it 'name' (some text).` (or `It needs nothing to start.`) + `Here is what it does:` |
+| what it returns | `When it finishes, it hands back a whole number.` / `It hands nothing back.` — only if your language can know |
+| method | `Give every cart an ability called 'label'.` then the same input/return/lead-in sentences. Never "action", "behavior", or "a set of instructions" for a method |
+| class/struct | `Define a blueprint called 'Point' for making points. Each one keeps track of:` (`It works like this:` when it lists no fields) |
+| loop | `Go through 'items' one item at a time; call each one 'item' and do the following:` |
+| accumulate | `Increase 'total' by 'price'.` / `Decrease` / `Multiply 'total' by 3.` / `Divide` — never `Change 'total' to 'total' plus 'price'` |
+| break | `Stop repeating right here and move on to whatever comes after this repeating block.` (leaving a switch instead: `Stop here and leave this set of cases.`) |
+| continue | `Skip the rest of this round and start the next round.` |
+| return | `Hand back 42 as the answer.` |
+| types | some text, a whole number, a number with decimals, a true/false value, a list of ..., a lookup table ... |
+
+**Truth outranks uniformity.** Diverge only when converging would make the English *wrong*, and say why in a comment: bash's `return` sets an exit status; Python's constructors and properties are not abilities you call; the accumulate shortcut may only fold in a lone operand, because `total - a + b` and `total * a + b` do not regroup.
