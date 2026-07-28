@@ -9,7 +9,7 @@ Code Decoder translates source code into plain English for people who cannot rea
 ## Commands
 
 ```sh
-python3 -m unittest discover -q                     # full test suite (582 tests, ~7s)
+python3 -m unittest discover -q                     # full test suite (856 tests, ~9s)
 python3 -m unittest tests.test_go -v                # one language's tests
 python3 -m unittest tests.test_go.TestName.test_x   # single test
 python3 -m unittest tests.test_invariants -q        # never-raise / never-crawl sweep, all languages

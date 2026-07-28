@@ -74,9 +74,9 @@ This is a JavaScript program. In plain English, here is what it does:
    b) One item: a group of named details ('name' is the text "bread" and 'price' is 2.25).
    c) One item: a group of named details ('name' is the text "cheese" and 'price' is 6.0).
 3. Note from the programmer: "Work out the price of everything in the cart combined."
-4. Define a set of instructions called 'calculateTotal'. It needs to be given 'items'. When used, it does the following:
+4. Define a set of instructions called 'calculateTotal'. To use it, you give it 'items'. Here is what it does:
    a) Create a value called 'total' and start it at 0.
-   b) For each item in 'items' (calling it 'item'), do the following:
+   b) Go through 'items' one item at a time; call each one 'item' and do the following:
       - Increase 'total' by the 'price' of 'item'.
    c) Hand back the value of 'total' as the answer.
 5. Create a value called 'total' and start it at the answer from running the instructions called 'calculateTotal', giving it the value of 'cart'.
@@ -140,7 +140,7 @@ That's it — every module in `code_decoder/languages/` is imported automaticall
 python3 -m unittest discover -q
 ```
 
-582 tests should pass in a few seconds. Most of them check one language's
+863 tests should pass in a few seconds. Most of them check one language's
 phrasing; `tests/test_invariants.py` additionally throws malformed, truncated
 and outright hostile input at every language at once, to make sure the decoder
 always answers with something readable and never stalls.

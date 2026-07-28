@@ -37,7 +37,7 @@ class TestCTranslator(unittest.TestCase):
         self.assertIn("display", out)
         self.assertIn("screen", out)
         self.assertIn("a whole number", out)
-        self.assertIn("a decimal number", out)
+        self.assertIn("a number with decimals", out)
         self.assertIn("'score'", out)
         self.assertIn("move to a new line", out)
 
@@ -51,7 +51,7 @@ class TestCTranslator(unittest.TestCase):
     def test_declarations_use_plain_type_words(self):
         out = c("int count = 3;\nfloat rate = 1.5;\nchar grade = 'A';").lower()
         self.assertIn("a whole number called 'count'", out)
-        self.assertIn("a decimal number called 'rate'", out)
+        self.assertIn("a number with decimals called 'rate'", out)
         self.assertIn("letter", out)
         self.assertIn("'grade'", out)
         self.assertNotIn("integer", out)
@@ -107,10 +107,11 @@ class TestCTranslator(unittest.TestCase):
         self.assertIn("back to the", out)
         self.assertIn("no longer needed", out)
 
-    def test_struct_is_a_bundle(self):
+    def test_struct_is_a_blueprint(self):
         out = c("struct Point {\n    int x;\n    int y;\n};").lower()
-        self.assertIn("bundle", out)
-        self.assertIn("'point'", out)
+        self.assertIn("blueprint called 'point' for making points", out)
+        self.assertIn("each one keeps track of:", out)
+        self.assertNotIn("bundle of related values", out)
         self.assertIn("a whole number called 'x'", out)
         self.assertIn("a whole number called 'y'", out)
 
@@ -181,7 +182,7 @@ class TestCTranslator(unittest.TestCase):
     def test_calloc_counts_items_not_bytes(self):
         out = c("double *d = calloc(5, sizeof(double));").lower()
         self.assertIn("cleared to zero", out)
-        self.assertIn("5 decimal numbers", out)
+        self.assertIn("5 numbers with decimals", out)
         self.assertIn("'d'", out)
         self.assertNotIn("5, sizeof", out)
 
@@ -283,7 +284,7 @@ class TestCppTranslator(unittest.TestCase):
         self.assertIn("private", out)
         self.assertIn("public", out)
         self.assertIn("whenever a new circle is created", out)
-        self.assertIn("'r' (a decimal number)", out)
+        self.assertIn("'r' (a number with decimals)", out)
         self.assertIn("ability called 'area'", out)
 
     def test_new_and_delete(self):
@@ -311,7 +312,7 @@ class TestCppTranslator(unittest.TestCase):
     def test_map_is_a_lookup_table(self):
         out = cpp('std::map<std::string, int> ages;\nages["Bob"] = 42;').lower()
         self.assertIn("look-up table called 'ages'", out)
-        self.assertIn("a piece of text leads to a whole number", out)
+        self.assertIn("some text leads to a whole number", out)
         self.assertIn('change the entry for the text "bob" in \'ages\' to 42', out)
         self.assertNotIn("positions start at 0", out)
 
@@ -364,11 +365,11 @@ class TestCppTranslator(unittest.TestCase):
         out = cpp("int *q = new int(5);\ndouble *vals = new double[20];").lower()
         self.assertIn("fresh spot in memory holding a whole number", out)
         self.assertIn("started at 5", out)
-        self.assertIn("room for 20 decimal numbers", out)
+        self.assertIn("room for 20 numbers with decimals", out)
 
     def test_plus_equals_text_appends(self):
         out = cpp('name += " more";').lower()
-        self.assertIn('add the text " more" to the end of \'name\'', out)
+        self.assertIn('add the text " more" onto the end of \'name\'', out)
         self.assertNotIn("increase", out)
 
     def test_no_arg_constructor_reads_smoothly(self):
@@ -432,7 +433,11 @@ class TestCFamilyRegressions(unittest.TestCase):
             "    return 0;\n"
             "}"
         )
-        self.assertIn("leave this repeating block", out)
+        self.assertIn(
+            "stop repeating right here and move on to whatever comes after "
+            "this repeating block",
+            out,
+        )
         self.assertIn("no separate steps to repeat", out)
         self.assertNotIn("loop", out.lower())
 
@@ -572,7 +577,7 @@ class TestRegressions(unittest.TestCase):
             "    return 0;\n"
             "}"
         ).lower()
-        self.assertIn("decrease 'total' by the value of 'discount'", out)
+        self.assertIn("decrease 'total' by 'discount'", out)
 
     def test_adding_then_subtracting_keeps_the_short_wording(self):
         # t + (d - x) really is (t + d) - x, so this shortcut stays correct.
@@ -613,7 +618,7 @@ class TestCppRegressions(unittest.TestCase):
             "};"
         )
         self.assertIn("Whenever a new logger is created", out)
-        self.assertIn("'prefix' (a piece of text)", out)
+        self.assertIn("'prefix' (some text)", out)
         self.assertIn("set-up steps are written elsewhere", out)
         self.assertIn("thrown away", out)
         self.assertNotIn("Run the set of instructions called 'Logger'", out)
@@ -621,8 +626,9 @@ class TestCppRegressions(unittest.TestCase):
 
     def test_out_of_class_method_definition_is_explained(self):
         out = cpp("void Logger::write(const string &m) {\n    n_ = n_ + 1;\n}")
-        self.assertIn("'Logger' blueprint's ability called 'write'", out)
-        self.assertIn("'m' (a piece of text)", out)
+        self.assertIn("Give every logger an ability called 'write'", out)
+        self.assertIn("outside the 'Logger' blueprint", out)
+        self.assertIn("'m' (some text)", out)
         self.assertNotIn("Under the instruction", out)
 
     def test_out_of_class_constructor_and_destructor(self):
@@ -648,8 +654,8 @@ class TestCppRegressions(unittest.TestCase):
             "    }\n"
             "};"
         )
-        self.assertIn("Give each one an ability called 'area'", out)
-        self.assertIn("hands back a decimal number", out)
+        self.assertIn("Give every rect an ability called 'area'", out)
+        self.assertIn("hands back a number with decimals", out)
         self.assertNotIn("Under the instruction", out)
         self.assertNotIn("verride", out)
 
@@ -787,8 +793,8 @@ class TestReadabilityRegressions(unittest.TestCase):
 
     def test_text_field_in_a_struct_is_a_piece_not_an_action(self):
         out = cpp("struct Task {\n    string title;\n    bool done;\n};")
-        self.assertIn("One piece: a piece of text called 'title'.", out)
-        self.assertNotIn("Create an empty piece of text", out)
+        self.assertIn("One piece: some text called 'title'.", out)
+        self.assertNotIn("Create some text called 'title'", out)
 
     def test_list_field_in_a_struct_is_a_piece_not_an_action(self):
         out = cpp("struct Bag {\n    vector<int> items;\n};")
@@ -817,8 +823,12 @@ class TestReadabilityRegressions(unittest.TestCase):
 
     def test_break_in_a_loop_does_not_hedge_about_cases(self):
         out = c("int main() { while (1) { break; } }")
-        self.assertIn("leave this repeating block right away", out)
-        self.assertNotIn("or this set of cases", out)
+        self.assertIn(
+            "stop repeating right here and move on to whatever comes after "
+            "this repeating block",
+            out,
+        )
+        self.assertNotIn("set of cases", out)
 
     def test_break_inside_a_switch_still_mentions_the_cases(self):
         out = c(
@@ -869,6 +879,200 @@ class TestReadabilityRegressions(unittest.TestCase):
     def test_std_sort_is_still_a_call_not_a_declaration(self):
         out = cpp("void f() {\n    std::sort(v.begin(), v.end());\n}")
         self.assertIn("Sort the list 'v' from smallest to largest.", out)
+
+
+class TestOneVoiceGlossary(unittest.TestCase):
+    """The project-wide wording every language shares, word for word.
+
+    These sentences used to be phrased differently in C and C++ than in the
+    other nine languages; each test below pins one of them down so it cannot
+    drift back.
+    """
+
+    def test_function_definition_says_inputs_answer_and_lead_in(self):
+        out = c("int add(int a, char *label) {\n    return a;\n}")
+        self.assertIn("Define a set of instructions called 'add'.", out)
+        self.assertIn(
+            "To use it, you give it 'a' (a whole number) and 'label' (some text).",
+            out,
+        )
+        self.assertIn("When it finishes, it hands back a whole number.", out)
+        self.assertIn("Here is what it does:", out)
+        self.assertNotIn("To work, it must be given", out)
+        self.assertNotIn("When done, it hands back", out)
+        self.assertNotIn("It does the following:", out)
+
+    def test_function_with_no_inputs_and_no_answer(self):
+        out = c("void tick(void) {\n    n++;\n}")
+        self.assertIn("It needs nothing to start.", out)
+        self.assertIn("It hands nothing back.", out)
+        self.assertIn("Here is what it does:", out)
+
+    def test_three_inputs_are_listed_with_commas_then_and(self):
+        out = c("void f(char *a, int b, double c) {\n    b++;\n}")
+        self.assertIn(
+            "To use it, you give it 'a' (some text), 'b' (a whole number) and "
+            "'c' (a number with decimals).",
+            out,
+        )
+
+    def test_main_uses_the_shared_lead_in(self):
+        out = c("int main(void) {\n    return 0;\n}")
+        self.assertIn("The program starts here. Here is what it does:", out)
+
+    def test_method_is_an_ability_of_the_blueprint_noun(self):
+        out = cpp(
+            "class Cart {\npublic:\n"
+            "    int size;\n"
+            "    int label(int n) {\n        return n;\n    }\n"
+            "};"
+        )
+        self.assertIn("Give every cart an ability called 'label'.", out)
+        self.assertIn("To use it, you give it 'n' (a whole number).", out)
+        self.assertIn("Here is what it does:", out)
+        for banned in (
+            "action called",
+            "behavior called",
+            "a set of instructions called 'label'",
+        ):
+            self.assertNotIn(banned, out)
+        self.assertNotIn("Give each one an ability", out)
+
+    def test_announced_method_is_an_ability_not_a_set_of_instructions(self):
+        out = cpp(
+            "class Logger {\npublic:\n    int n_;\n"
+            "    void write(const std::string &m);\n};\n"
+            "int add(int a, int b);"
+        )
+        self.assertIn(
+            "Give every logger an ability called 'write' — its full steps are "
+            "written elsewhere.",
+            out,
+        )
+        # a plain function keeps the "set of instructions" wording
+        self.assertIn(
+            "Announce ahead of time that a set of instructions called 'add' exists",
+            out,
+        )
+        self.assertNotIn("set of instructions called 'write'", out)
+
+    def test_announced_method_without_a_noun_falls_back_to_give_it(self):
+        out = cpp("struct Task {\n    bool done;\n    void finish();\n};")
+        self.assertIn(
+            "Give it an ability called 'finish' — its full steps are written "
+            "elsewhere.",
+            out,
+        )
+        self.assertNotIn("set of instructions called 'finish'", out)
+
+    def test_blueprint_with_values_says_what_it_keeps_track_of(self):
+        out = cpp("class Point {\npublic:\n    int x;\n    int y;\n};")
+        self.assertIn(
+            "Define a blueprint called 'Point' for making points. "
+            "Each one keeps track of:",
+            out,
+        )
+
+    def test_blueprint_with_no_values_still_works_like_this(self):
+        out = cpp(
+            "class Shape {\npublic:\n    virtual double area() const = 0;\n};"
+        )
+        self.assertIn(
+            "Define a blueprint called 'Shape' for making shapes. "
+            "It works like this:",
+            out,
+        )
+        self.assertNotIn("keeps track of", out)
+
+    def test_struct_uses_the_same_blueprint_sentence(self):
+        out = c("struct Pair {\n    int a;\n    int b;\n};")
+        self.assertIn(
+            "Define a blueprint called 'Pair' for making pairs. "
+            "Each one keeps track of:",
+            out,
+        )
+
+    def test_going_through_a_collection_uses_the_shared_skeleton(self):
+        out = cpp(
+            "void f() {\n    for (double p : prices) {\n        sum += p;\n    }\n}"
+        )
+        self.assertIn(
+            "Go through 'prices' one item at a time; call each one 'p' "
+            "(a number with decimals) and do the following:",
+            out,
+        )
+        self.assertNotIn("do the following for each:", out)
+
+    def test_value_growing_into_itself_is_an_increase(self):
+        out = c(
+            "void f(void) {\n"
+            "    total = total + price;\n"
+            "    total += price;\n"
+            "    total = total - price;\n"
+            "}"
+        )
+        self.assertEqual(out.count("Increase 'total' by 'price'."), 2)
+        self.assertIn("Decrease 'total' by 'price'.", out)
+        self.assertNotIn("Change 'total' to", out)
+
+    def test_break_in_a_loop_and_break_in_a_switch_say_different_things(self):
+        out = c(
+            "void f(int n) {\n"
+            "    while (n) {\n"
+            "        break;\n"
+            "    }\n"
+            "    switch (n) {\n"
+            "        case 1:\n"
+            "            break;\n"
+            "    }\n"
+            "}"
+        )
+        self.assertIn(
+            "Stop repeating right here and move on to whatever comes after "
+            "this repeating block.",
+            out,
+        )
+        self.assertIn("Stop here and leave this set of cases.", out)
+        self.assertNotIn("skip past the remaining cases", out)
+
+    def test_break_of_a_loop_inside_a_case_is_not_called_a_case_break(self):
+        out = c(
+            "void f(int n) {\n"
+            "    switch (n) {\n"
+            "        case 1:\n"
+            "            while (n) {\n"
+            "                break;\n"
+            "            }\n"
+            "            break;\n"
+            "    }\n"
+            "}"
+        )
+        self.assertIn(
+            "Stop repeating right here and move on to whatever comes after "
+            "this repeating block.",
+            out,
+        )
+        self.assertIn("Stop here and leave this set of cases.", out)
+
+    def test_continue_starts_the_next_round(self):
+        out = c("void f(void) {\n    while (1) {\n        continue;\n    }\n}")
+        self.assertIn("Skip the rest of this round and start the next round.", out)
+        self.assertNotIn("start the next one", out)
+
+    def test_return_hands_a_value_back_as_the_answer(self):
+        out = c("int f(void) {\n    return 42;\n}")
+        self.assertIn("Hand back 42 as the answer.", out)
+
+    def test_text_is_always_called_some_text(self):
+        out = cpp(
+            'void f(std::string who) {\n'
+            '    std::string name = "Ada";\n'
+            '    printf("%s", name);\n'
+            "}"
+        )
+        self.assertIn("'who' (some text)", out)
+        self.assertIn("Create some text called 'name'", out)
+        self.assertNotIn("a piece of text", out)
 
 
 class TestNeverHangs(unittest.TestCase):

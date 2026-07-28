@@ -57,7 +57,7 @@ class TestPhpBasics(unittest.TestCase):
         )
         low = out.lower()
         self.assertIn("define a set of instructions called 'greet'", low)
-        self.assertIn("it needs 2 inputs", low)
+        self.assertIn("to use it, you give it 'name' and 'greeting'", low)
         self.assertIn("'greeting' (if no value is given, it starts as \"hello\")", low)
         self.assertIn("hand back the text", low)
 
@@ -88,7 +88,7 @@ class TestPhpBasics(unittest.TestCase):
         )
         low = out.lower()
         self.assertIn("go through the list 'items' one item at a time", low)
-        self.assertIn("(call it 'item')", low)
+        self.assertIn("call each one 'item' and do the following:", low)
 
     def test_foreach_key_value(self):
         out = php(
@@ -101,7 +101,7 @@ class TestPhpBasics(unittest.TestCase):
         )
         low = out.lower()
         self.assertIn("one entry at a time", low)
-        self.assertIn("call the label 'name' and its paired value 'age'", low)
+        self.assertIn("call each label 'name' and its paired value 'age'", low)
 
     def test_classic_for_loop(self):
         out = php('<?php\nfor ($i = 0; $i < 5; $i++) {\n    echo $i;\n}')
@@ -166,7 +166,9 @@ class TestPhpBasics(unittest.TestCase):
         self.assertIn("look at the value of 'day' and pick whichever", low)
         self.assertIn('if it is "sat", then:', low)
         self.assertIn("if none of the cases above matched", low)
-        self.assertIn("this case is finished", low)
+        # a break inside a switch leaves the choices, not a repeating block
+        self.assertIn("stop here and leave this set of cases.", low)
+        self.assertNotIn("stop repeating", low)
 
     def test_loose_versus_strict_equality(self):
         out = php(
@@ -215,12 +217,16 @@ class TestPhpBasics(unittest.TestCase):
             """
         )
         low = out.lower()
-        self.assertIn("define a blueprint called 'recipe' for making recipes", low)
+        self.assertIn(
+            "define a blueprint called 'recipe' for making recipes. "
+            "each one keeps track of:",
+            low,
+        )
         self.assertIn("every recipe keeps track of its own 'name'", low)
         self.assertIn("only the recipe's own instructions can touch it", low)
         self.assertIn("explain how each new recipe is set up the moment it is created", low)
         self.assertIn("store the input 'name' as this object's own 'name'", low)
-        self.assertIn("give every recipe a set of instructions called 'summary'", low)
+        self.assertIn("give every recipe an ability called 'summary'", low)
         self.assertIn("hand back this object's own 'name'", low)
 
     def test_new_object_and_method_call(self):
@@ -464,7 +470,7 @@ class TestPhpRegressions(unittest.TestCase):
             out,
         )
         self.assertIn(
-            "for each one (call it 'n'): display the value of 'n' on the screen.",
+            "call each one 'n': display the value of 'n' on the screen.",
             out,
         )
         self.assertIn(
@@ -486,7 +492,7 @@ class TestPhpRegressions(unittest.TestCase):
             }
             """
         ).lower()
-        self.assertIn("(call it 'n'), do the following:", out)
+        self.assertIn("call each one 'n' and do the following:", out)
         self.assertIn("display the value of 'n' on the screen", out)
 
     def test_one_line_else_and_elseif_branches_are_kept(self):
@@ -753,6 +759,174 @@ class TestPhpReadabilityRound2(unittest.TestCase):
         self.assertIn('`Slugger::instance()->format("Hi")`', out)
         # a call that really does end where it looks like it ends still reads
         self.assertIn("the answer from running the 'b' instructions kept by 'A'", out)
+
+
+class TestPhpSharedWording(unittest.TestCase):
+    """The wording every language in the project shares for the same idea.
+
+    These sentences are fixed across all ten languages, so a reader who has
+    read one program can read the next one. PHP used to word most of them its
+    own way; each check here stops that drifting back.
+    """
+
+    def test_function_says_inputs_then_answer_then_lead_in(self):
+        out = php(
+            """
+            <?php
+            function tally(int $count, string $label): int {
+                return $count;
+            }
+            """
+        )
+        self.assertIn("Define a set of instructions called 'tally'.", out)
+        self.assertIn(
+            "To use it, you give it 'count' (a whole number) and "
+            "'label' (some text).",
+            out,
+        )
+        self.assertIn("When it finishes, it hands back a whole number.", out)
+        self.assertIn("Here is what it does:", out)
+        self.assertNotIn("it needs 2 inputs", out.lower())
+        self.assertNotIn("a piece of text", out)
+
+    def test_three_inputs_are_listed_with_commas_then_and(self):
+        out = php("<?php\nfunction f($a, $b, $c) {\n    echo $a;\n}")
+        self.assertIn("To use it, you give it 'a', 'b' and 'c'.", out)
+
+    def test_taking_nothing_and_giving_nothing_back_are_both_said(self):
+        out = php("<?php\nfunction ping(): void {\n    echo 1;\n}")
+        self.assertIn("It needs nothing to start.", out)
+        self.assertIn("It hands nothing back.", out)
+
+    def test_a_method_is_an_ability_of_the_thing(self):
+        out = php(
+            """
+            <?php
+            class Cart {
+                public $items;
+                public function label(string $sep): string {
+                    return $sep;
+                }
+            }
+            """
+        )
+        self.assertIn("Give every cart an ability called 'label'.", out)
+        self.assertIn("To use it, you give it 'sep' (some text).", out)
+        self.assertIn("When it finishes, it hands back some text.", out)
+        self.assertIn("Here is what it does:", out)
+        # the words the project keeps away from methods
+        self.assertNotIn("a set of instructions called 'label'", out)
+        self.assertNotIn("action", out.lower())
+        self.assertNotIn("behavior", out.lower())
+
+    def test_blueprint_heading_promises_a_field_list_only_when_one_follows(self):
+        with_fields = php(
+            """
+            <?php
+            class Point {
+                public $x;
+            }
+            """
+        )
+        self.assertIn(
+            "Define a blueprint called 'Point' for making points. "
+            "Each one keeps track of:",
+            with_fields,
+        )
+        self.assertIn("Every point keeps track of its own 'x'", with_fields)
+
+        without_fields = php(
+            """
+            <?php
+            class Greeter {
+                public function hi() {
+                    echo "hi";
+                }
+            }
+            """
+        )
+        self.assertIn(
+            "Define a blueprint called 'Greeter' for making greeters. "
+            "It works like this:",
+            without_fields,
+        )
+        self.assertNotIn("keeps track of:", without_fields)
+
+    def test_going_through_a_collection_uses_the_shared_skeleton(self):
+        out = php(
+            """
+            <?php
+            foreach ($items as $item) {
+                echo $item;
+            }
+            foreach ($ages as $who => $age) {
+                echo $who;
+            }
+            """
+        )
+        self.assertIn(
+            "one item at a time; call each one 'item' and do the following:", out
+        )
+        # the labelled form keeps its extra facts inside the same skeleton
+        self.assertIn(
+            "one entry at a time; call each label 'who' and its paired value "
+            "'age', and do the following:",
+            out,
+        )
+        self.assertNotIn("for each one", out)
+
+    def test_a_value_added_into_itself_grows_instead_of_being_restated(self):
+        out = php(
+            """
+            <?php
+            $total = $total + $price;
+            $this->total = $this->total + $price;
+            $this->note = $this->note . "!";
+            """
+        )
+        self.assertIn("Increase 'total' by the value of 'price'.", out)
+        self.assertIn("Increase this object's own 'total' by the value of 'price'.", out)
+        self.assertIn("Add \"!\" onto the end of the text in this object's own 'note'.", out)
+        # restating the code instead of explaining it
+        self.assertNotIn("set it to 'total' plus", out)
+        self.assertNotIn("to this object's own 'total' plus", out)
+
+    def test_break_tells_a_loop_and_a_set_of_cases_apart(self):
+        out = php(
+            """
+            <?php
+            while ($going) {
+                if ($done) {
+                    break;
+                }
+                switch ($x) {
+                    case 1:
+                        break;
+                }
+            }
+            """
+        )
+        self.assertIn(
+            "Stop repeating right here and move on to whatever comes after "
+            "this repeating block.",
+            out,
+        )
+        self.assertIn("Stop here and leave this set of cases.", out)
+
+    def test_continue_and_return_keep_the_shared_wording(self):
+        out = php(
+            """
+            <?php
+            foreach ($rows as $row) {
+                if ($row) {
+                    continue;
+                }
+                return 42;
+            }
+            """
+        )
+        self.assertIn("Skip the rest of this round and start the next round.", out)
+        self.assertIn("Hand back 42 as the answer.", out)
 
 
 if __name__ == "__main__":

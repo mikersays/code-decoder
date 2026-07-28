@@ -605,7 +605,7 @@ class _Walker:
 
     _TYPE_WORDS = {
         "int": "a whole number",
-        "float": "a number",
+        "float": "a number with decimals",
         "str": "some text",
         "bool": "a true/false value",
         "list": "a list",
@@ -1279,7 +1279,7 @@ class _Walker:
                         start = self.describe(kw.value)
             self.exp.add(
                 depth,
-                f"Go through the items in {what} one at a time, keeping a "
+                f"Go through {what} one item at a time, keeping a "
                 f"running count along the way; call the count {count} "
                 f"(starting at {start}) and the current item {item}, and do the "
                 "following:",
@@ -1297,9 +1297,9 @@ class _Walker:
             val = self.describe(stmt.target.elts[1])
             self.exp.add(
                 depth,
-                f"Go through every label-and-value pair stored in {owner}, one at a "
-                f"time; for each pair, call the label {label} and the value {val}, "
-                f"and then:",
+                f"Go through every label-and-value pair stored in {owner} one item "
+                f"at a time; call the label {label} and the value {val}, "
+                f"and do the following:",
             )
         elif (
             isinstance(it, ast.Call)
@@ -1310,19 +1310,19 @@ class _Walker:
             target = _join([quote(n) for n in target_names]) or self.describe(stmt.target)
             self.exp.add(
                 depth,
-                f"Go through the items in {self.describe(it.args[0])}, "
-                f"arranged {self._sorted_order(it)}, one at a time; "
+                f"Go through {self.describe(it.args[0])}, "
+                f"arranged {self._sorted_order(it)}, one item at a time; "
                 f"call each one {target} and do the following:",
             )
         else:
             target = _join([quote(n) for n in target_names]) or self.describe(stmt.target)
             source = self.describe(it)
-            # A long source description needs a comma, or "one at a time"
+            # A long source description needs a comma, or "one item at a time"
             # runs straight into it.
-            pause = ", one at a time" if "," in source else " one at a time"
+            pause = ", one item at a time" if "," in source else " one item at a time"
             self.exp.add(
                 depth,
-                f"Go through the items in {source}{pause}; "
+                f"Go through {source}{pause}; "
                 f"call each one {target} and do the following:",
             )
         self.emit_body(stmt.body, depth + 1)
@@ -1575,7 +1575,7 @@ class _Walker:
         if params:
             text += f". To use it, you give it {_join(params)}"
         else:
-            text += ". It needs nothing handed to it"
+            text += ". It needs nothing to start"
         text += ". Here is what it does:"
         self.exp.add(depth, text)
         try:
@@ -1597,6 +1597,18 @@ class _Walker:
                 depth, f"Hand back the answer: {self.describe(stmt.value)}."
             )
 
+    @staticmethod
+    def _has_fields(stmt: ast.ClassDef) -> bool:
+        """True when the blueprint itself lists values, not only abilities."""
+        for item in stmt.body:
+            if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                return True
+            if isinstance(item, ast.Assign) and any(
+                isinstance(t, ast.Name) for t in item.targets
+            ):
+                return True
+        return False
+
     def _stmt_classdef(self, stmt: ast.ClassDef, depth: int) -> None:
         self.known.add(stmt.name)
         each = _class_noun(stmt.name)
@@ -1613,7 +1625,10 @@ class _Walker:
             text += (
                 f". It is prepared with help from {_join(decs)}"
             )
-        text += ":"
+        if self._has_fields(stmt):
+            text += ". Each one keeps track of:"
+        else:
+            text += ". It works like this:"
         self.exp.add(depth, text)
 
         for item in stmt.body:
@@ -1650,11 +1665,13 @@ class _Walker:
                             continue
                         params = self._params(item.args, skip_self=True)
                         sentence = (
-                            f"Give every {each} an ability called {quote(item.name)}"
+                            f"Give every {each} an ability called {quote(item.name)}."
                         )
                         if params:
-                            sentence += f", which needs {_join(params)}"
-                        sentence += ". When someone uses it, it does the following:"
+                            sentence += f" To use it, you give it {_join(params)}."
+                        else:
+                            sentence += " It needs nothing to start."
+                        sentence += " Here is what it does:"
                         self.exp.add(depth + 1, sentence)
                         self.emit_body(item.body, depth + 2)
                     finally:

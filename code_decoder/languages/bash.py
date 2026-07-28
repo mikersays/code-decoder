@@ -669,16 +669,16 @@ class _Walker:
             for n in names:
                 self.known.add(n)
             if len(names) == 1:
-                naming = f"calling each line {quote(names[0])}"
+                naming = f"call each line {quote(names[0])}"
             else:
                 naming = (
-                    "splitting each line into pieces called "
+                    "split each line into pieces called "
                     + _join([quote(n) for n in names])
                 )
             self._add(
                 self.depth,
-                f"Read the incoming text one line at a time ({naming}), and "
-                "for each line do the following:",
+                f"Read the incoming text one line at a time; {naming} and "
+                "do the following:",
             )
             # remember where this sentence landed so a later `done < file`
             # can correct where the lines come from
@@ -690,8 +690,8 @@ class _Walker:
             self._add(
                 self.depth,
                 "Go through the dashed options given to the program one at a "
-                f"time (storing the current option letter in {quote(m.group(1))}), "
-                "and for each one do the following:",
+                f"time; store the current option letter in {quote(m.group(1))} "
+                "and do the following:",
             )
             self.stack.append(("while", None))
             return
@@ -739,9 +739,8 @@ class _Walker:
             self.known.add(m.group(1))
             self._add(
                 self.depth,
-                f"Go through every input given to the program one at a time "
-                f"(calling each one {quote(m.group(1))}), and for each one do "
-                "the following:",
+                f"Go through every input given to the program one at a time; "
+                f"call each one {quote(m.group(1))} and do the following:",
             )
             self.stack.append(("for", None))
             return
@@ -780,64 +779,63 @@ class _Walker:
         if items_src in ('"$@"', "$@", '"$*"', "$*"):
             whose = "these instructions" if self._in_func() else "the program"
             return (
-                f"Go through every input given to {whose} one at a time "
-                f"(calling each one {v}), and for each one do the following:"
+                f"Go through every input given to {whose} one at a time; "
+                f"call each one {v} and do the following:"
             )
         m = re.match(r"^\{(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?\}$", items_src)
         if m:
             step = f", moving {m.group(3)} at a time" if m.group(3) else ""
             return (
-                f"Count from {m.group(1)} to {m.group(2)}{step}, calling the "
-                f"current number {v}, and each time do the following:"
+                f"Count from {m.group(1)} to {m.group(2)}{step}; call the "
+                f"current number {v} and do the following:"
             )
         m = re.match(r"^\$\(\s*seq\s+(\S+)\s+(\S+)\s*\)$", items_src)
         if m:
             return (
                 f"Count from {self._operand(m.group(1))} to "
-                f"{self._operand(m.group(2))}, calling the current number {v}, "
-                "and each time do the following:"
+                f"{self._operand(m.group(2))}; call the current number {v} "
+                "and do the following:"
             )
         m = re.match(r'^"?\$\{!(%s)\[[@*]\]\}"?$' % _IDENT, items_src)
         if m:
             if m.group(1) in self.assoc:
                 return (
                     f"Go through every entry name in the lookup table "
-                    f"{quote(m.group(1))} one at a time (calling each one {v}), "
-                    "and for each one do the following:"
+                    f"{quote(m.group(1))} one at a time; call each one {v} "
+                    "and do the following:"
                 )
             return (
                 f"Go through every position in the list {quote(m.group(1))} one "
-                f"at a time (calling each one {v}), and for each one do the "
-                "following:"
+                f"at a time; call each one {v} and do the following:"
             )
         m = re.match(r'^"?\$\{(%s)\[@\]\}"?$' % _IDENT, items_src)
         if m:
             return (
-                f"Go through the list {quote(m.group(1))} one item at a time "
-                f"(calling each one {v}), and for each one do the following:"
+                f"Go through {quote(m.group(1))} one item at a time; call each "
+                f"one {v} and do the following:"
             )
         m = re.match(r"^\$\(\s*(.+?)\s*\)$", items_src)
         if m:
             return (
-                f"Run the command `{m.group(1)}` and go through each piece of "
-                f"what it prints (calling each one {v}), doing the following:"
+                f"Run the command `{m.group(1)}` and go through what it prints "
+                f"one piece at a time; call each one {v} and do the following:"
             )
         words = _split_words(items_src)
         if words and any("*" in _mask(w) or "?" in _mask(w) for w in words):
             pats = _join_or([f"`{w}`" for w in words])
             return (
                 f"Go through every file whose name matches {pats} one at a "
-                f"time (calling each one {v}), and for each one do the following:"
+                f"time; call each one {v} and do the following:"
             )
         if words and all(self._is_simple_word(w) for w in words):
             named = _join([self._operand(w) for w in words])
             return (
-                f"Go through these one at a time: {named} — calling each one "
-                f"{v}, and for each one do the following:"
+                f"Go through these one at a time: {named}; call each one "
+                f"{v} and do the following:"
             )
         return (
-            f"Go through each item in `{items_src}` one at a time (calling it "
-            f"{v}), and for each one do the following:"
+            f"Go through each item in `{items_src}` one item at a time; call "
+            f"each one {v} and do the following:"
         )
 
     def _case_arm(self, pattern: str) -> str:
@@ -860,10 +858,13 @@ class _Walker:
 
     def _open_func(self, name: str, brace_on_line: bool) -> None:
         self.funcs.add(name)
+        # Shell functions declare no inputs and hand back only an exit status,
+        # so the "To use it, you give it …" and "It hands back …" sentences the
+        # other languages add are simply unknowable here and stay unsaid.
         self._add(
             self.depth,
-            f"Define a set of instructions called {quote(name)}, to use later "
-            "in the script. Here is what it does:",
+            f"Define a set of instructions called {quote(name)}. "
+            "Here is what it does:",
         )
         self.stack.append(("func", {"name": name, "locals": set()}))
         self._swallow_brace = not brace_on_line
@@ -1402,7 +1403,12 @@ class _Walker:
                 f"{self._operand(tok.split(None, 1)[1])} as the result code."
             )
         if masked == "break":
-            return "Stop repeating right here and move on to whatever comes next."
+            # In shell a `break` always leaves the enclosing loop — a case block
+            # is ended by `;;`, never by `break` — so this can say so plainly.
+            return (
+                "Stop repeating right here and move on to whatever comes after "
+                "this repeating block."
+            )
         if masked == "continue":
             return "Skip the rest of this round and start the next round."
         if masked == "shift":
@@ -1554,6 +1560,9 @@ class _Walker:
         # x=$((a + b)) — arithmetic
         m = re.match(r"^\$\(\(\s*(.+?)\s*\)\)$", value, re.S)
         if m:
+            grow = self._accumulation(name, m.group(1))
+            if grow:
+                return f"{grow}{tail}."
             calc = self._arith_value(m.group(1))
             if is_new:
                 return f"Create a value called {quote(name)} set to {calc}{tail}."
@@ -1585,6 +1594,43 @@ class _Walker:
             return self._arith_value(m.group(1))
         return self._operand(value)
 
+    @staticmethod
+    def _single_term(expr: str) -> bool:
+        """True when ``expr`` carries no top-level + or -.
+
+        ``total - a + b`` is not ``total`` decreased by ``a + b``, so a sum with
+        more parts than one must not be folded into "Increase … by …"."""
+        depth = 0
+        for ch in expr.strip():
+            if ch in "({[":
+                depth += 1
+            elif ch in ")}]":
+                depth -= 1
+            elif depth == 0 and ch in "+-":
+                return False
+        return True
+
+    def _accumulation(self, name: str, expr: str) -> str | None:
+        """``total = total + price`` reads as "Increase 'total' by 'price'".
+
+        Saying "Change 'total' to 'total' plus 'price'" only restates the code;
+        this spots the value that grows (or shrinks) into itself. Multiplying
+        and dividing keep their own wording. Returns None when the sum is not a
+        plain two-part one, so the caller falls back to spelling it out."""
+        expr = (expr or "").strip()
+        if not expr or len(expr) > 200:
+            return None
+        ref = r"(?:%s|\$%s|\$\{%s\})" % ((re.escape(name),) * 3)
+        for op, verb in (("+", "Increase"), ("-", "Decrease")):
+            m = re.fullmatch(r"%s\s*\%s\s*(.+)" % (ref, op), expr, re.S)
+            if m and self._single_term(m.group(1)):
+                return f"{verb} {quote(name)} by {self._arith_value(m.group(1))}"
+        # `total = price + total` grows it too; taking away does not commute
+        m = re.fullmatch(r"(.+?)\s*\+\s*%s" % ref, expr, re.S)
+        if m and self._single_term(m.group(1)):
+            return f"Increase {quote(name)} by {self._arith_value(m.group(1))}"
+        return None
+
     def _arith_statement(self, inner: str) -> str:
         inner = inner.strip()
         m = re.match(r"^(%s)\+\+$|^\+\+(%s)$" % (_IDENT, _IDENT), inner)
@@ -1610,6 +1656,9 @@ class _Walker:
             name = m.group(1)
             is_new = name not in self.known
             self.known.add(name)
+            grow = self._accumulation(name, m.group(2))
+            if grow:
+                return grow + "."
             calc = self._arith_value(m.group(2))
             if is_new:
                 return f"Create a value called {quote(name)} set to {calc}."

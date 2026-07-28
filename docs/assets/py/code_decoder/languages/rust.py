@@ -410,6 +410,11 @@ def _join(items: list[str]) -> str:
     return ", ".join(items[:-1]) + " and " + items[-1]
 
 
+def _sentences(*parts: str) -> str:
+    """Join finished sentences with one space, skipping the empty ones."""
+    return " ".join(p for p in parts if p)
+
+
 def _plural_noun(name: str) -> str:
     word = name.lower()
     if word.endswith(("s", "x", "ch", "sh")):
@@ -858,7 +863,7 @@ def _method_value(base: str, method: str, argstr: str, d: int) -> str:
     if method == "collect" and not args:
         return f"a new list gathered up from {bd}"
     inputs = f", giving it {_join([_value(a, d + 1) for a in args])}" if args else ""
-    return f"the answer from having {bd} do its {quote(method)} behavior{inputs}"
+    return f"the answer from having {bd} use its {quote(method)} ability{inputs}"
 
 
 def _call_value(target: str, argstr: str, d: int) -> str:
@@ -978,10 +983,10 @@ def _value(expr: str, d: int = 0) -> str:
             filled = _fill_format(args[0], args[1:])
             if filled is not None:
                 return (
-                    f'a piece of text that reads "{filled}", where each part in '
+                    f'some text that reads "{filled}", where each part in '
                     "[square brackets] is filled in with that value"
                 )
-            return f"a piece of text built from the pattern {args[0]}"
+            return f"some text built from the pattern {args[0]}"
     lit = _struct_literal(expr, d)
     if lit:
         return lit
@@ -1033,6 +1038,19 @@ def _value_phrase(expr: str) -> str:
     if v.startswith("`"):
         return f"the result of {v}"
     return v
+
+
+def _amount_phrase(expr: str) -> str:
+    """Like _value_phrase, but reads well after 'Increase ... by ...'."""
+    e = _strip_refs((expr or "").strip())
+    if (_IDENT_RE.match(e) or _SELECTOR_RE.match(e)) and e not in (
+        "true",
+        "false",
+        "None",
+        "self",
+    ):
+        return quote(e)
+    return _value_phrase(expr)
 
 
 # ---------------------------------------------------------------------------
@@ -1433,7 +1451,7 @@ class RustTranslator(Translator):
         if m:
             return (
                 f"Define a blueprint called {quote(m.group(1))} — it carries "
-                "no information of its own; it exists just to have behaviors.",
+                "no information of its own; it exists just to have abilities.",
                 "block",
             )
 
@@ -1540,15 +1558,16 @@ class RustTranslator(Translator):
 
         if code == "break":
             return (
-                "Stop this repetition right here and move on to whatever "
-                "comes after it.",
+                "Stop repeating right here and move on to whatever comes "
+                "after this repeating block.",
                 "block",
             )
         m = re.match(r"^break\s+(.+)$", code)
         if m:
             return (
-                f"Stop this repetition right here, handing back "
-                f"{_value_phrase(m.group(1))} as its result.",
+                f"Stop repeating right here, handing back "
+                f"{_value_phrase(m.group(1))} as the result of this repeating "
+                "block.",
                 "block",
             )
         if code == "continue":
@@ -1708,7 +1727,7 @@ class RustTranslator(Translator):
             ret = self._parse_return(code[j + 1 :])
             needs = self._params_prose(params_str)[0]
             gives = self._return_prose(ret)
-            return f"Be asked to {quote(name)}{needs}{gives}."
+            return _sentences(f"Be asked to {quote(name)}.", needs, gives)
         return f"`{code}`."
 
     @staticmethod
@@ -1776,15 +1795,27 @@ class RustTranslator(Translator):
         if owner and has_self:
             noun = owner.lower()
             return (
-                f"Give every {quote(owner)} a behavior called {quote(name)}"
-                f"{needs}{gives}. Inside these steps, 'self' means the "
-                f"particular {noun} being worked with. {does}",
+                _sentences(
+                    f"Give every {noun} an ability called {quote(name)}.",
+                    needs,
+                    gives,
+                    f"Inside these steps, 'self' means the particular {noun} "
+                    "being used.",
+                    does,
+                ),
                 "block",
             )
         if owner:
+            # No `self`: this belongs to the type, not to any one of them, so
+            # it is a plain set of instructions rather than an ability.
             return (
-                f"Define a set of instructions called {quote(name)} that "
-                f"belongs to {quote(owner)}{needs}{gives}. {does}",
+                _sentences(
+                    f"Define a set of instructions called {quote(name)} that "
+                    f"belongs to {quote(owner)}.",
+                    needs,
+                    gives,
+                    does,
+                ),
                 "block",
             )
         if name == "main" and not params_str.strip():
@@ -1800,8 +1831,12 @@ class RustTranslator(Translator):
                 "block",
             )
         return (
-            f"Define a set of instructions called {quote(name)}{needs}{gives}. "
-            f"{does}",
+            _sentences(
+                f"Define a set of instructions called {quote(name)}.",
+                needs,
+                gives,
+                does,
+            ),
             "block",
         )
 
@@ -1836,17 +1871,18 @@ class RustTranslator(Translator):
     def _params_prose(self, params_str: str) -> tuple[str, bool]:
         params, has_self = self._parse_params(params_str)
         if not params:
-            return "", has_self
-        descs = [f"{quote(n)} ({_type_words(t)})" for n, t in params]
-        if len(descs) == 1:
-            return f". To work, it needs one input: {descs[0]}", has_self
-        return f". To work, it needs {len(descs)} inputs: {_join(descs)}", has_self
+            return "It needs nothing to start.", has_self
+        descs = [
+            f"{quote(n)} ({_type_words(t)})" if t else quote(n)
+            for n, t in params
+        ]
+        return f"To use it, you give it {_join(descs)}.", has_self
 
     @staticmethod
     def _return_prose(ret: str | None) -> str:
         if not ret or ret == "()":
             return ""
-        return f". When it finishes, it hands back {_type_words(ret)}"
+        return f"When it finishes, it hands back {_type_words(ret)}."
 
     # ------------------------------------------------------------------
     # if / if let / for headers
@@ -1918,7 +1954,7 @@ class RustTranslator(Translator):
                 )
         seq = _strip_refs(seq)
         # peel .iter() / .iter().enumerate() / .chars() etc. off the sequence
-        naming = f" (calling each item {quote(var)})" if _IDENT_RE.match(var) else ""
+        naming = f"; call each one {quote(var)}" if _IDENT_RE.match(var) else ""
         m = re.match(r"^\(\s*(\w+)\s*,\s*(\w+)\s*\)$", var)
         enumerated = False
         base = seq
@@ -1938,29 +1974,31 @@ class RustTranslator(Translator):
                     src = lm[0]  # stdin.lock() is plumbing, not a step
                 return (
                     f"Go through the lines of {_value(src)} one at a "
-                    f"time{naming}, and for each one do the following:",
+                    f"time{naming} and do the following:",
                     "block",
                 )
             if meth and meth[1] == "chars" and not meth[2].strip():
                 return (
                     f"Go through the text {_value(meth[0])} one character at a "
-                    f"time{naming}, and for each one do the following:",
+                    f"time{naming} and do the following:",
                     "block",
                 )
             break
         if m and enumerated:
+            # the trailing comma keeps the shared " and do the following:"
+            # tail from reading as a third "and" in the same breath
             naming = (
-                f" (counting each item's position as {quote(m.group(1))} and "
-                f"calling the item itself {quote(m.group(2))})"
+                f"; count each item's position as {quote(m.group(1))} and "
+                f"call the item itself {quote(m.group(2))},"
             )
         elif m:
             naming = (
-                f" (calling the two parts of each item {quote(m.group(1))} "
-                f"and {quote(m.group(2))})"
+                f"; call the two parts of each item {quote(m.group(1))} "
+                f"and {quote(m.group(2))},"
             )
         return (
-            f"Go through {_value(base)} one item at a time{naming}, and for "
-            "each one do the following:",
+            f"Go through {_value(base)} one item at a time{naming} and do the "
+            "following:",
             "block",
         )
 
@@ -2049,10 +2087,10 @@ class RustTranslator(Translator):
         v = _value_phrase(val)
         if op == "+=":
             if val.strip().startswith('"'):
-                return f"Add {v} onto the end of {t}."
-            return f"Increase {t} by {v}."
+                return f"Add {_amount_phrase(val)} onto the end of {t}."
+            return f"Increase {t} by {_amount_phrase(val)}."
         if op == "-=":
-            return f"Decrease {t} by {v}."
+            return f"Decrease {t} by {_amount_phrase(val)}."
         if op == "*=":
             return f"Multiply {t} by {v}."
         if op == "/=":
@@ -2081,7 +2119,41 @@ class RustTranslator(Translator):
                 f"Work out {_value_phrase(right)} but deliberately ignore it.",
                 "block",
             )
+        acc = self._accumulate(left, right)
+        if acc:
+            return acc, "block"
         return f"Change {_value(left)} to {_value_phrase(right)}.", "block"
+
+    @staticmethod
+    def _accumulate(left: str, right: str) -> str | None:
+        """`total = total + price` really means "Increase 'total' by 'price'."
+
+        Only fires when the target is the first thing being added up, and
+        only for adding (any number of times) or a single subtraction:
+        `total = total - a - b` is *not* a decrease by "a minus b".
+        """
+        ops = _top_arith_ops(right)
+        if not ops:
+            return None
+        i, op = ops[0]
+        if op == "+":
+            if any(o != "+" for _, o in ops):
+                return None
+        elif op == "-":
+            if len(ops) != 1:
+                return None
+        else:
+            return None
+        first = _strip_refs(_strip_parens(right[:i].strip()))
+        rest = right[i + 1 :].strip()
+        if not rest or first != left.strip():
+            return None
+        t = _value(left)
+        if op == "-":
+            return f"Decrease {t} by {_amount_phrase(rest)}."
+        if rest.startswith('"'):
+            return f"Add {_amount_phrase(rest)} onto the end of {t}."
+        return f"Increase {t} by {_amount_phrase(rest)}."
 
     # ------------------------------------------------------------------
     # returns, macros and calls
@@ -2133,7 +2205,7 @@ class RustTranslator(Translator):
             if filled is not None:
                 return f'Write out the text "{filled}".{qnote}'.rstrip()
             return (
-                f"Write out a piece of text built from the pattern "
+                f"Write out some text built from the pattern "
                 f"{args[1]}.{qnote}"
             ).rstrip()
 
@@ -2239,7 +2311,7 @@ class RustTranslator(Translator):
             inputs = (
                 f", giving it {_join([_value_phrase(a) for a in args])}" if args else ""
             )
-            return (f"Have {bd} do its {quote(method)} behavior{inputs}.{qnote}").rstrip()
+            return (f"Have {bd} use its {quote(method)} ability{inputs}.{qnote}").rstrip()
 
         parts = _call_parts(code)
         if not parts:

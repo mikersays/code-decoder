@@ -470,6 +470,8 @@ _RECORD_RE = re.compile(
     r"([A-Za-z_$][\w$]*)(?:\s*<[^{}]*>)?\s*\((?P<params>.*)\)"
     r"(?:\s+implements\s+[\w$.,\s<>]+)?$"
 )
+# A leading loop label, as in `outer: while (...) {`.
+_LOOP_LABEL_RE = re.compile(r"^[A-Za-z_$][\w$]*\s*:\s*")
 
 
 @register
@@ -514,6 +516,21 @@ class JavaTranslator(Translator):
         # Depths at which a `do` block is still waiting for its closing
         # `while (...);` — that line ends a loop, it does not start one.
         self._do_depths = set()
+        try:
+            lines = list(iter_code_lines(source))
+        except Exception:  # pragma: no cover - defensive
+            lines = []
+        # Which block-opening lines directly declare values of their own, so a
+        # blueprint can promise "Each one keeps track of:" only when it does.
+        try:
+            field_owners = self._field_owner_lines(lines)
+        except Exception:  # pragma: no cover - defensive
+            field_owners = set()
+        # Innermost repeating block / set of cases, so `break` can say which
+        # one it leaves. (kind, depth) with kind "loop" or "switch".
+        blocks: list[tuple[str, int]] = []
+        self._break_context = None
+        self._body_has_fields = False
         contexts: list[tuple[str, str, int]] = []  # (kind, name, depth)
         braceless_at: int | None = None  # depth of a brace-less loop header
         label_depths: set[int] = set()  # depths of classic `case X:` labels
@@ -525,10 +542,17 @@ class JavaTranslator(Translator):
             while pending:
                 exp.add(*pending.pop(0))
 
-        for depth, line in iter_code_lines(source):
+        for index, (depth, line) in enumerate(lines):
             try:
                 while contexts and depth <= contexts[-1][2]:
                     contexts.pop()
+                while blocks and depth <= blocks[-1][1]:
+                    blocks.pop()
+                kind = self._block_kind(line)
+                if kind:
+                    blocks.append((kind, depth))
+                self._break_context = blocks[-1][0] if blocks else None
+                self._body_has_fields = index in field_owners
                 label_depths = {ld for ld in label_depths if depth >= ld}
 
                 masked = _mask(line)
@@ -611,6 +635,56 @@ class JavaTranslator(Translator):
                     pass
         flush()
         return exp
+
+    # ------------------------------------------------------------------
+    # cheap whole-file pre-passes
+    # ------------------------------------------------------------------
+
+    def _block_kind(self, line: str):
+        """Kind of block this line opens: "loop", "switch", or None."""
+        text = line.strip()
+        if not text:
+            return None
+        masked = _mask(text)
+        if "{" not in masked and masked.endswith(";"):
+            # `while (n > 0);` closing a do-block, or a brace-less body on the
+            # same line: neither opens a block of its own.
+            return None
+        # `case 1: while (...) {` opens the loop, not another set of cases.
+        masked = re.sub(r"^(?:case\b[^:]*|default\s*):\s*", "", masked, count=1)
+        masked = _LOOP_LABEL_RE.sub("", masked, count=1)
+        if re.match(r"^(?:for|while)\s*\(", masked):
+            return "loop"
+        if re.match(r"^do\s*\{", masked) or re.fullmatch(r"do", masked):
+            return "loop"
+        if re.match(r"^switch\s*\(", masked):
+            return "switch"
+        return None
+
+    def _field_owner_lines(self, lines) -> set[int]:
+        """Indices of block-opening lines whose block keeps values of its own.
+
+        One pass, no lookahead: for a line one level deep, the block that holds
+        it is simply the most recent line one level shallower.
+        """
+        owners: set[int] = set()
+        opener_at: dict[int, int] = {}
+        for i, (depth, line) in enumerate(lines):
+            outer = opener_at.get(depth - 1)
+            if outer is not None and outer not in owners and self._is_decl_line(line):
+                owners.add(outer)
+            opener_at[depth] = i
+        return owners
+
+    def _is_decl_line(self, line: str) -> bool:
+        """True for `private double balance = 0;` and friends."""
+        text = line.strip().rstrip(";").strip()
+        if not text or text.endswith(("{", "}")) or text.startswith(("}", "@", "/")):
+            return False
+        m = _DECL_RE.match(_mask(text))
+        if not m or m.group("name") in _KEYWORDS:
+            return False
+        return self._looks_like_type(m.group("type"))
 
     # ------------------------------------------------------------------
     # one line -> one sentence
@@ -839,7 +913,12 @@ class JavaTranslator(Translator):
                     f" It promises to provide every ability listed in the "
                     f"{promises} contract."
                 )
-            return (sentence + " It works like this:", ("class", name, depth))
+            ending = (
+                " Each one keeps track of:"
+                if self._body_has_fields
+                else " It works like this:"
+            )
+            return (sentence + ending, ("class", name, depth))
 
         m = _INTERFACE_RE.match(head)
         if m:
@@ -868,12 +947,11 @@ class JavaTranslator(Translator):
                 f"Define a simple blueprint called {quote(name)} for making "
                 f"{_plural(name)}"
             )
+            sentence += "."
             if plist:
                 described = _join_words([f"{quote(n)} ({t})" for n, t in plist])
-                sentence += (
-                    f": each {_noun(name)} just bundles together {described}"
-                )
-            return (sentence + ".", ("class", name, depth))
+                sentence += f" Each one keeps track of {described}."
+            return (sentence, ("class", name, depth))
 
         # The main method: where the program starts.
         if re.search(r"\bvoid\s+main\s*\(", masked) and "static" in masked:
@@ -907,6 +985,13 @@ class JavaTranslator(Translator):
             "class", "interface", "enum",
         )
         type_name = contexts[-1][1] if contexts else ""
+        # Only a blueprint coins a noun for the things made from it ("cart");
+        # a contract or a set of choices does not.
+        owner_noun = (
+            _noun(type_name)
+            if contexts and contexts[-1][0] == "class" and type_name
+            else ""
+        )
 
         # Constructor: same name as the class, no return type.
         m = _CTOR_RE.match(masked)
@@ -941,6 +1026,7 @@ class JavaTranslator(Translator):
                     self._inner(head, "(", ")"),
                     inside_type,
                     bool(m.group("throws")),
+                    owner_noun,
                 ),
                 None,
             )
@@ -958,21 +1044,24 @@ class JavaTranslator(Translator):
             return (f"Under the instruction `{head}`, do the following:", None)
         return (sentence + " In detail:", None)
 
-    def _method_sentence(self, mods, ret, name, params, inside_class, has_throws=False):
+    def _method_sentence(
+        self, mods, ret, name, params, inside_class, has_throws=False, owner=""
+    ):
         param_list = self._param_list(params)
         if inside_class:
-            sentence = f"Give it an ability called {quote(name)}."
+            who = f"every {owner}" if owner else "it"
+            sentence = f"Give {who} an ability called {quote(name)}."
         else:
             sentence = f"Define a set of instructions called {quote(name)}."
         if param_list:
             described = _join_words([f"{quote(n)} ({t})" for n, t in param_list])
-            sentence += f" It needs to be given {described}."
+            sentence += f" To use it, you give it {described}."
         else:
             sentence += " It needs nothing to start."
         if ret == "void":
-            sentence += " It gives nothing back."
+            sentence += " It hands nothing back."
         else:
-            sentence += f" It hands back {_type_singular(ret)}."
+            sentence += f" When it finishes, it hands back {_type_singular(ret)}."
         if "static" in mods.split():
             sentence += (
                 " It belongs to the blueprint itself, not to any one object "
@@ -983,7 +1072,7 @@ class JavaTranslator(Translator):
                 " If it runs into a problem it cannot handle, it stops and "
                 "reports the problem instead of finishing."
             )
-        return sentence + " When used, it does the following:"
+        return sentence + " Here is what it does:"
 
     def _param_list(self, params: str) -> list[tuple[str, str]]:
         """[(name, plain-English type), ...] for a parameter list."""
@@ -1014,14 +1103,14 @@ class JavaTranslator(Translator):
             if m and m.group(1).strip():
                 item, item_type = m.group(2), m.group(1).strip()
                 what = (
-                    f"the list {quote(coll)}"
+                    quote(coll)
                     if _IDENT_RE.fullmatch(coll)
                     else self._operand(coll)
                 )
                 return (
-                    f"Go through {what} one item at a time, calling each one "
-                    f"{quote(item)} ({_type_singular(item_type)}), and do the "
-                    "following for each:"
+                    f"Go through {what} one item at a time; call each one "
+                    f"{quote(item)} ({_type_singular(item_type)}) and do the "
+                    "following:"
                 )
 
         parts = [p.strip() for p in _split_top(inner, ";")]
@@ -1061,10 +1150,9 @@ class JavaTranslator(Translator):
                     )
                     if start == "0" and m_len and op == "<":
                         return (
-                            f"Go through the list {quote(m_len.group(1))} one "
-                            f"position at a time (counting positions with "
-                            f"{quote(var)}, starting at 0), and do the following "
-                            "for each:"
+                            f"Go through {quote(m_len.group(1))} one position "
+                            f"at a time (counting positions with {quote(var)}, "
+                            "starting at 0) and do the following:"
                         )
                     if start == "0" and _NUMBER_RE.fullmatch(limit) and op == "<":
                         return (
@@ -1133,12 +1221,20 @@ class JavaTranslator(Translator):
 
         # flow control ----------------------------------------------------
         if line == "break":
+            leaving = getattr(self, "_break_context", None)
+            if leaving == "switch":
+                return "Stop here and leave this set of cases."
+            if leaving == "loop":
+                return (
+                    "Stop repeating right here and move on to whatever comes "
+                    "after this repeating block."
+                )
             return (
                 "Stop here and leave this repeating block (or this set of "
                 "cases) right away."
             )
         if line == "continue":
-            return "Skip the rest of this round and start the next one."
+            return "Skip the rest of this round and start the next round."
         if line == "return":
             return "Stop here and hand control back to whoever used these instructions."
         m = re.match(r"^return\s+(.+)$", masked)
@@ -1724,8 +1820,8 @@ class JavaTranslator(Translator):
         if not action or action.startswith("Run this instruction"):
             return None
         return (
-            f"Go through {quote(obj)} one item at a time, calling each one "
-            f"{quote(pname)}, and for each one: "
+            f"Go through {quote(obj)} one item at a time; call each one "
+            f"{quote(pname)} and do the following: "
             + action[0].lower() + action[1:]
         )
 
@@ -1779,7 +1875,7 @@ class JavaTranslator(Translator):
             args = self._inner(value, "(", ")")
             if cls in ("StringBuilder", "StringBuffer") and not args.strip():
                 return (
-                    "Get ready to build up a piece of text bit by bit, "
+                    "Get ready to build up some text bit by bit, "
                     f"calling it {quote(name)}."
                 )
             if cls in _LIST_TYPES and not args.strip():

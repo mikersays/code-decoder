@@ -152,10 +152,27 @@ def _join_words(items: list[str]) -> str:
     return ", ".join(items[:-1]) + " and " + items[-1]
 
 
+# Sentences that report a value a blueprint remembers, rather than an ability.
+_FIELD_LEADS = (
+    "Each new one starts with a value called",
+    "The blueprint itself keeps a value called",
+)
+
+
+def _is_text(value: str) -> bool:
+    """True when a value is plainly written-out text, so `+=` appends to it."""
+    return value.strip()[:1] in ('"', "'", "`")
+
+
+def _singular(name: str) -> str:
+    """The everyday noun a blueprint name coins: Cart -> cart."""
+    word = name.strip()
+    return word[0].lower() + word[1:] if word else word
+
+
 def _plural(name: str) -> str:
     """Naive plural of a class name, for 'a blueprint for making dogs'."""
-    word = name.strip()
-    lowered = word[0].lower() + word[1:] if word else word
+    lowered = _singular(name)
     if re.search(r"[^aeiou]y$", lowered):
         return lowered[:-1] + "ies"
     if lowered.endswith(("s", "x", "z", "ch", "sh")):
@@ -189,6 +206,13 @@ class JavaScriptTranslator(Translator):
         r"\bnew\s+[A-Z][\w$]*\s*\(",
     )
 
+    # Walker state a few sentence builders need to reach: the noun the
+    # innermost blueprint coined, and whether a `break` leaves a repeating
+    # block or a set of cases. Reset at the top of every translate().
+    _pending_class_noun: str | None = None
+    _class_nouns: list[str] = []
+    _break_context: str | None = None
+
     # ------------------------------------------------------------------
     # entry point
     # ------------------------------------------------------------------
@@ -212,8 +236,13 @@ class JavaScriptTranslator(Translator):
         except Exception:  # pragma: no cover - defensive
             self._list_names = frozenset()
         class_depths: list[int] = []
+        # Everyday noun each open blueprint coins ('cart' from Cart), so its
+        # abilities can be introduced as "Give every cart an ability ...".
+        self._class_nouns: list[str] = []
+        class_info: list[dict] = []  # header step + what the body listed
         switch_depths: list[int] = []
         loop_depths: list[int] = []  # so `break` knows what it actually leaves
+        self._break_context = None
         object_depths: list[int] = []  # inside a multi-line { ... } object
         array_depth: int | None = None  # inside a multi-line [ ... ] literal
         last_label_idx: int | None = None  # step index of an empty case label
@@ -222,6 +251,10 @@ class JavaScriptTranslator(Translator):
                 # Leave class context once we are back at (or above) its level.
                 while class_depths and depth <= class_depths[-1]:
                     class_depths.pop()
+                    if self._class_nouns:
+                        self._class_nouns.pop()
+                    if class_info:
+                        self._close_blueprint(exp, class_info.pop())
                 while switch_depths and depth <= switch_depths[-1]:
                     switch_depths.pop()
                 while loop_depths and depth <= loop_depths[-1]:
@@ -274,13 +307,20 @@ class JavaScriptTranslator(Translator):
                 # `break` inside a switch leaves the cases, not a loop — but
                 # only when no loop was opened inside the case, because then
                 # the break leaves that loop and the case carries on.
-                if (
-                    switch_depths
+                in_switch = (
+                    bool(switch_depths)
                     and depth > switch_depths[-1]
                     and not (loop_depths and loop_depths[-1] > switch_depths[-1])
-                    and stripped.rstrip(";").strip() == "break"
-                ):
-                    exp.add(disp, "Stop this case here and skip past the remaining cases.")
+                )
+                if in_switch:
+                    self._break_context = "switch"
+                elif loop_depths and depth > loop_depths[-1]:
+                    self._break_context = "loop"
+                else:
+                    self._break_context = None
+
+                if in_switch and stripped.rstrip(";").strip() == "break":
+                    exp.add(disp, "Stop here and leave this set of cases.")
                     if note:
                         exp.add(disp, self._note(note))
                     continue
@@ -292,6 +332,14 @@ class JavaScriptTranslator(Translator):
                     array_depth = depth
                 if is_class:
                     class_depths.append(depth)
+                    self._class_nouns.append(self._pending_class_noun)
+                    class_info.append(
+                        {
+                            "idx": len(exp._steps) if sentence else None,
+                            "fields": False,
+                            "only_fields": True,
+                        }
+                    )
                 if re.match(r"^\}?\s*switch\s*\(", _mask(stripped)) and _mask(
                     stripped
                 ).rstrip().endswith("{"):
@@ -331,6 +379,12 @@ class JavaScriptTranslator(Translator):
                     last_label_idx = (
                         len(exp._steps) - 1 if is_case_label else None
                     )
+                    if class_info and class_depths and depth == class_depths[-1] + 1:
+                        info = class_info[-1]
+                        if sentence.startswith(_FIELD_LEADS):
+                            info["fields"] = True
+                        else:
+                            info["only_fields"] = False
                 if note:
                     exp.add(disp, self._note(note))
             except Exception:
@@ -338,7 +392,33 @@ class JavaScriptTranslator(Translator):
                     exp.add(depth, f"Run this instruction: `{line}`.")
                 except Exception:  # pragma: no cover - defensive
                     pass
+        while class_info:  # code that never closed its braces
+            try:
+                self._close_blueprint(exp, class_info.pop())
+            except Exception:  # pragma: no cover - defensive
+                break
         return exp
+
+    @staticmethod
+    def _close_blueprint(exp, info: dict) -> None:
+        """Say what a blueprint holds once its body has been read.
+
+        A blueprint whose body listed only remembered values is a record, so
+        it reads as "Each one keeps track of:"; one that also hands out
+        abilities keeps the neutral "It works like this:".
+        """
+        idx = info.get("idx")
+        if idx is None or not info.get("fields") or not info.get("only_fields"):
+            return
+        if idx >= len(exp._steps):  # pragma: no cover - defensive
+            return
+        depth, text = exp._steps[idx]
+        old = "It works like this:"
+        if text.endswith(old):
+            exp._steps[idx] = (
+                depth,
+                text[: len(text) - len(old)] + "Each one keeps track of:",
+            )
 
     # ------------------------------------------------------------------
     # one line -> one sentence
@@ -496,6 +576,7 @@ class JavaScriptTranslator(Translator):
         m = re.match(r"^class\s+([\w$]+)(?:\s+extends\s+([\w$.]+))?$", head)
         if m:
             name, base = m.group(1), m.group(2)
+            self._pending_class_noun = _singular(name)
             sentence = (
                 f"Define a blueprint called {quote(name)} for making {_plural(name)}"
             )
@@ -564,11 +645,11 @@ class JavaScriptTranslator(Translator):
             r"^([\w$][\w$.]*)\.forEach\(\s*(?:\(([^)]*)\)|([\w$]+))\s*=>$", masked
         )
         if m:
-            coll = m.group(1)
-            naming = self._each_phrase(m.group(2) or m.group(3))
             return (
-                f"For each item in the list {quote(coll)} ({naming}), "
-                "do the following:" + suffix,
+                self._go_through(
+                    m.group(1), m.group(2) or m.group(3), "do the following:"
+                )
+                + suffix,
                 False,
                 False,
             )
@@ -668,13 +749,15 @@ class JavaScriptTranslator(Translator):
                 return (
                     f"Give the blueprint itself an ability called {quote(name)}"
                     f"{private} (it can be used without creating one first)."
-                    f"{given}{pause} It does the following:",
+                    f"{given}{pause} Here is what it does:",
                     False,
                     False,
                 )
+            noun = self._class_nouns[-1] if inside_class and self._class_nouns else None
+            owner = f"every {noun}" if noun else "it"
             return (
-                f"Give it an ability called {quote(name)}{private}.{given}{pause} "
-                "When someone uses it, it does the following:",
+                f"Give {owner} an ability called {quote(name)}{private}."
+                f"{given}{pause} Here is what it does:",
                 False,
                 False,
             )
@@ -754,7 +837,7 @@ class JavaScriptTranslator(Translator):
             sentence += " It needs nothing to start."
         if is_async:
             sentence += " It is allowed to pause and wait for slow tasks."
-        return sentence + " When used, it does the following:"
+        return sentence + " Here is what it does:"
 
     def _each_phrase(self, raw: str | None, lead: str = "calling it") -> str:
         """Name the item a list callback is handed, plus its extra values.
@@ -771,6 +854,33 @@ class JavaScriptTranslator(Translator):
         if len(names) > 2:
             phrase += f", and the whole list called {names[2]}"
         return phrase
+
+    def _each_naming(self, raw: str | None) -> str:
+        """The 'call each one X' clause of a go-through sentence.
+
+        Empty when the callback names nothing, so the sentence does not
+        christen an item the code never named.
+        """
+        names = self._param_names((raw or "").strip())
+        if not names:
+            return ""
+        phrase = f"call each one {names[0]}"
+        extras = []
+        if len(names) > 1:
+            extras.append(f"its position called {names[1]}")
+        if len(names) > 2:
+            extras.append(f"the whole list called {names[2]}")
+        if extras:
+            phrase += f" (with {_join_words(extras)})"
+        return phrase
+
+    def _go_through(self, coll: str, raw: str | None, tail: str) -> str:
+        """'Go through the list 'items' one item at a time; ... <tail>'."""
+        naming = self._each_naming(raw)
+        lead = f"Go through the list {quote(coll)} one item at a time"
+        if naming:
+            return f"{lead}; {naming} and {tail}"
+        return f"{lead} and {tail}"
 
     def _param_names(self, params: str) -> list[str]:
         """Display-ready (already quoted) names for a parameter list."""
@@ -822,9 +932,9 @@ class JavaScriptTranslator(Translator):
         required, optional = self._param_groups(params)
         parts = []
         if required:
-            parts.append(f"It needs to be given {_join_words(required)}.")
+            parts.append(f"To use it, you give it {_join_words(required)}.")
         if optional:
-            lead = "It can also be given" if required else "It can be given"
+            lead = "You can also give it" if required else "To use it, you can give it"
             parts.append(f"{lead} {_join_words(optional)}.")
         return " ".join(parts)
 
@@ -839,8 +949,8 @@ class JavaScriptTranslator(Translator):
             item = m.group(1)
             coll = inner[m.start(2):].strip()
             return (
-                f"For each item in {self._operand(coll)} (calling it {quote(item)}), "
-                "do the following:"
+                f"Go through {self._operand(coll)} one item at a time; call each "
+                f"one {quote(item)} and do the following:"
             )
         # for (const [key, value] of ...): take each item apart as you go
         m = re.match(r"^(?:const|let|var)\s+\[([^\]]*)\]\s+of\s+(.+)$", masked)
@@ -852,16 +962,16 @@ class JavaScriptTranslator(Translator):
             ]
             coll = inner[m.start(2):].strip()
             return (
-                f"For each item in {self._operand(coll)} (splitting each one "
-                f"into {_join_words(names)}), do the following:"
+                f"Go through {self._operand(coll)} one item at a time; split each "
+                f"one into {_join_words(names)} and do the following:"
             )
         m = re.match(r"^(?:const|let|var)\s+([\w$]+)\s+in\s+(.+)$", masked)
         if m:
             key = m.group(1)
             coll = inner[m.start(2):].strip()
             return (
-                f"For each named entry in {self._operand(coll)} (calling its name "
-                f"{quote(key)}), do the following:"
+                f"Go through {self._operand(coll)} one name at a time; call each "
+                f"one {quote(key)} and do the following:"
             )
         parts = [p.strip() for p in _split_top(inner, ";")]
         if len(parts) == 3:
@@ -885,8 +995,8 @@ class JavaScriptTranslator(Translator):
                     if start == "0" and m_len and op == "<":
                         return (
                             f"Go through the list {quote(m_len.group(1))} one item at a "
-                            f"time (counting positions with {quote(var)}, starting at 0), "
-                            "and do the following for each:"
+                            f"time (counting positions with {quote(var)}, starting at 0) "
+                            "and do the following:"
                         )
                     if start == "0" and _NUMBER_RE.fullmatch(limit) and op == "<":
                         return (
@@ -927,12 +1037,21 @@ class JavaScriptTranslator(Translator):
         masked = _mask(line)
 
         if line == "break":
+            if self._break_context == "switch":
+                return "Stop here and leave this set of cases."
+            if self._break_context == "loop":
+                return (
+                    "Stop repeating right here and move on to whatever comes "
+                    "after this repeating block."
+                )
+            # Neither a loop nor a set of cases could be seen around it, so
+            # say what is certain and claim nothing about which one it leaves.
             return (
                 "Stop here and leave this repeating block (or this set of "
                 "cases) right away."
             )
         if line == "continue":
-            return "Skip the rest of this round and start the next one."
+            return "Skip the rest of this round and start the next round."
         if line == "return":
             return "Stop here and hand control back to whoever used these instructions."
 
@@ -1034,6 +1153,11 @@ class JavaScriptTranslator(Translator):
         if m and "==" not in masked:
             target = line[m.start(1):m.end(1)]
             value = line[m.start(3):].strip()
+            if m.group(2) == "+" and _is_text(value):
+                return (
+                    f"Add {self._value(value)} onto the end of "
+                    f"{self._target(target)}."
+                )
             verb = {
                 "+": "Increase {t} by {v}.",
                 "-": "Decrease {t} by {v}.",
@@ -1054,6 +1178,11 @@ class JavaScriptTranslator(Translator):
                 )
                 if m_grow:
                     extra = value[m_grow.start(2):].strip()
+                    if m_grow.group(1) == "+" and _is_text(extra):
+                        return (
+                            f"Add {self._value(extra)} onto the end of "
+                            f"{self._target(target)}."
+                        )
                     verb = "Increase" if m_grow.group(1) == "+" else "Decrease"
                     return f"{verb} {self._target(target)} by {self._value(extra)}."
                 m_this = re.match(r"^this\.([\w$]+)$", target)
@@ -1109,15 +1238,10 @@ class JavaScriptTranslator(Translator):
             masked,
         )
         if m and self._call_ends_value(line, masked, "forEach"):
-            coll = m.group(1)
-            naming = self._each_phrase(m.group(2) or m.group(3))
             body = line[m.start(4):line.rfind(")")].strip()
             inner = self._statement(body)
             inner = inner[0].lower() + inner[1:] if inner else f"do `{body}`"
-            return (
-                f"For each item in the list {quote(coll)} ({naming}), "
-                f"{inner}"
-            )
+            return self._go_through(m.group(1), m.group(2) or m.group(3), inner)
 
         # single-line if (with or without braces), possibly with an else ----
         m = re.match(r"^if\s*\(", masked)
@@ -1155,11 +1279,19 @@ class JavaScriptTranslator(Translator):
             ):
                 body = line[bpos + 1:-1].strip()
                 sent, _, _ = self._header(head, 0, [])
-                doing = (
-                    self._inline_actions(body)
-                    if body
-                    else "nothing (the body is empty)."
+                outer, is_loop = self._break_context, re.match(
+                    r"^(?:while|for)\s*\(", hm
                 )
+                if is_loop:
+                    self._break_context = "loop"  # a `break` in here leaves it
+                try:
+                    doing = (
+                        self._inline_actions(body)
+                        if body
+                        else "nothing (the body is empty)."
+                    )
+                finally:
+                    self._break_context = outer
                 return f"{sent} {doing}"
 
         # `delete obj.key` removes one named entry
@@ -1862,7 +1994,7 @@ class JavaScriptTranslator(Translator):
         ):
             return (
                 _join_words([self._value(p.strip()) for p in plus_parts])
-                + ", all joined together into one piece of text"
+                + ", all joined together into some text"
             )
 
         # simple arithmetic with one kind of operator
@@ -2036,12 +2168,12 @@ class JavaScriptTranslator(Translator):
                 left = cond[:idx].strip()
                 right = cond[idx + len(op):].strip()
                 r_desc = self._operand(right)
-                # typeof x === "string"  ->  'x' is a piece of text
+                # typeof x === "string"  ->  'x' is some text
                 m_t = re.fullmatch(r"typeof\s+([\w$][\w$.]*)", left)
                 if m_t and op in ("===", "==", "!==", "!="):
                     kind = right.strip("'\"")
                     what = {
-                        "string": "a piece of text",
+                        "string": "some text",
                         "number": "a number",
                         "boolean": "a true/false value",
                         "function": "a set of instructions",

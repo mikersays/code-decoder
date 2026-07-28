@@ -130,19 +130,19 @@ class TestBashStructure(unittest.TestCase):
         low = out.lower()
         self.assertIn("go through these one at a time", low)
         self.assertIn('"apple"', low)
-        self.assertIn("calling each one 'fruit'", low)
+        self.assertIn("call each one 'fruit' and do the following:", low)
 
     def test_for_range_brace_expansion(self):
         out = bash("for i in {1..5}; do\n  echo $i\ndone")
         low = out.lower()
         self.assertIn("count from 1 to 5", low)
-        self.assertIn("calling the current number 'i'", low)
+        self.assertIn("call the current number 'i' and do the following:", low)
 
     def test_for_over_program_inputs(self):
         out = bash('for arg in "$@"; do\n  echo "$arg"\ndone')
         low = out.lower()
         self.assertIn("every input given to the program", low)
-        self.assertIn("calling each one 'arg'", low)
+        self.assertIn("call each one 'arg' and do the following:", low)
 
     def test_while_loop_with_condition(self):
         out = bash("while [ $tries -lt 3 ]; do\n  tries=$((tries + 1))\ndone")
@@ -197,8 +197,15 @@ class TestBashStructure(unittest.TestCase):
             """
         )
         low = out.lower()
-        self.assertIn("define a set of instructions called 'greet'", low)
-        self.assertIn("define a set of instructions called 'cleanup'", low)
+        self.assertIn(
+            "define a set of instructions called 'greet'. here is what it does:",
+            low,
+        )
+        self.assertIn(
+            "define a set of instructions called 'cleanup'. here is what it "
+            "does:",
+            low,
+        )
         self.assertIn("run the set of instructions called 'greet'", low)
 
     def test_positional_inputs_inside_function(self):
@@ -336,8 +343,12 @@ class TestBashCommandsAndPlumbing(unittest.TestCase):
         out = bash("shift\nbreak\ncontinue\nexit 0")
         low = out.lower()
         self.assertIn("slide the remaining inputs forward", low)
-        self.assertIn("stop repeating right here", low)
-        self.assertIn("skip the rest of this round", low)
+        self.assertIn(
+            "stop repeating right here and move on to whatever comes after "
+            "this repeating block.",
+            low,
+        )
+        self.assertIn("skip the rest of this round and start the next round.", low)
         self.assertIn("everything went fine", low)
         self.assertNotIn("loop", low)
 
@@ -864,6 +875,81 @@ class TestBashHeadTailAndSortFlags(unittest.TestCase):
 
     def test_sort_unique_mentions_dropping_repeats(self):
         self.assertIn("dropping repeats", bash("sort -u"))
+
+
+class TestBashSharedVoice(unittest.TestCase):
+    """The wording every language in this project shares for the same idea."""
+
+    def test_function_definition_uses_the_shared_sentence(self):
+        out = bash('greet() {\n  echo "hi"\n}')
+        self.assertIn(
+            "Define a set of instructions called 'greet'. Here is what it does:",
+            out,
+        )
+        self.assertNotIn("to use later in the script", out)
+
+    def test_loop_over_a_list_uses_the_shared_sentence(self):
+        out = bash('files=(a b)\nfor f in "${files[@]}"; do\n  echo "$f"\ndone')
+        self.assertIn(
+            "Go through 'files' one item at a time; call each one 'f' and do "
+            "the following:",
+            out,
+        )
+
+    def test_loop_over_command_output_shares_the_naming_clause(self):
+        out = bash('for w in $(ls); do\n  echo "$w"\ndone')
+        self.assertIn("call each one 'w' and do the following:", out)
+
+    def test_while_read_shares_the_naming_clause(self):
+        out = bash('while read -r line; do\n  echo "$line"\ndone')
+        self.assertIn(
+            "Read the incoming text one line at a time; call each line 'line' "
+            "and do the following:",
+            out,
+        )
+
+    def test_growing_a_value_into_itself_reads_as_increase(self):
+        out = bash("total=0\nprice=2\ntotal=$((total + price))")
+        self.assertIn("Increase 'total' by 'price'.", out)
+        self.assertNotIn("Change 'total' to 'total' plus 'price'", out)
+
+    def test_shrinking_a_value_into_itself_reads_as_decrease(self):
+        out = bash("tries=5\ntries=$((tries - 1))")
+        self.assertIn("Decrease 'tries' by 1.", out)
+        self.assertNotIn("'tries' minus 1", out)
+
+    def test_arithmetic_block_assignment_also_reads_as_increase(self):
+        self.assertIn(
+            "Increase 'count' by 1.", bash("count=0\n((count = count + 1))")
+        )
+
+    def test_multiplying_into_itself_keeps_its_own_wording(self):
+        self.assertIn("'total' times 2", bash("total=1\ntotal=$((total * 2))"))
+
+    def test_a_longer_sum_is_not_folded_into_increase(self):
+        out = bash("total=0\ntotal=$((total - a + b))")
+        self.assertNotIn("Increase 'total'", out)
+        self.assertNotIn("Decrease 'total'", out)
+        self.assertIn("`total - a + b`", out)
+
+    def test_leaving_a_loop_early_uses_the_shared_sentence(self):
+        out = bash("for f in a b; do\n  break\ndone")
+        self.assertIn(
+            "Stop repeating right here and move on to whatever comes after "
+            "this repeating block.",
+            out,
+        )
+
+    def test_skipping_a_round_uses_the_shared_sentence(self):
+        out = bash("for f in a b; do\n  continue\ndone")
+        self.assertIn("Skip the rest of this round and start the next round.", out)
+
+    def test_return_stays_an_exit_status_not_a_handed_back_answer(self):
+        """Shell `return` reports success or failure; it hands no value back."""
+        out = bash("f() {\n  return 1\n}\ng() {\n  return 0\n}")
+        self.assertIn("reporting that they failed (failure code 1)", out)
+        self.assertIn("reporting that they worked", out)
+        self.assertNotIn("Hand back", out)
 
 
 class TestBashPathologicalInput(unittest.TestCase):

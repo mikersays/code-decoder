@@ -41,9 +41,13 @@ class TestRubyOutput(unittest.TestCase):
     def test_method_definition_with_default_argument(self):
         out = rb('def greet(name, greeting = "Hello")\n  puts greeting\nend\n')
         low = out.lower()
-        self.assertIn("a set of instructions called 'greet'", low)
-        self.assertIn("'name'", low)
-        self.assertIn('if it is not given, it is the text "hello"', low)
+        self.assertIn("define a set of instructions called 'greet'.", low)
+        self.assertIn(
+            "to use it, you give it 'name' and 'greeting' "
+            '(if it is not given, it is the text "hello").',
+            low,
+        )
+        self.assertIn("here is what it does:", low)
 
     def test_if_elsif_else(self):
         code = (
@@ -89,8 +93,11 @@ class TestRubyOutput(unittest.TestCase):
     def test_each_with_do_block(self):
         out = rb("fruits.each do |fruit|\n  puts fruit\nend\n")
         low = out.lower()
-        self.assertIn("go through 'fruits' one item at a time", low)
-        self.assertIn("'fruit'", low)
+        self.assertIn(
+            "go through 'fruits' one item at a time; call each one 'fruit' "
+            "and do the following:",
+            low,
+        )
 
     def test_each_with_inline_brace_block(self):
         out = rb('fruits.each { |f| puts f }')
@@ -131,7 +138,9 @@ class TestRubyOutput(unittest.TestCase):
         )
         out = rb(code)
         low = out.lower()
-        self.assertIn("a blueprint called 'dog' for making dogs", low)
+        self.assertIn(
+            "a blueprint called 'dog' for making dogs. each one keeps track of:", low
+        )
         self.assertIn("every dog keeps track of its own 'name' and 'age'", low)
         self.assertIn("created", low)  # initialize explained as creation setup
         self.assertIn("store the input 'name' as this object's own 'name'", low)
@@ -410,7 +419,9 @@ class TestRubyOutput(unittest.TestCase):
 
     def test_def_self_mentions_blueprint(self):
         out = rb('class Shop\n  def self.open\n    puts "hi"\n  end\nend\n')
-        self.assertIn("blueprint itself", out.lower())
+        self.assertIn(
+            "give the blueprint 'shop' itself an ability called 'open'", out.lower()
+        )
 
     def test_when_then_one_liner_keeps_its_body(self):
         out = rb('case x\nwhen 1 then puts "one"\nwhen 2\n  puts "two"\nend\n')
@@ -433,6 +444,116 @@ class TestRubyOutput(unittest.TestCase):
         low = out.lower()
         self.assertIn("hand back is whether", low)
         self.assertIn("'age' is at least 18", low)
+
+
+class TestRubySharedWording(unittest.TestCase):
+    """Every language must word these ideas the same way, so a reader does not
+    have to learn new vocabulary per file. Each test pins one of them."""
+
+    def test_inputs_are_their_own_sentence(self):
+        out = rb("def add(a, b)\n  a + b\nend\n")
+        self.assertIn("Define a set of instructions called 'add'.", out)
+        self.assertIn("To use it, you give it 'a' and 'b'.", out)
+        self.assertIn("Here is what it does:", out)
+        self.assertNotIn("which needs", out)
+
+    def test_three_inputs_use_commas_then_and(self):
+        out = rb("def mix(a, b, c)\n  a\nend\n")
+        self.assertIn("To use it, you give it 'a', 'b' and 'c'.", out)
+
+    def test_no_inputs_says_it_needs_nothing_to_start(self):
+        out = rb('def ping\n  puts "hi"\nend\n')
+        self.assertIn("It needs nothing to start.", out)
+
+    def test_method_in_a_class_is_an_ability_of_that_thing(self):
+        out = rb('class Cart\n  def label\n    "cart"\n  end\nend\n')
+        self.assertIn("Give every cart an ability called 'label'.", out)
+        self.assertIn("It needs nothing to start.", out)
+        self.assertIn("Here is what it does:", out)
+        for wrong in ("set of instructions called 'label'", "action", "behavior"):
+            self.assertNotIn(wrong, out)
+
+    def test_blueprint_with_details_promises_to_list_them(self):
+        out = rb("class Point\n  attr_reader :x, :y\nend\n")
+        self.assertIn(
+            "Define a blueprint called 'Point' for making points. "
+            "Each one keeps track of:",
+            out,
+        )
+        self.assertNotIn("for making points:", out)
+
+    def test_blueprint_without_details_works_like_this(self):
+        out = rb("class Greeter\n  def hello\n    1\n  end\nend\n")
+        self.assertIn(
+            "Define a blueprint called 'Greeter' for making greeters. "
+            "It works like this:",
+            out,
+        )
+
+    def test_loop_over_a_collection_names_each_item(self):
+        out = rb("items.each do |item|\n  puts item\nend\n")
+        self.assertIn(
+            "Go through 'items' one item at a time; call each one 'item' "
+            "and do the following:",
+            out,
+        )
+        self.assertNotIn("for each one (call it", out)
+
+    def test_for_loop_uses_the_same_skeleton(self):
+        out = rb("for song in songs\n  puts song\nend\n")
+        self.assertIn(
+            "Go through 'songs' one item at a time; call each one 'song' "
+            "and do the following:",
+            out,
+        )
+
+    def test_loop_with_a_position_number_keeps_the_skeleton(self):
+        out = rb("items.each_with_index do |item, i|\n  puts item\nend\n")
+        self.assertIn(
+            "Go through 'items' one item at a time; call each one 'item' and its "
+            "position number 'i' (counting from 0), and do the following:",
+            out,
+        )
+
+    def test_value_written_back_into_itself_is_an_increase(self):
+        out = rb("total = 0\ntotal = total + price\n")
+        self.assertIn("Increase 'total' by 'price'.", out)
+        self.assertNotIn("Change 'total' to", out)
+
+    def test_value_written_back_into_itself_can_be_a_decrease(self):
+        out = rb("stock = 10\nstock = stock - sold\n")
+        self.assertIn("Decrease 'stock' by 'sold'.", out)
+
+    def test_compound_and_longhand_growth_read_the_same(self):
+        short = rb("total = 0\ntotal += price\n")
+        long_ = rb("total = 0\ntotal = total + price\n")
+        self.assertIn("Increase 'total' by 'price'.", short)
+        self.assertEqual(short, long_)
+
+    def test_text_growth_is_added_onto_the_end(self):
+        out = rb('label = "a"\nlabel = label + "b"\n')
+        self.assertIn('Add the text "b" onto the end of \'label\'.', out)
+
+    def test_break_moves_past_the_repeating_block(self):
+        out = rb("items.each do |item|\n  break\nend\n")
+        self.assertIn(
+            "Stop repeating right here and move on to whatever comes after "
+            "this repeating block.",
+            out,
+        )
+
+    def test_next_skips_to_the_next_round(self):
+        out = rb("items.each do |item|\n  next\nend\n")
+        self.assertIn("Skip the rest of this round and start the next round.", out)
+
+    def test_return_hands_the_value_back(self):
+        out = rb("def answer\n  return 42\nend\n")
+        self.assertIn("Hand back 42 as the answer.", out)
+
+    def test_text_is_never_called_a_piece_of_text(self):
+        out = rb('if x.is_a?(String)\n  puts "yes"\nend\n')
+        self.assertIn("'x' is some text", out)
+        self.assertNotIn("piece of text", out)
 
 
 class TestRubyPerformanceRegressions(unittest.TestCase):
@@ -733,8 +854,11 @@ class TestRubyReadabilityRegressions(unittest.TestCase):
         out = rb("class B\n  private :pay\n  private def helper\n    2\n  end\nend\n")
         self.assertNotIn("instructions called 'private'", out)
         self.assertIn("Keep 'pay' for internal use only", out)
-        self.assertIn("The next set of instructions is for internal use only", out)
-        self.assertIn("Define a set of instructions called 'helper'", out)
+        self.assertIn("The next ability is for internal use only", out)
+        # a def written inside a blueprint is one of its abilities, never
+        # "a set of instructions"
+        self.assertIn("Give every b an ability called 'helper'", out)
+        self.assertNotIn("set of instructions called 'helper'", out)
 
     def test_private_prefixed_name_is_still_an_ordinary_value(self):
         out = rb("private_key = 1\nputs private_key\n")
@@ -751,7 +875,8 @@ class TestRubyReadabilityRegressions(unittest.TestCase):
         low = out.lower()
         for banned in (" string", " array", " hash"):
             self.assertNotIn(banned, low)
-        self.assertIn("Create a new empty piece of text and call it 'a'.", out)
+        self.assertIn("Create a new empty text value and call it 'a'.", out)
+        self.assertNotIn("piece of text", out)
         self.assertIn("any label that has not been set yet answers with 0", out)
         self.assertIn("a new list holding 3 copies of 0", out)
         self.assertIn("collection that ignores duplicates", out)

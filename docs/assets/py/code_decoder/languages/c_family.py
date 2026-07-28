@@ -33,6 +33,16 @@ _STRING_RE = re.compile(
 _NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?[fFlLuU]*")
 _IDENT_RE = re.compile(r"[A-Za-z_]\w*")
 
+# Sentences every language in the project shares word for word, so a reader who
+# has learned one file's wording never has to learn a second one.
+_BODY_LEAD_IN = "Here is what it does:"
+_LOOP_BREAK = (
+    "Stop repeating right here and move on to whatever comes after this "
+    "repeating block."
+)
+_CASE_BREAK = "Stop here and leave this set of cases."
+_NEXT_ROUND = "Skip the rest of this round and start the next round."
+
 _KEYWORDS = {
     "if", "else", "for", "while", "do", "switch", "case", "default",
     "return", "break", "continue", "goto", "sizeof", "struct", "union",
@@ -53,14 +63,14 @@ _TYPE_WORDS = {
     "long long int": "a whole number",
     "short int": "a whole number",
     "size_t": "a whole number (never negative)",
-    "float": "a decimal number",
-    "double": "a decimal number",
-    "long double": "a decimal number",
+    "float": "a number with decimals",
+    "double": "a number with decimals",
+    "long double": "a number with decimals",
     "char": "a single letter",
     "bool": "a true/false value",
     "auto": "a value",
-    "string": "a piece of text",
-    "std::string": "a piece of text",
+    "string": "some text",
+    "std::string": "some text",
 }
 
 _TYPE_PLURALS = {
@@ -72,9 +82,9 @@ _TYPE_PLURALS = {
     "long long int": "whole numbers",
     "short int": "whole numbers",
     "size_t": "whole numbers",
-    "float": "decimal numbers",
-    "double": "decimal numbers",
-    "long double": "decimal numbers",
+    "float": "numbers with decimals",
+    "double": "numbers with decimals",
+    "long double": "numbers with decimals",
     "char": "letters",
     "bool": "true/false values",
     "string": "pieces of text",
@@ -104,9 +114,11 @@ _HEADER_HINTS = {
 # C++ stream settings. These change how later values look; they print nothing
 # of their own, so `cout << fixed` must never read as "display 'fixed'".
 _MANIPULATORS = {
-    "fixed": "show decimal numbers in plain form rather than scientific shorthand",
-    "scientific": "show decimal numbers in scientific shorthand",
-    "defaultfloat": "go back to the usual way of showing decimal numbers",
+    "fixed": (
+        "show numbers with decimals in plain form rather than scientific shorthand"
+    ),
+    "scientific": "show numbers with decimals in scientific shorthand",
+    "defaultfloat": "go back to the usual way of showing numbers with decimals",
     "boolalpha": "show true/false values as the words true and false",
     "noboolalpha": "show true/false values as 1 and 0",
     "showpoint": "always show the decimal point",
@@ -136,8 +148,8 @@ _STD_OBJECT_WORDS = {
         "a text workspace",
         "text can be written into it and read back out",
     ),
-    "ostringstream": ("a text workspace", "a piece of text is built up in it"),
-    "istringstream": ("a text workspace", "a piece of text is read apart from it"),
+    "ostringstream": ("a text workspace", "some text is built up in it"),
+    "istringstream": ("a text workspace", "some text is read apart from it"),
 }
 
 # printf/scanf conversion letters -> plain words.
@@ -146,8 +158,8 @@ _FMT_RE = re.compile(
 )
 _CONV_WORDS = {
     **{c: "a whole number" for c in "diouxX"},
-    **{c: "a decimal number" for c in "eEfFgGaA"},
-    "s": "a piece of text",
+    **{c: "a number with decimals" for c in "eEfFgGaA"},
+    "s": "some text",
     "c": "a letter",
     "p": "a location in memory",
 }
@@ -362,12 +374,19 @@ class CTranslator(Translator):
         self._array_depth: int | None = None       # inside a multi-line { ... }
         self._current_fn = ""               # name of the depth-0 function we are in
         self._switches: list[dict] = []     # open switch blocks, innermost last
+        self._loops: list[int] = []         # depths of open repeating blocks
         # `if (x)` / `while (c)` with no brace: how many headers above are still
         # waiting for the single statement that forms their body, and at which
         # brace depth those headers sat.
         self._pending_bodies = 0
         self._pending_depth = -1
-        for depth, line in iter_code_lines(source):
+        # The lines are kept so a block header can peek at its own body (only
+        # used to tell a type that keeps values from one that does not).
+        try:
+            self._lines = list(iter_code_lines(source))
+        except Exception:  # pragma: no cover - defensive
+            self._lines = []
+        for self._index, (depth, line) in enumerate(self._lines):
             try:
                 self._handle_line(exp, depth, line)
             except Exception:
@@ -394,6 +413,8 @@ class CTranslator(Translator):
         while self._switches and depth <= self._switches[-1]["d"]:
             sw = self._switches.pop()
             self._flush_cases(exp, sw)
+        while self._loops and depth <= self._loops[-1]:
+            self._loops.pop()
 
         masked = _mask(line)
 
@@ -473,9 +494,14 @@ class CTranslator(Translator):
         if in_switch:
             self._flush_cases(exp, self._switches[-1])
             if line.strip().rstrip(";").strip() == "break":
-                self._switches[-1]["broke"] = True
                 self._switches[-1]["had_stmts"] = True
-                exp.add(disp, "Stop this case here and skip past the remaining cases.")
+                if self._breaks_a_switch():
+                    self._switches[-1]["broke"] = True
+                    exp.add(disp, _CASE_BREAK)
+                else:
+                    # A repeating block was opened inside this case, so the
+                    # `break` leaves that, and the case carries on.
+                    exp.add(disp, _LOOP_BREAK)
                 if note:
                     exp.add(disp, self._note(note))
                 return
@@ -642,7 +668,7 @@ class CTranslator(Translator):
         # `} Name;` — the closing line of a typedef struct ------------------
         m = re.fullmatch(r"\}\s*(\w+)", stripped)
         if m:
-            return f"From now on this bundle is known as {quote(m.group(1))}."
+            return f"From now on this blueprint is known as {quote(m.group(1))}."
 
         # Pure structural punctuation carries no meaning of its own.
         if re.fullmatch(r"[{}\[\]();,]+", stripped or line.strip()):
@@ -666,8 +692,8 @@ class CTranslator(Translator):
                 # phrased, since the body is spelled out right here.
                 empty_tail, body_tail = " Nothing else happens.", " All it does: "
                 m_tail = re.search(
-                    r"(,)?\s*(?:When someone uses it, it|Then it|It|it) "
-                    r"does the following:$",
+                    r"(,)?\s*(?:Here is what it does:"
+                    r"|(?:Then it|It|it) does the following:)$",
                     sentence,
                 )
                 if m_tail:
@@ -750,10 +776,12 @@ class CTranslator(Translator):
             return f"If {self._condition(cond)}, then:"
 
         if re.match(r"^for\s*\(", masked):
+            self._loops.append(depth)
             return self._for_header(self._inner(head, "(", ")"))
 
         if re.match(r"^while\s*\(", masked):
             cond = self._inner(head, "(", ")")
+            self._loops.append(depth)
             if cond.strip() in ("1", "true"):
                 return (
                     "Keep repeating the following forever (a step inside must "
@@ -762,6 +790,7 @@ class CTranslator(Translator):
             return f"As long as {self._condition(cond)}, keep repeating the following:"
 
         if re.fullmatch(r"do", head):
+            self._loops.append(depth)
             return (
                 "Do the following at least once (a check at the end decides "
                 "whether to repeat):"
@@ -784,13 +813,17 @@ class CTranslator(Translator):
             self._structs.append(depth)
             kind, name = m.group(1), m.group(2)
             if name:
-                opening = f"Define a bundle of related values called {quote(name)}"
+                opening = (
+                    f"Define a blueprint called {quote(name)} for making "
+                    f"{_plural(name)}"
+                )
             else:
                 opening = (
-                    "Define a bundle of related values (its name is given at the end)"
+                    "Define a blueprint for making bundles of related values "
+                    "(its name is given at the end)"
                 )
             note = " (its pieces all share one spot in memory)" if kind == "union" else ""
-            return f"{opening}{note}. Each one holds:"
+            return f"{opening}{note}. {self._fields_lead_in(depth)}"
 
         m = re.match(r"^(?:typedef\s+)?enum(?:\s+(\w+))?$", head)
         if m:
@@ -848,24 +881,26 @@ class CTranslator(Translator):
             self._current_fn = name
 
         if name == "main":
-            return "The program starts here. It does the following:"
+            return f"The program starts here. {_BODY_LEAD_IN}"
 
         sentence = f"Define a set of instructions called {quote(name)}."
         described = self._describe_params(params)
         if described:
-            sentence += f" To work, it must be given {_join_words(described)}."
+            sentence += f" To use it, you give it {_join_words(described)}."
         else:
             sentence += " It needs nothing to start."
         ret = ret_type.replace(" * ", "*").strip()
         if "*" in ret:
-            sentence += " When done, it hands back a location in the computer's memory."
+            sentence += (
+                " When it finishes, it hands back a location in the computer's memory."
+            )
         elif ret.endswith("void") or ret == "void":
             sentence += " It hands nothing back."
         else:
             word = _type_word(ret)
             if word:
-                sentence += f" When done, it hands back {word}."
-        return sentence + " It does the following:"
+                sentence += f" When it finishes, it hands back {word}."
+        return f"{sentence} {_BODY_LEAD_IN}"
 
     def _describe_params(self, params: str) -> list[str]:
         described = []
@@ -884,7 +919,7 @@ class CTranslator(Translator):
             base = type_part.replace("*", " ").replace("&", " ").strip()
             word = _type_word(base) if base else None
             if is_pointer and base.endswith("char"):
-                described.append(f"{quote(pname)} (a piece of text)")
+                described.append(f"{quote(pname)} (some text)")
             elif is_pointer and word:
                 described.append(f"{quote(pname)} (the location of {word})")
             elif word:
@@ -908,9 +943,8 @@ class CTranslator(Translator):
                 word = _type_word(m.group(1).strip().rstrip("&*").strip())
                 described = f" ({word})" if word else ""
                 return (
-                    f"Go through {self._operand(coll)} one item at a time, "
-                    f"calling each one {quote(var)}{described}, and do the "
-                    "following for each:"
+                    f"Go through {self._operand(coll)} one item at a time; call "
+                    f"each one {quote(var)}{described} and do the following:"
                 )
         if len(parts) == 3:
             init, cond, update = parts
@@ -983,15 +1017,12 @@ class CTranslator(Translator):
         masked = _mask(line)
 
         if line == "break":
-            if self._switches:
-                return (
-                    "Stop here and leave this repeating block (or this set of "
-                    "cases) right away."
-                )
-            # No switch is open, so this can only be a loop: no need to hedge.
-            return "Stop here and leave this repeating block right away."
+            # A `break` leaves the nearest repeating block OR the nearest set of
+            # cases, whichever was opened last — two different things, so the
+            # walker tracks both and never guesses.
+            return _CASE_BREAK if self._breaks_a_switch() else _LOOP_BREAK
         if line == "continue":
-            return "Skip the rest of this round and start the next one."
+            return _NEXT_ROUND
         if line == "return":
             return "Stop here and hand control back to whoever used these instructions."
 
@@ -1097,7 +1128,7 @@ class CTranslator(Translator):
             return f"Define a fixed set of named choices{called}."
 
         # function prototype --------------------------------------------------
-        proto = self._prototype(line, masked)
+        proto = self._prototype(line, masked, depth)
         if proto:
             return proto
 
@@ -1122,7 +1153,7 @@ class CTranslator(Translator):
             if m.group(2) == "+" and value[:1] == '"':
                 # adding text glues it on the end; it is not arithmetic
                 return (
-                    f"Add {self._value(value)} to the end of "
+                    f"Add {self._value(value)} onto the end of "
                     f"{self._target(target)}."
                 )
             verb = {
@@ -1144,7 +1175,14 @@ class CTranslator(Translator):
                     "{v}."
                 ),
             }[m.group(2)]
-            return verb.format(t=self._target(target), v=self._value(value))
+            # "Increase 'total' by 'price'" is the project's wording for a value
+            # that grows into itself, so a plain name stays a plain name here.
+            described = (
+                self._operand(value)
+                if m.group(2) in "+-"
+                else self._value(value)
+            )
+            return verb.format(t=self._target(target), v=described)
 
         # plain assignment ----------------------------------------------
         eq = self._find_assignment(masked)
@@ -1342,7 +1380,7 @@ class CTranslator(Translator):
         )
         return text + "."
 
-    def _prototype(self, line: str, masked: str):
+    def _prototype(self, line: str, masked: str, depth: int = 0):
         """`int add(int a, int b)` as a statement — a promise, not a definition."""
         m = re.fullmatch(r"((?:\w+\s+)+\**)(\w+)\s*\(([^()]*)\)", masked)
         if not m:
@@ -1359,10 +1397,19 @@ class CTranslator(Translator):
             return None
         params = line[line.find("(") + 1: line.rfind(")")]
         # A parameter list full of types (or empty/void) marks a prototype.
+        if not self._looks_like_types(params):
+            return None
+        if self._in_member_body(depth):
+            # Announced inside a blueprint, this is one of its abilities, never
+            # a set of instructions standing on its own.
+            return (
+                f"{self._ability_lead()} called {quote(name)} — its full steps "
+                "are written elsewhere."
+            )
         return (
             f"Announce ahead of time that a set of instructions called "
             f"{quote(name)} exists — its full steps are written elsewhere."
-        ) if self._looks_like_types(params) else None
+        )
 
     def _looks_like_types(self, params: str) -> bool:
         params = params.strip()
@@ -1487,16 +1534,19 @@ class CTranslator(Translator):
                     ]
                 )
                 if is_char:
-                    return f"Create a text called {quote(name)} containing {items}."
+                    return f"Create some text called {quote(name)} containing {items}."
                 return (
                     f"Create a list called {quote(name)} of "
                     f"{_type_plural(type_str)}, containing {items}."
                 )
             if init and is_char:
-                return f"Create a text called {quote(name)} set to {self._value(init)}."
+                return (
+                    f"Create some text called {quote(name)} set to "
+                    f"{self._value(init)}."
+                )
             room = size.strip()
             if is_char:
-                what = f"a text called {quote(name)}"
+                what = f"some text called {quote(name)}"
                 if room.isdigit():
                     held = (
                         f"room for up to {int(room) - 1} letters "
@@ -1519,7 +1569,10 @@ class CTranslator(Translator):
             if init:
                 init = init.strip()
                 if is_char and init.startswith('"'):
-                    return f"Create a text called {quote(name)} set to {self._value(init)}."
+                    return (
+                        f"Create some text called {quote(name)} set to "
+                        f"{self._value(init)}."
+                    )
                 malloc = self._malloc_sentence(init, name)
                 if malloc:
                     return malloc
@@ -1626,7 +1679,7 @@ class CTranslator(Translator):
             # when nothing further is added or taken away. (After a leading
             # `+` the rest is safe: t + (a - b) really is (t + a) - b.)
             if verb == "Increase" or not self._addsub_positions(_mask(extra)):
-                return f"{verb} {self._target(target)} by {self._value(extra)}."
+                return f"{verb} {self._target(target)} by {self._operand(extra)}."
         m = re.fullmatch(r"\*\s*(\w+)", target)
         if m:
             return (
@@ -2069,6 +2122,72 @@ class CTranslator(Translator):
     def _note(self, text: str) -> str:
         return f'Note from the programmer: "{text.strip()}"'
 
+    def _ability_lead(self) -> str:
+        """Lead-in naming the blueprint an ability belongs to, e.g. "Give every
+        cart an ability" — or a plain "Give it an ability" with no name to use."""
+        if self._classes:
+            return f"Give every {_one_of(self._classes[-1][1])} an ability"
+        return "Give it an ability"
+
+    def _in_member_body(self, depth: int) -> bool:
+        """Is this line directly inside a blueprint (class/struct/union) body?"""
+        return bool(
+            (self._structs and depth == self._structs[-1] + 1)
+            or (self._classes and depth == self._classes[-1][0] + 1)
+        )
+
+    def _breaks_a_switch(self) -> bool:
+        """True when a bare `break` leaves a set of cases rather than a loop.
+
+        Both kinds of block are tracked with the brace depth they opened at, so
+        the innermost one — the one the `break` actually belongs to — wins.
+        """
+        if not self._switches:
+            return False
+        if not self._loops:
+            return True
+        return self._loops[-1] < self._switches[-1]["d"]
+
+    def _fields_lead_in(self, depth: int) -> str:
+        """Lead-in for a blueprint: does its body list values to keep track of?"""
+        return (
+            "Each one keeps track of:"
+            if self._body_has_fields(depth)
+            else "It works like this:"
+        )
+
+    # How far the peek below will read. Real blueprints are far shorter, and the
+    # cap keeps a pathological file (thousands of blueprints inside each other)
+    # from turning one peek per line into a slow crawl.
+    _MAX_PEEK = 4000
+
+    def _body_has_fields(self, depth: int) -> bool:
+        """Peek inside the block opened on the current line: does it hold any
+        values of its own (as opposed to only abilities and labels)?"""
+        lines = getattr(self, "_lines", None) or []
+        start = getattr(self, "_index", 0) + 1
+        for d, raw in lines[start:start + self._MAX_PEEK]:
+            if d <= depth:
+                break
+            if d != depth + 1:
+                continue
+            piece = _mask(raw).strip()
+            cut = piece.find("//")
+            if cut != -1:
+                piece = piece[:cut].strip()
+            if not piece.endswith(";") or piece.startswith("#"):
+                continue
+            if "(" in piece:
+                continue  # an ability, not a value the object keeps
+            if re.match(
+                r"^(?:typedef|using|friend|static|enum|struct|class|template)\b", piece
+            ):
+                continue
+            if re.fullmatch(r"(?:public|private|protected)\s*:;?", piece):
+                continue
+            return True
+        return False
+
     def _target(self, target: str) -> str:
         target = target.strip()
         m = re.fullmatch(r"\*\s*(\w+)", target)
@@ -2398,7 +2517,7 @@ class CppTranslator(CTranslator):
             )
             if base:
                 sentence += f", building on the {quote(base)} blueprint"
-            return sentence + ". It works like this:"
+            return f"{sentence}. {self._fields_lead_in(depth)}"
 
         inside_class = self._classes and depth == self._classes[-1][0] + 1
         if inside_class:
@@ -2499,14 +2618,17 @@ class CppTranslator(CTranslator):
             if isinstance(sentence, str) and sentence.startswith(
                 "Define a set of instructions called"
             ):
-                return sentence.replace(
+                sentence = sentence.replace(
                     "Define a set of instructions called",
-                    f"Spell out the steps of the {quote(cls_name)} blueprint's "
-                    "ability called",
+                    f"Give every {_one_of(cls_name)} an ability called",
                     1,
-                ).replace(
-                    "It does the following:",
-                    "When someone uses it, it does the following:",
+                )
+                # Where the steps are written is worth saying, but it is a
+                # separate fact, so it gets a sentence of its own.
+                return sentence.replace(
+                    _BODY_LEAD_IN,
+                    f"These steps are written here, outside the {quote(cls_name)} "
+                    f"blueprint itself. {_BODY_LEAD_IN}",
                 )
             return sentence
 
@@ -2520,9 +2642,9 @@ class CppTranslator(CTranslator):
         ):
             sentence = sentence.replace(
                 "Define a set of instructions called",
-                "Give each one an ability called",
+                f"Give every {_one_of(self._classes[-1][1])} an ability called",
                 1,
-            ).replace("It does the following:", "When someone uses it, it does the following:")
+            )
         return sentence
 
     def _member_inits(self, tail: str) -> list[str]:
@@ -2680,7 +2802,7 @@ class CppTranslator(CTranslator):
         in_class = bool(self._classes) and depth == self._classes[-1][0] + 1
         # A `struct` body lists pieces just like a class body does, so both
         # count as member context — otherwise `string title;` inside a struct
-        # reads as an action ("Create an empty piece of text") in the middle of
+        # reads as an action ("Create some text …") in the middle of
         # a list of what the bundle holds.
         member = in_class or (bool(self._structs) and depth == self._structs[-1] + 1)
 
@@ -2692,14 +2814,14 @@ class CppTranslator(CTranslator):
             name = m.group(1)
             init = m.group(2) or m.group(3)
             if member and not init:
-                return f"One piece: a piece of text called {quote(name)}."
+                return f"One piece: some text called {quote(name)}."
             if init:
                 init_text = line[m.start(2):] if m.group(2) else self._inner(line, "(", ")")
                 return (
-                    f"Create a piece of text called {quote(name)} set to "
+                    f"Create some text called {quote(name)} set to "
                     f"{self._value(init_text.strip())}."
                 )
-            return f"Create an empty piece of text called {quote(name)}."
+            return f"Create some text called {quote(name)}, empty to begin with."
 
         m = re.match(r"^(?:std::)?vector\s*<(.+)>\s+(\w+)\s*(?:=\s*)?(.*)$", masked)
         if m:
@@ -2866,7 +2988,7 @@ class CppTranslator(CTranslator):
             if member:
                 # inside a class body this is a method announcement
                 return (
-                    f"Give each one an ability called {quote(m.group(2))} — "
+                    f"{self._ability_lead()} called {quote(m.group(2))} — "
                     "its full steps are written elsewhere."
                 )
             if self._args_are_declarations(args):
