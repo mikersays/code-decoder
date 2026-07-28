@@ -24,7 +24,7 @@
     {
       code: '    <span class="c-kw">for</span> item <span class="c-kw">in</span> cart:',
       depth: 1, marker: "c)",
-      english: "Go through the items in 'cart' one at a time; call each one 'item' and do the following:"
+      english: "Go through 'cart' one item at a time; call each one 'item' and do the following:"
     },
     {
       code: "        total += item.price",
@@ -39,7 +39,7 @@
     {
       code: "        total = total * 0.9",
       depth: 2, marker: "–",
-      english: "Change 'total' so it is now 'total' times 0.9."
+      english: "Multiply 'total' by 0.9."
     },
     {
       code: '    <span class="c-kw">return</span> total',

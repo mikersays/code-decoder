@@ -72,6 +72,47 @@ class TestPreRenderedDemos(unittest.TestCase):
         self.assertEqual(sorted(load_demos()), sorted(available_languages()))
 
 
+class TestSiteHero(unittest.TestCase):
+    """The hero panel hardcodes a translation — the first thing a visitor reads."""
+
+    def hero_entries(self):
+        src = (ROOT / "docs" / "assets" / "app.js").read_text()
+        start = src.index("var HERO = [")
+        block = src[start : src.index("];", start)]
+        pattern = (
+            r"\{\s*code:\s*(?P<q>['\"])(?P<code>.*?)(?P=q),\s*\n?\s*depth:\s*\d+,"
+            r"\s*marker:\s*\".*?\",\s*\n?\s*english:\s*(?P<q2>['\"])(?P<eng>.*?)(?P=q2)\s*\}"
+        )
+        entries = []
+        for m in re.finditer(pattern, block, re.S):
+            code = re.sub(r"<[^>]+>", "", m.group("code"))
+            code = code.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+            unescape = lambda s: s.replace("\\'", "'").replace('\\"', '"')  # noqa: E731
+            entries.append((unescape(code), unescape(m.group("eng"))))
+        return entries
+
+    def test_hero_english_is_what_the_decoder_really_says(self):
+        entries = self.hero_entries()
+        self.assertTrue(entries, "could not parse the HERO array out of app.js")
+        source = "\n".join(code for code, _ in entries) + "\n"
+        produced = [
+            re.sub(r"^(\d+\.|[a-z]+\)|[-–])\s*", "", line.strip())
+            for line in translate(source, language="python").splitlines()[2:]
+            if line.strip()
+        ]
+        self.assertEqual(
+            len(produced), len(entries),
+            "the hero's code and its steps are no longer one-to-one",
+        )
+        for (code, english), real in zip(entries, produced):
+            with self.subTest(code=code.strip()[:40]):
+                self.assertEqual(
+                    english, real,
+                    "the hero panel on the site quotes English the decoder no "
+                    "longer produces — update docs/assets/app.js",
+                )
+
+
 class TestReadme(unittest.TestCase):
     def setUp(self):
         self.text = README.read_text()
