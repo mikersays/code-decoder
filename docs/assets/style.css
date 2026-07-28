@@ -10,7 +10,7 @@
   --machine: #141D26;
   --machine-edge: #0D141B;
   --machine-text: #B3C4D1;
-  --machine-dim: #64798B;
+  --machine-dim: #8FA3B5;   /* 6.6:1 on --machine: passes WCAG AA at small sizes */
   --highlight: #FFE27A;
   --highlight-soft: rgba(255, 226, 122, 0.16);
   --rule: #E0D6C0;
@@ -116,7 +116,6 @@ h2 {
   letter-spacing: 0.18em;
   text-transform: uppercase;
   padding: 14px 20px 10px;
-  opacity: 0.75;
 }
 
 .pane-code .pane-title { color: var(--machine-dim); border-bottom: 1px solid rgba(255,255,255,0.07); }
@@ -150,7 +149,6 @@ h2 {
   width: 1.4em;
   text-align: right;
   flex: none;
-  opacity: 0.7;
 }
 
 .code-lines .c-comment { color: var(--machine-dim); font-style: italic; }

@@ -27,11 +27,11 @@
   what it decides, and what it shows on the screen.</p>
 
   <div class="decoder" id="hero-decoder">
-    <div class="pane pane-code" aria-label="The original code">
+    <div class="pane pane-code" role="group" aria-label="The original code">
       <div class="pane-title">What the computer reads</div>
       <ol class="code-lines" id="hero-code"></ol>
     </div>
-    <div class="pane pane-english" aria-label="The plain-English translation">
+    <div class="pane pane-english" role="group" aria-label="The plain-English translation">
       <div class="pane-title">What it means</div>
       <p class="english-intro">This is a Python program. In plain English, here is what it does:</p>
       <ol class="english-lines" id="hero-english"></ol>
@@ -45,7 +45,7 @@
   <p class="section-lede">Real programs from this project's <code>examples/</code> folder,
   translated by the tool itself. Pick a language:</p>
   <div class="tabs" role="tablist" aria-label="Language" id="tabs"></div>
-  <div class="decoder decoder-tall">
+  <div class="decoder decoder-tall" id="gallery-panel" role="tabpanel" tabindex="0">
     <div class="pane pane-code">
       <div class="pane-title" id="gallery-file"></div>
       <pre class="scroll" id="gallery-code"></pre>

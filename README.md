@@ -2,6 +2,10 @@
 
 Code Decoder reads a program's source code and retells it in plain English, one numbered step at a time — no jargon, no setup, no dependencies beyond Python itself. If you can read English, you can follow what a program does: what it keeps track of, what decisions it makes, and what it shows on the screen. It is built for curious non-programmers, teachers introducing computational thinking, students checking their understanding line by line, and anyone who has ever stared at a colleague's script and wished it came with subtitles.
 
+**Try it without installing anything:** <https://mikersays.github.io/code-decoder> — paste
+code in and read the plain-English version, all inside your browser. Nothing you paste
+leaves the page.
+
 ## Quick start
 
 You only need Python 3.10+. From the repository folder:
@@ -54,6 +58,8 @@ if (total > 10) {
   console.log("Discount applied!");
 }
 
+// Print one line per item, then the final amount owed.
+cart.forEach(item => console.log(`- ${item.name}`));
 console.log(`You owe $${total.toFixed(2)}`);
 ```
 
@@ -104,10 +110,29 @@ Each language has its own translator in `code_decoder/languages/`, a small rule-
 ## Adding a language
 
 1. Create a new module in `code_decoder/languages/` and subclass `Translator` from `code_decoder.core`.
-2. Decorate the class with `@register`, set its `name`, `extensions` (for file-name detection), and `signature_patterns` (regexes used to recognize the language in piped code).
-3. Implement the translation method, appending plain-English steps to an `Explanation`.
+2. Decorate the class with `@register`, then set its `name` (lowercase, used by `--language`), `display_name` (what readers see, e.g. `"Kotlin"`), optional `aliases`, `extensions` (for file-name detection), and `signature_patterns` (regexes used to recognize the language in piped code).
+3. Implement `translate(self, code)` — the name matters, it is the abstract method `Translator` requires. Start from `self.new_explanation()` and append steps with `exp.add(depth, sentence)`.
 
-That's it — every module in `code_decoder/languages/` is imported automatically on startup, so the new language registers itself.
+```python
+from ..core import Explanation, Translator, register
+
+
+@register
+class KotlinTranslator(Translator):
+    name = "kotlin"
+    display_name = "Kotlin"
+    extensions = (".kt",)
+    signature_patterns = (r"^\s*fun\s+\w+\s*\(", r"\bval\s+\w+\s*=")
+
+    def translate(self, code: str) -> Explanation:
+        exp = self.new_explanation()
+        for line in code.splitlines():
+            if line.strip():
+                exp.add(0, f"Run this instruction: `{line.strip()}`.")
+        return exp
+```
+
+That's it — every module in `code_decoder/languages/` is imported automatically on startup, so the new language registers itself. Two things to know before you start: every module is imported at startup, so a module that fails to import takes the whole tool down with it; and `signature_patterns` compete against all the other languages, so make them distinctive and re-check that every file in `examples/` still detects correctly.
 
 ## Running the tests
 

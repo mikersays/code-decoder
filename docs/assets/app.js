@@ -98,25 +98,52 @@
   var ORDER = ["python", "javascript", "java", "c", "cpp", "go", "ruby", "bash", "rust", "php"];
   var tabs = document.getElementById("tabs");
 
-  function showDemo(name) {
+  var panel = document.getElementById("gallery-panel");
+
+  function showDemo(name, moveFocus) {
     var d = window.DEMOS.demos[name];
     document.getElementById("gallery-file").textContent = d.file;
     document.getElementById("gallery-code").textContent = d.code;
     document.getElementById("gallery-english").textContent = d.english;
     tabs.querySelectorAll(".tab").forEach(function (t) {
-      t.setAttribute("aria-selected", t.dataset.name === name ? "true" : "false");
+      var selected = t.dataset.name === name;
+      t.setAttribute("aria-selected", selected ? "true" : "false");
+      // Roving tabindex: only the selected tab is in the tab order, and the
+      // arrow keys move between them — the pattern role="tab" promises.
+      t.tabIndex = selected ? 0 : -1;
+      if (selected) {
+        panel.setAttribute("aria-labelledby", t.id);
+        if (moveFocus) t.focus();
+      }
     });
   }
 
   ORDER.forEach(function (name) {
     var b = document.createElement("button");
     b.className = "tab";
+    b.id = "tab-" + name;
     b.dataset.name = name;
+    b.type = "button";
     b.setAttribute("role", "tab");
+    b.setAttribute("aria-controls", "gallery-panel");
     b.textContent = window.DEMOS.demos[name].label;
     b.addEventListener("click", function () { showDemo(name); });
     tabs.appendChild(b);
   });
+
+  tabs.addEventListener("keydown", function (e) {
+    var step = { ArrowRight: 1, ArrowLeft: -1, Home: "first", End: "last" }[e.key];
+    if (!step) return;
+    e.preventDefault();
+    var at = ORDER.indexOf(document.activeElement.dataset.name);
+    if (at === -1) at = 0;
+    var next =
+      step === "first" ? 0 :
+      step === "last" ? ORDER.length - 1 :
+      (at + step + ORDER.length) % ORDER.length;
+    showDemo(ORDER[next], true);
+  });
+
   showDemo("python");
 
   /* ---------- playground (Pyodide, loaded on demand) ---------- */
@@ -182,7 +209,9 @@
               "    try:\n" +
               "        return code_decoder.translate(src, language=lang or None)\n" +
               "    except code_decoder.UnknownLanguageError as e:\n" +
-              "        return 'ERR:' + str(e)\n"
+              "        return 'ERR:' + str(e)\n" +
+              "    except Exception as e:\n" +
+              "        return 'ERR:' + type(e).__name__ + ': ' + str(e)\n"
             );
             decodeFn = py.globals.get("_decode");
             playBoot.hidden = true;
@@ -206,7 +235,17 @@
       outputEl.textContent = "Paste some code on the left, then press Decode.";
       return;
     }
-    var result = decodeFn(src, lang);
+    var result;
+    try {
+      result = decodeFn(src, lang);
+    } catch (err) {
+      // The decoder is not supposed to fail, but a silent Decode button would
+      // be the worst way to find out that it did.
+      outputEl.textContent =
+        "Something went wrong reading that code. Try a smaller piece of it.\n\n" + err;
+      setStatus("");
+      return;
+    }
     if (result.indexOf("ERR:") === 0) {
       outputEl.textContent = result.slice(4) + "\n\nPick a language from the menu and try again.";
       setStatus("");
